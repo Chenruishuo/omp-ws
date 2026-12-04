@@ -222,11 +222,11 @@ function snapshot(): SessionSnapshot {
 }
 
 const PICKER_ROWS = [
-	{ provider: "anthropic", id: "claude-sonnet-4-5", name: "Claude Sonnet 4.5", roles: ["default"], thinkingLevel: "medium", current: true },
-	{ provider: "anthropic", id: "claude-opus-4-5", name: "Claude Opus 4.5", roles: ["smart"], thinkingLevel: "high" },
+	{ provider: "anthropic", id: "claude-sonnet-4-5", name: "Claude Sonnet 4.5", roles: [{ role: "default", label: "default" }], thinkingLevel: "medium", current: true },
+	{ provider: "anthropic", id: "claude-opus-4-5", name: "Claude Opus 4.5", roles: [{ role: "smart", label: "smart" }], thinkingLevel: "high" },
 	{ provider: "openai", id: "gpt-5.2", name: "GPT-5.2", thinkingLevel: "medium" },
 	{ provider: "deepseek", id: "deepseek-v4", name: "DeepSeek V4", overContext: true },
-	{ provider: "step", id: "step-5", name: "Step 5", roles: ["fast"] },
+	{ provider: "step", id: "step-5", name: "Step 5", roles: [{ role: "fast", label: "fast" }] },
 ];
 
 type WS = ServerWebSocket<{ scripted?: boolean }>;

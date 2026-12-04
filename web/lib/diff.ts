@@ -57,13 +57,13 @@ export function parseUnifiedDiff(diff: string): DiffFile[] {
 			file.binary = true;
 			continue;
 		}
-		if (line.startsWith("--- ")) {
+		if (!file.lines.length && line.startsWith("--- ")) {
 			const p = stripPrefix(line.slice(4).trim());
 			if (!file.oldPath) file.oldPath = p;
 			if (!file.path && p !== "/dev/null") file.path = p;
 			continue;
 		}
-		if (line.startsWith("+++ ")) {
+		if (!file.lines.length && line.startsWith("+++ ")) {
 			const p = stripPrefix(line.slice(4).trim());
 			if (!file.newPath) file.newPath = p;
 			if (p !== "/dev/null") file.path = p;
@@ -83,10 +83,10 @@ export function parseUnifiedDiff(diff: string): DiffFile[] {
 		} else if (line.startsWith("-")) {
 			file.lines.push({ kind: "del", text: line.slice(1), oldNo: oldNo++ });
 			file.dels++;
-		} else if (line.startsWith(" ") || line === "") {
+		} else if (line.startsWith(" ")) {
 			file.lines.push({ kind: "ctx", text: line.slice(1), oldNo: oldNo++, newNo: newNo++ });
 		}
 		// "\ No newline at end of file" and anything else: skip
 	}
-	return files.filter(f => f.lines.length > 0 || f.binary);
+	return files; // pure renames, mode changes and empty-file additions have no hunks
 }

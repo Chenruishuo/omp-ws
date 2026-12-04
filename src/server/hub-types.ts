@@ -12,6 +12,8 @@ export interface SessionHandle {
 	 * exited, and resolves once its history is loaded.
 	 */
 	snapshot(): Promise<SessionSnapshot>;
+	/** Synchronous cached view. Does not spawn; subscribe in the same JS turn to avoid a handover gap. */
+	currentSnapshot(): SessionSnapshot;
 	/** Live events for this session (see SessionEvent). Does not spawn the process. */
 	subscribe(listener: (event: SessionEvent) => void): Unsubscribe;
 	/**

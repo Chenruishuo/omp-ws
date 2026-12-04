@@ -76,6 +76,10 @@ let hooksInstalled = false;
 function installHooks(): void {
 	if (hooksInstalled) return;
 	hooksInstalled = true;
+	DOMPurify.addHook("uponSanitizeAttribute", (node, attr) => {
+		// Bare filenames with a line suffix resemble URI schemes to the sanitizer/browser.
+		if (node.tagName === "A" && attr.attrName === "href" && /^[a-z][a-z\d.+-]*:\d+(?:-\d+)?$/i.test(attr.attrValue)) attr.attrValue = `./${attr.attrValue}`;
+	});
 	DOMPurify.addHook("afterSanitizeAttributes", node => {
 		if (node.tagName === "IMG") {
 			const src = node.getAttribute("src") ?? "";

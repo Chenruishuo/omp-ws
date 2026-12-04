@@ -123,6 +123,8 @@ export function TranscriptItemView({ item, cwd }: { item: TranscriptItem; cwd: s
 			);
 		case "thinking":
 			return <ThinkingBlock text={item.text} streaming={item.streaming} />;
+		case "image":
+			return <img class="user-thumb" src={item.src} alt="Assistant image" />;
 		case "tools":
 			return <ToolGroup rows={item.rows} />;
 		case "error":

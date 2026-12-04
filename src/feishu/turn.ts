@@ -148,19 +148,19 @@ export class TurnTracker {
 				return this.markTool(frame.toolCallId, isError);
 			}
 			case "agent_end": {
-				if (frame.isTerminal === false || !this.open) return NO_UPDATE;
+				if ((frame.yielded ?? frame.isTerminal) === false || !this.open) return NO_UPDATE;
 				this.open = false;
 				this.foldStreaming();
 				if (!this.outcome) this.outcome = "completed";
 				return { changed: true, turnStarted: false, turnEnded: true };
 			}
 			case "prompt_result": {
+				// Local commands or a concurrently admitted prompt can finish inside another run.
+				if (this.open || frame.agentInvoked === false) return NO_UPDATE;
 				const status = typeof frame.status === "string" ? frame.status : "completed";
 				this.outcome = status === "aborted" ? "aborted" : status === "error" ? "error" : "completed";
-				const ended = this.open;
-				this.open = false;
-				this.foldStreaming();
-				return { changed: true, turnStarted: false, turnEnded: ended };
+				if (this.outcome === "error" && isRecord(frame.error) && typeof frame.error.message === "string") this.note = frame.error.message;
+				return { changed: true, turnStarted: false, turnEnded: false };
 			}
 			default:
 				return NO_UPDATE;

@@ -109,6 +109,14 @@ describe("WorkspaceSession", () => {
 		expect(snapshot.summary.title).toBe("history user 0");
 	});
 
+	test("a startup hook can be answered before the first snapshot resolves", async () => {
+		const h = makeHarness({ env: { FAKE_STARTUP_DIALOG: "1" } });
+		const ready = h.session.snapshot();
+		await h.waitForEvent(event => event.kind === "ui_pending" && event.pendingUi.some(r => r.id === "startup"));
+		await h.session.command({ type: "ui_response", response: { id: "startup", confirmed: true } });
+		expect((await ready).summary.status).toBe("idle");
+	});
+
 	test("falls back to get_messages when paging fails", async () => {
 		const h = makeHarness({ env: { FAKE_HISTORY_COUNT: "3", FAKE_PAGE_FAIL: "busy" } });
 		const snapshot = await h.session.snapshot();

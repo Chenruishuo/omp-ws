@@ -259,7 +259,7 @@ export type ClientCommand =
 	| { type: "remove_queued"; text: string; queue: "steering" | "followUp" }
 	| { type: "promote_queued"; text: string }
 	| { type: "ui_response"; response: UiResponse }
-	| { type: "set_model"; provider: string; modelId: string; thinkingLevel?: string }
+	| { type: "set_model"; provider: string; modelId: string; thinkingLevel?: string; role?: string }
 	| { type: "set_thinking"; level: string }
 	/** Result: omp `get_model_picker` data `{ rows, recent, total }`. */
 	| { type: "model_picker"; query?: string; limit?: number }

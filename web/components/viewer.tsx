@@ -111,7 +111,7 @@ function FileView({ path, line, endLine, cwd }: { path: string; line?: number; e
 	if (content.kind === "image" || isImagePath(path)) {
 		return (
 			<div class="image-view">
-				<img src={rawUrl(path)} alt={path} />
+				<img src={rawUrl(path, /\.svg$/i.test(path))} alt={path} />
 			</div>
 		);
 	}

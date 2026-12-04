@@ -1,5 +1,6 @@
 // Feishu bridge configuration: <stateDir>/secrets/feishu.env.
-import { readFile, stat } from "node:fs/promises";
+import { constants } from "node:fs";
+import { open } from "node:fs/promises";
 import { join } from "node:path";
 
 export interface FeishuConfig {
@@ -42,21 +43,21 @@ export function parseEnvFile(text: string): Record<string, string> {
  */
 export async function loadFeishuConfig(stateDir: string, log: FeishuLog): Promise<FeishuConfig | null> {
 	const path = feishuEnvPath(stateDir);
-	let mode: number;
-	try {
-		mode = (await stat(path)).mode;
-	} catch {
-		return null; // absent -> bridge disabled
-	}
-	if ((mode & 0o077) !== 0) {
-		log("warn", `feishu: refusing to load ${path}: file is group/world readable; run \`chmod 600 ${path}\``);
-		return null;
-	}
 	let text: string;
 	try {
-		text = await readFile(path, "utf8");
+		const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
+		try {
+			const st = await file.stat();
+			if (!st.isFile() || (st.mode & 0o077) !== 0) {
+				log("warn", `feishu: refusing to load ${path}: expected a private regular file; run \`chmod 600 ${path}\``);
+				return null;
+			}
+			text = await file.readFile("utf8");
+		} finally {
+			await file.close();
+		}
 	} catch (err) {
-		log("warn", `feishu: cannot read ${path}: ${err instanceof Error ? err.message : String(err)}`);
+		if ((err as NodeJS.ErrnoException).code !== "ENOENT") log("warn", `feishu: cannot read ${path}`);
 		return null;
 	}
 	const env = parseEnvFile(text);
@@ -69,6 +70,6 @@ export async function loadFeishuConfig(stateDir: string, log: FeishuLog): Promis
 	const rawDomain = env.FEISHU_DOMAIN ?? "feishu";
 	let domain: "feishu" | "lark" = "feishu";
 	if (rawDomain === "lark") domain = "lark";
-	else if (rawDomain !== "feishu") log("warn", `feishu: unknown FEISHU_DOMAIN "${rawDomain}", using "feishu"`);
+	else if (rawDomain !== "feishu") log("warn", "feishu: unknown FEISHU_DOMAIN, using feishu");
 	return { appId, appSecret, domain };
 }

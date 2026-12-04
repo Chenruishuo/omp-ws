@@ -43,7 +43,7 @@ const LINKED_HELP = "Commands: /link <code>, /unlink, /status, /abort, /sessions
 class ChatStream {
 	private readonly tracker: TurnTracker;
 	private readonly unsubscribe: () => void;
-	private cardMessageId: string | null = null;
+	private turnCard: { id: string | null; latest?: JsonRecord } = { id: null };
 	private lastFlushAt = 0;
 	private timer: unknown = null;
 	private dirty = false;
@@ -58,8 +58,25 @@ class ChatStream {
 		private readonly clock: Clock,
 		private readonly webUrl: () => string | undefined,
 	) {
-		this.tracker = new TurnTracker(session.summary());
+		const summary = session.summary();
+		this.tracker = new TurnTracker(summary);
+		if (summary.status === "running" || summary.status === "waiting" || summary.pendingUi) {
+			const snapshot = session.currentSnapshot();
+			if (summary.status === "running" || snapshot.streaming || snapshot.runningTools.length) {
+				this.tracker.handle({ kind: "omp", frame: { type: "agent_start" } });
+				const first = snapshot.messages.findLastIndex(m => m.message.role === "user" && m.message.attribution !== "agent");
+				if (first !== -1) for (const message of snapshot.messages.slice(first)) this.tracker.handle({ kind: "message", message });
+				if (snapshot.streaming) this.tracker.handle({ kind: "omp", frame: { type: "message_update", assistantMessageEvent: { type: "start", message: snapshot.streaming.message } } });
+				for (const t of snapshot.runningTools) this.tracker.handle({ kind: "omp", frame: { type: "tool_execution_start", ...t } });
+			}
+			this.tracker.handle({ kind: "ui_pending", pendingUi: snapshot.pendingUi });
+			this.flushSoon();
+		}
 		this.unsubscribe = session.subscribe((event) => this.onEvent(event));
+	}
+
+	canAbort(messageId: string | undefined): boolean {
+		return this.tracker.hasOpenTurn && messageId === this.turnCard.id;
 	}
 
 	get pending(): readonly UiRequest[] {
@@ -77,7 +94,7 @@ class ChatStream {
 	private onEvent(event: SessionEvent): void {
 		if (this.closed) return;
 		const update = this.tracker.handle(event);
-		if (update.turnStarted) this.cardMessageId = null; // one card per turn
+		if (update.turnStarted) this.turnCard = { id: null };
 		if (update.turnEnded) {
 			this.flushNow();
 			return;
@@ -117,12 +134,17 @@ class ChatStream {
 		if (!this.dirty) return;
 		this.dirty = false;
 		this.lastFlushAt = this.clock.now();
-		const card = buildTurnCard(this.tracker.model(this.webUrl()));
+		const target = this.turnCard;
+		const alreadyQueued = target.latest !== undefined;
+		target.latest = buildTurnCard(this.tracker.model(this.webUrl()));
+		if (alreadyQueued) return;
 		this.chain = this.chain.then(async () => {
 			if (this.closed) return;
+			const card = target.latest!;
+			delete target.latest;
 			try {
-				if (this.cardMessageId === null) this.cardMessageId = await this.transport.sendCard(this.chatId, card);
-				else await this.transport.patchCard(this.cardMessageId, card);
+				if (target.id === null) target.id = await this.transport.sendCard(this.chatId, card);
+				else await this.transport.patchCard(target.id, card);
 			} catch (err) {
 				this.log("error", `feishu: card update for chat failed: ${err instanceof Error ? err.message : String(err)}`);
 			}
@@ -151,6 +173,7 @@ export class FeishuBridge {
 	private readonly codes: LinkCodes;
 	private readonly streams = new Map<string, ChatStream>();
 	private readonly seenMessages = new Map<string, true>();
+	private offSessions?: () => void;
 
 	constructor(
 		private readonly hub: SessionHub,
@@ -174,11 +197,22 @@ export class FeishuBridge {
 			this.attach(link.chatId, session);
 			this.hub.setFeishuLinked(session.id, true);
 		}
-		this.hub.registerCommand("link", async (session, _args, _origin) => {
+		this.offSessions = this.hub.onSessionsChanged(() => {
+			for (const [chatId, stream] of this.streams) {
+				if (this.hub.get(stream.session.id) === stream.session) continue;
+				this.detach(chatId);
+				this.codes.revoke(stream.session.id);
+				const link = this.linkStore.byChat(chatId);
+				if (link?.sessionId === stream.session.id) void this.linkStore.remove(link).catch(() => this.log("error", "feishu: could not persist session removal"));
+			}
+		});
+		this.hub.registerCommand("link", async (session, _args, origin) => {
+			if (origin.kind !== "web") throw new WorkspaceError("Mint the link code in the web workspace.");
 			const code = this.codes.mint(session.id);
 			return `Send "/link ${code}" to the omp-ws bot in Feishu (valid for 10 minutes).`;
 		});
 		this.hub.registerCommand("unlink", async (session, _args, origin) => {
+			this.codes.revoke(session.id);
 			const link = this.linkStore.bySession(session.id);
 			if (!link) return "This session is not linked to a Feishu chat — nothing to unlink.";
 			await this.unlink(link, origin.kind === "feishu" ? undefined : "This chat was unlinked from its omp-ws session.");
@@ -195,6 +229,7 @@ export class FeishuBridge {
 	}
 
 	async stop(): Promise<void> {
+		this.offSessions?.();
 		for (const stream of this.streams.values()) stream.dispose();
 		const settling = [...this.streams.values()].map((s) => s.settle());
 		this.streams.clear();
@@ -222,6 +257,8 @@ export class FeishuBridge {
 
 	private async unlink(link: FeishuLink, notifyChat?: string): Promise<void> {
 		await this.linkStore.remove(link);
+		this.codes.revoke(link.sessionId);
+		if (this.linkStore.byChat(link.chatId)) return; // a newer binding already owns the stream
 		this.detach(link.chatId);
 		this.hub.setFeishuLinked(link.sessionId, false);
 		if (notifyChat) await this.sendTextSafe(link.chatId, notifyChat);
@@ -252,7 +289,7 @@ export class FeishuBridge {
 		const trimmed = text.trim();
 		const link = this.linkStore.byChat(msg.chatId);
 
-		const linkMatch = /^\/link\b\s*(\S*)/.exec(trimmed);
+		const linkMatch = /^\/link(?:\s+([\s\S]*))?$/i.exec(trimmed);
 		if (linkMatch) {
 			await this.handleBotLink(msg.chatId, linkMatch[1] ?? "");
 			return;
@@ -262,7 +299,7 @@ export class FeishuBridge {
 			return;
 		}
 		const session = this.hub.get(link.sessionId);
-		if (!session) {
+		if (!session || this.streams.get(msg.chatId)?.session !== session) {
 			await this.unlink(link);
 			await this.sendTextSafe(msg.chatId, "The linked session no longer exists; this chat was unlinked.");
 			return;
@@ -308,6 +345,8 @@ export class FeishuBridge {
 				images.push(await this.transport.downloadImage(msg.messageId, key));
 			} catch (err) {
 				this.log("error", `feishu: image download failed: ${err instanceof Error ? err.message : String(err)}`);
+				await this.sendTextSafe(msg.chatId, "Could not download the attachment. The prompt was not sent.");
+				return;
 			}
 		}
 		if (!trimmed && images.length === 0) {
@@ -315,11 +354,11 @@ export class FeishuBridge {
 			return;
 		}
 		try {
+			if (this.linkStore.byChat(msg.chatId) !== link || this.streams.get(msg.chatId)?.session !== session) return;
 			const cmd: { type: "prompt"; text: string; images?: ImageContent[] } = { type: "prompt", text: trimmed };
 			if (images.length > 0) cmd.images = images;
 			const result = await session.command(cmd, origin);
-			// Workspace commands intercepted by the hub (e.g. /compact) may return a notice string.
-			if (typeof result === "string" && result) await this.sendTextSafe(msg.chatId, result);
+			if (isRecord(result) && typeof result.notice === "string") await this.sendTextSafe(msg.chatId, result.notice);
 		} catch (err) {
 			await this.sendTextSafe(msg.chatId, `⚠ ${errorMessage(err)}`);
 		}
@@ -344,10 +383,10 @@ export class FeishuBridge {
 		for (const old of removed) {
 			this.detach(old.chatId);
 			if (old.sessionId !== sessionId) this.hub.setFeishuLinked(old.sessionId, false);
-			if (old.chatId !== chatId) await this.sendTextSafe(old.chatId, "This chat was unlinked (the session was linked elsewhere).");
 		}
 		this.attach(chatId, session);
 		this.hub.setFeishuLinked(sessionId, true);
+		for (const old of removed) if (old.chatId !== chatId) await this.sendTextSafe(old.chatId, "This chat was unlinked (the session was linked elsewhere).");
 		await this.sendTextSafe(chatId, `Linked to "${session.summary().title}". ${LINKED_HELP}`);
 	}
 
@@ -361,12 +400,13 @@ export class FeishuBridge {
 		const stream = chatId ? this.streams.get(chatId) : undefined;
 		if (!link || !stream) return { toast: { type: "warning", content: "This card is no longer linked to a session." } };
 		const session = this.hub.get(link.sessionId);
-		if (!session) return { toast: { type: "warning", content: "The linked session no longer exists." } };
+		if (!session || stream.session !== session) return { toast: { type: "warning", content: "The linked session no longer exists." } };
 		const origin: CommandOrigin = { kind: "feishu", chatId, userId: action.operatorId };
 		const value = action.value;
 		const kind = typeof value.a === "string" ? value.a : "";
 
 		if (kind === "abort") {
+			if (!stream.canAbort(action.messageId)) return { toast: { type: "warning", content: "This turn is no longer active." } };
 			try {
 				await session.command({ type: "abort" }, origin);
 				return { toast: { type: "info", content: "Aborting…" } };
@@ -416,15 +456,16 @@ export function buildUiResponse(request: UiRequest, value: JsonRecord, formValue
 		case "select_form": {
 			if (request.method !== "select" || !isRecord(formValue)) return null;
 			const raw = formValue.choice;
-			const index = typeof raw === "string" ? Number(raw) : typeof raw === "number" ? raw : NaN;
+			const index = typeof raw === "string" && /^\d+$/.test(raw) ? Number(raw) : typeof raw === "number" ? raw : NaN;
 			const option = Number.isInteger(index) ? request.options[index] : undefined;
 			return option === undefined ? null : { id: request.id, value: option };
 		}
 		case "form": {
-			if (request.method !== "form") return null;
+			if (request.method !== "form" || !isRecord(formValue)) return null;
 			const parsed = parseSimpleForm(request.html);
 			if (!parsed) return null;
-			return { id: request.id, data: formValueToUiData(parsed.fields, formValue) };
+			const data = formValueToUiData(parsed.fields, formValue);
+			return data ? { id: request.id, data } : null;
 		}
 		default:
 			return null;
@@ -452,9 +493,10 @@ export function extractContent(msg: FeishuIncomingMessage): { text: string; imag
 	if (msg.messageType === "post") {
 		const textParts: string[] = [];
 		const imageKeys: string[] = [];
-		const title = typeof parsed.title === "string" ? parsed.title : "";
+		const post = "content" in parsed || "title" in parsed ? parsed : [parsed.zh_cn, parsed.en_us, parsed.ja_jp, ...Object.values(parsed)].find(isRecord);
+		const title = typeof post?.title === "string" ? post.title : "";
 		if (title) textParts.push(title);
-		const content = parsed.content;
+		const content = post?.content;
 		if (Array.isArray(content)) {
 			for (const line of content) {
 				if (!Array.isArray(line)) continue;

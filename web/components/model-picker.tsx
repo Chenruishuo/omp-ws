@@ -7,7 +7,7 @@ interface PickerRow {
 	provider?: string;
 	id?: string;
 	name?: string;
-	roles?: string[];
+	roles?: { role: string; label: string; auto?: boolean }[];
 	thinking?: string[];
 	thinkingLevel?: string;
 	overContext?: boolean;
@@ -67,6 +67,7 @@ export function ModelPicker({ onClose }: { onClose: () => void }) {
 				provider,
 				modelId: id,
 				...(typeof row.thinkingLevel === "string" ? { thinkingLevel: row.thinkingLevel } : {}),
+				...(typeof row.role === "string" ? { role: row.role } : {}),
 			})
 			.then(onClose)
 			.catch(err => {
@@ -126,9 +127,9 @@ export function ModelPicker({ onClose }: { onClose: () => void }) {
 								<span class="picker-name">{label}</span>
 								{typeof row.role === "string" && row.role && <span class="picker-role">@{row.role}</span>}
 								{Array.isArray(row.roles) &&
-									row.roles.filter((r): r is string => typeof r === "string").map(r => (
-										<span key={r} class="picker-role">
-											{r}
+									row.roles.filter(r => isRecord(r) && typeof r.role === "string").map(r => (
+										<span key={r.role} class="picker-role">
+											{r.label || r.role}
 										</span>
 									))}
 								{typeof row.thinkingLevel === "string" && row.thinkingLevel && <span class="picker-thinking">{row.thinkingLevel}</span>}

@@ -17,31 +17,31 @@ export function feishuLinksPath(stateDir: string): string {
 /** `{ links: [{ chatId, sessionId, linkedAt }] }`, written atomically (tmp + rename). */
 export class LinkStore {
 	private links: FeishuLink[] = [];
+	private writes: Promise<void> = Promise.resolve();
 	constructor(private readonly path: string) {}
 
 	async load(): Promise<void> {
 		let text: string;
 		try {
 			text = await readFile(this.path, "utf8");
-		} catch {
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
 			this.links = [];
 			return;
 		}
-		this.links = [];
-		try {
-			const parsed: unknown = JSON.parse(text);
-			if (isRecord(parsed) && Array.isArray(parsed.links)) {
-				for (const entry of parsed.links) {
-					if (!isRecord(entry)) continue;
-					const { chatId, sessionId, linkedAt } = entry;
-					if (typeof chatId === "string" && typeof sessionId === "string" && chatId && sessionId) {
-						this.links.push({ chatId, sessionId, linkedAt: typeof linkedAt === "number" ? linkedAt : 0 });
-					}
-				}
-			}
-		} catch {
-			// corrupt file: start empty, next save rewrites it
+		let parsed: unknown;
+		try { parsed = JSON.parse(text); } catch { throw new Error("Invalid feishu.json; restore or repair it before linking"); }
+		if (!isRecord(parsed) || !Array.isArray(parsed.links)) throw new Error("Invalid feishu.json link registry");
+		const links: FeishuLink[] = [];
+		const chats = new Set<string>(), sessions = new Set<string>();
+		for (const entry of parsed.links) {
+			if (!isRecord(entry)) throw new Error("Invalid feishu.json link");
+			const { chatId, sessionId, linkedAt } = entry;
+			if (typeof chatId !== "string" || !chatId || typeof sessionId !== "string" || !sessionId || chats.has(chatId) || sessions.has(sessionId)) throw new Error("Invalid or duplicate feishu.json link");
+			chats.add(chatId); sessions.add(sessionId);
+			links.push({ chatId, sessionId, linkedAt: typeof linkedAt === "number" ? linkedAt : 0 });
 		}
+		this.links = links;
 	}
 
 	list(): readonly FeishuLink[] {
@@ -61,40 +61,47 @@ export class LinkStore {
 	 * chat and any previous chat of this session are removed and returned.
 	 */
 	async link(chatId: string, sessionId: string, now: number): Promise<FeishuLink[]> {
-		const removed = this.links.filter((l) => l.chatId === chatId || l.sessionId === sessionId);
-		this.links = this.links.filter((l) => l.chatId !== chatId && l.sessionId !== sessionId);
-		this.links.push({ chatId, sessionId, linkedAt: now });
-		await this.save();
-		return removed;
+		return this.change(() => {
+			const removed = this.links.filter(l => l.chatId === chatId || l.sessionId === sessionId);
+			const next = this.links.filter(l => l.chatId !== chatId && l.sessionId !== sessionId);
+			next.push({ chatId, sessionId, linkedAt: now });
+			return [next, removed];
+		});
 	}
 
 	async unlinkChat(chatId: string): Promise<FeishuLink | undefined> {
-		const found = this.byChat(chatId);
-		if (!found) return undefined;
-		this.links = this.links.filter((l) => l !== found);
-		await this.save();
-		return found;
+		return this.removeWhere(l => l.chatId === chatId);
 	}
 
 	async unlinkSession(sessionId: string): Promise<FeishuLink | undefined> {
-		const found = this.bySession(sessionId);
-		if (!found) return undefined;
-		this.links = this.links.filter((l) => l !== found);
-		await this.save();
-		return found;
+		return this.removeWhere(l => l.sessionId === sessionId);
 	}
 
 	async remove(link: FeishuLink): Promise<void> {
-		this.links = this.links.filter((l) => l !== link);
-		await this.save();
+		await this.removeWhere(l => l === link);
 	}
 
-	private async save(): Promise<void> {
-		const payload = JSON.stringify({ links: this.links }, null, "\t");
-		await mkdir(dirname(this.path), { recursive: true });
-		const tmp = `${this.path}.tmp`;
-		await writeFile(tmp, payload, "utf8");
-		await rename(tmp, this.path);
+	private removeWhere(predicate: (link: FeishuLink) => boolean): Promise<FeishuLink | undefined> {
+		return this.change(() => {
+			const found = this.links.find(predicate);
+			return [found ? this.links.filter(l => l !== found) : this.links, found];
+		});
+	}
+
+	private change<T>(update: () => [FeishuLink[], T]): Promise<T> {
+		const result = this.writes.then(async () => {
+			const [next, value] = update();
+			if (next !== this.links) {
+				await mkdir(dirname(this.path), { recursive: true, mode: 0o700 });
+				const tmp = `${this.path}.tmp`;
+				await writeFile(tmp, JSON.stringify({ links: next }, null, "\t"), { mode: 0o600 });
+				await rename(tmp, this.path);
+				this.links = next;
+			}
+			return value;
+		});
+		this.writes = result.then(() => {}, () => {});
+		return result;
 	}
 }
 
@@ -110,6 +117,7 @@ export class LinkCodes {
 
 	mint(sessionId: string): string {
 		this.prune();
+		this.revoke(sessionId);
 		let code = "";
 		do {
 			code = "";
@@ -127,6 +135,10 @@ export class LinkCodes {
 		if (!entry) return undefined;
 		this.codes.delete(code);
 		return entry.sessionId;
+	}
+
+	revoke(sessionId: string): void {
+		for (const [code, entry] of this.codes) if (entry.sessionId === sessionId) this.codes.delete(code);
 	}
 
 	private prune(): void {

@@ -68,10 +68,9 @@ describe("RpcChunkAssembler", () => {
 
 	test("rejects invalid UTF-8 payloads", () => {
 		const assembler = new RpcChunkAssembler();
-		const bad = Buffer.from([0xff, 0xfe, 0xfd]);
-		expect(() =>
-			assembler.push({ type: "rpc_chunk", chunkId: "u", index: 0, count: 1, byteLength: 3, data: bad.toString("base64") }),
-		).toThrow(/UTF-8/);
+		const metadata = { type: "rpc_chunk", chunkId: "u", count: 2, byteLength: 3 };
+		assembler.push({ ...metadata, index: 0, data: "/w==" });
+		expect(() => assembler.push({ ...metadata, index: 1, data: "/v0=" })).toThrow(/UTF-8/);
 	});
 
 	test("interrupt() fails an open sequence", () => {

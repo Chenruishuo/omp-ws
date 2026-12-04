@@ -59,11 +59,11 @@ describe("link store", () => {
 		expect(store.bySession("s2")?.chatId).toBe("oc_b");
 	});
 
-	test("tolerates a corrupt feishu.json", async () => {
+	test("a corrupt link registry is preserved, not treated as an empty authorization database", async () => {
 		const dir = await mkdtemp(join(tmpdir(), "omp-ws-links-"));
 		await Bun.write(feishuLinksPath(dir), "{nope");
 		const store = new LinkStore(feishuLinksPath(dir));
-		await store.load();
-		expect(store.list()).toHaveLength(0);
+		await expect(store.load()).rejects.toThrow(/feishu.json/);
+		expect(await readFile(feishuLinksPath(dir), "utf8")).toBe("{nope");
 	});
 });

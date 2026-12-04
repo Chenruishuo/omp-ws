@@ -160,6 +160,7 @@ export class App {
 	}
 
 	connect(): void {
+		if (this.ws && this.ws.readyState < WebSocket.CLOSING) return;
 		if (this.reconnectTimer) {
 			clearTimeout(this.reconnectTimer);
 			this.reconnectTimer = null;
@@ -202,7 +203,22 @@ export class App {
 			this.touch();
 			const delay = Math.min(500 * 2 ** this.attempts, 8_000) * (0.7 + Math.random() * 0.6);
 			this.attempts++;
-			this.reconnectTimer = setTimeout(() => this.connect(), delay);
+			this.reconnectTimer = setTimeout(async () => {
+				try {
+					const me = await api.me();
+					if (this.ws) return;
+					if (me.passwordRequired && !me.authenticated) {
+						this.authenticated = false;
+						this.passwordRequired = true;
+						this.conn = "login";
+						this.snapshot = null;
+						this.sessions = [];
+						this.touch();
+						return;
+					}
+				} catch { /* server still offline */ }
+				this.connect();
+			}, delay);
 		};
 		ws.onerror = () => ws.close();
 	}
@@ -253,6 +269,12 @@ export class App {
 				break;
 			case "sessions": {
 				this.sessions = frame.sessions;
+				const current = frame.sessions.find(s => s.id === this.currentId);
+				if (current && this.snapshot) this.snapshot.summary = current;
+				if (this.currentId && !current) {
+					this.send({ t: "unsubscribe", sessionId: this.currentId });
+					this.currentId = this.snapshot = this.snapshotFor = null;
+				}
 				for (const s of frame.sessions) this.checkFinished(s);
 				if (!this.currentId) {
 					const fromHash = location.hash.replace(/^#\/?/, "");
@@ -342,6 +364,18 @@ export class App {
 
 	private applyOmpFrame(snap: SessionSnapshot, frame: { type: string; [k: string]: unknown }): void {
 		switch (frame.type) {
+			case "command_output":
+				if (typeof frame.text === "string") this.toast("info", frame.text);
+				break;
+			case "prompt_result":
+				if (frame.status === "error" && isRecord(frame.error) && typeof frame.error.message === "string") this.toast("error", frame.error.message);
+				break;
+			case "available_commands_update":
+				if (Array.isArray(frame.commands)) snap.commands = frame.commands.filter(c => isRecord(c) && typeof c.name === "string");
+				break;
+			case "notice":
+				if (typeof frame.message === "string") this.toast(frame.level === "error" ? "error" : frame.level === "warning" ? "warning" : "info", frame.message);
+				break;
 			case "message_update": {
 				const ev = frame.assistantMessageEvent;
 				if (!isRecord(ev) || typeof ev.type !== "string") return;
@@ -354,10 +388,10 @@ export class App {
 			}
 			case "message_start": {
 				const msg = frame.message;
-				if (isRecord(msg) && msg.role === "assistant") {
+				if (isRecord(msg) && msg.role === "assistant" && Array.isArray(msg.content)) {
 					const messageId = typeof frame.messageId === "string" ? frame.messageId : "";
 					if (!snap.streaming || snap.streaming.messageId !== messageId) {
-						snap.streaming = { messageId, message: { role: "assistant", content: [] } };
+						snap.streaming = { messageId, message: { ...msg, role: "assistant", content: msg.content } };
 					}
 				}
 				break;

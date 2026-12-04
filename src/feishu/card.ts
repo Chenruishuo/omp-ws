@@ -2,7 +2,7 @@
 // rendering and size-limit trimming. No SDK or hub dependencies.
 import type { UiRequest } from "../shared/protocol.ts";
 import type { JsonRecord } from "../shared/messages.ts";
-import { parseSimpleForm, type FormField, type ParsedForm } from "./form-html.ts";
+import { otherKey, parseSimpleForm, type FormField, type ParsedForm } from "./form-html.ts";
 
 /** Keep the serialized card comfortably under Feishu's ~30 KB card limit. */
 export const CARD_JSON_LIMIT = 28_000;
@@ -87,15 +87,18 @@ function buttonRow(buttons: JsonRecord[]): JsonRecord {
 	};
 }
 
-function selectStatic(name: string, options: { value: string; label: string }[], initial?: string, multiple = false): JsonRecord {
+function selectStatic(name: string, options: { value: string; label: string }[], initial?: string | string[], multiple = false): JsonRecord {
 	const el: JsonRecord = {
 		tag: multiple ? "multi_select_static" : "select_static",
 		name,
 		width: "fill",
 		options: options.map((o) => ({ text: { tag: "plain_text", content: o.label || o.value }, value: o.value })),
 	};
-	if (!multiple && initial) el.initial_option = initial;
-	if (multiple && initial) el.initial_options = [initial];
+	const values = Array.isArray(initial) ? initial : initial === undefined ? [] : [initial];
+	if (values.length) {
+		if (multiple) el.initial_options = values;
+		else el.initial_option = values[0];
+	}
 	return el;
 }
 
@@ -156,6 +159,8 @@ function buildFormContainer(uiId: string, parsed: ParsedForm): JsonRecord {
 			continue;
 		}
 		elements.push(...formFieldElements(item.field));
+		const key = otherKey(item.field, parsed.fields);
+		if (key) elements.push({ tag: "input", name: key, placeholder: { tag: "plain_text", content: "Other (custom answer)" } });
 	}
 	elements.push(buttonRow([button("Submit", { a: "ui", ui: uiId, kind: "form" }, "primary", { action_type: "form_submit", name: `submit_${uiId}` })]));
 	return { tag: "form", name: `uiform_${uiId}`, elements };
@@ -168,9 +173,9 @@ function formFieldElements(field: FormField): JsonRecord[] {
 		case "radio":
 			return [selectStatic(field.name, field.options, field.initial)];
 		case "checkbox":
-			return [selectStatic(field.name, field.options, field.checked[0], true)];
+			return [selectStatic(field.name, field.options, field.checked, true)];
 		case "select":
-			return [selectStatic(field.name, field.options, field.initial[0], field.multiple && field.options.length >= 2)];
+			return [selectStatic(field.name, field.options, field.initial, field.multiple && field.options.length >= 2)];
 		case "text": {
 			const el: JsonRecord = {
 				tag: "input",
@@ -229,7 +234,12 @@ function buildWithBudget(model: TurnCardModel, replyLimit: number): JsonRecord {
 export function buildTurnCard(model: TurnCardModel): JsonRecord {
 	let replyLimit = REPLY_LIMIT;
 	let card = buildWithBudget(model, replyLimit);
-	while (JSON.stringify(card).length > CARD_JSON_LIMIT && replyLimit > 400) {
+	while (Buffer.byteLength(JSON.stringify(card)) > CARD_JSON_LIMIT) {
+		if (replyLimit <= 400) {
+			// Never truncate the text of an approval and leave its Confirm button active.
+			return buildWithBudget({ ...model, title: model.title.slice(0, 60), status: model.status.slice(0, 40), model: undefined,
+				webUrl: undefined, tools: [], pendingUi: [], note: "Card details omitted — view and answer in the web workspace." }, replyLimit);
+		}
 		replyLimit = Math.floor(replyLimit / 2);
 		card = buildWithBudget(model, replyLimit);
 	}

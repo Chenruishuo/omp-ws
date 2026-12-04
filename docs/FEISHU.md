@@ -51,14 +51,15 @@ chat (search its name in Feishu) or invite it into a group.
 ## 2. Configure omp-ws
 
 ```sh
+umask 077
 mkdir -p ~/.omp-ws/secrets
+touch ~/.omp-ws/secrets/feishu.env && chmod 600 ~/.omp-ws/secrets/feishu.env
 cat > ~/.omp-ws/secrets/feishu.env <<'EOF'
 FEISHU_APP_ID=cli_xxxxxxxxxxxxxxxxx
 FEISHU_APP_SECRET=your-app-secret
 # Optional: "feishu" (default, open.feishu.cn) or "lark" (open.larksuite.com)
 #FEISHU_DOMAIN=feishu
 EOF
-chmod 600 ~/.omp-ws/secrets/feishu.env
 ```
 
 The bridge **refuses to start** when the file is group/world readable (it logs
@@ -70,6 +71,7 @@ to disable the bridge. Restart omp-ws after changing it.
 1. In the **web workspace**, open the session you want on your phone and type
    `/link` into its chat input. The workspace replies with a one-time code,
    e.g. `Send "/link AB23CD" to the omp-ws bot in Feishu (valid for 10 minutes).`
+   Minting another code replaces the old one; `/unlink` also revokes an outstanding code.
 2. In **Feishu**, send `/link AB23CD` to the bot (p2p chat or a group the bot
    is in). The chat is now bound to that session — one session per chat;
    re-linking moves the binding and the old chat's card stream stops.

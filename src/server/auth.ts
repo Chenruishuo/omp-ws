@@ -22,16 +22,10 @@ export interface AuthOptions {
 
 /** Strips the port of a Host header value; keeps `[...]` IPv6 brackets. */
 function hostWithoutPort(host: string): string {
-	const trimmed = host.trim().toLowerCase();
-	if (trimmed.startsWith("[")) {
-		const end = trimmed.indexOf("]");
-		return end >= 0 ? trimmed.slice(0, end + 1) : trimmed;
-	}
-	const colon = trimmed.lastIndexOf(":");
-	if (colon >= 0 && !trimmed.slice(colon + 1).includes(":") && /^\d*$/.test(trimmed.slice(colon + 1))) {
-		return trimmed.slice(0, colon);
-	}
-	return trimmed;
+	const s = host.trim().toLowerCase();
+	if (!s.startsWith("[") && s.indexOf(":") !== s.lastIndexOf(":")) return `[${s}]`;
+	const match = /^(\[[a-f\d:.]+\]|[a-z\d._-]+)(?::(\d{1,5}))?$/.exec(s);
+	return match && Number(match[2] ?? 0) <= 65535 ? match[1]! : "";
 }
 
 function digest(value: string): Buffer {
@@ -45,6 +39,7 @@ export class Auth {
 	private readonly allowedHosts: Set<string>;
 	private readonly tokens = new Set<string>();
 	private readonly loginAttempts = new Map<string, number[]>();
+	private nextSweep = 0;
 
 	constructor(options: AuthOptions = {}) {
 		this.passwordRequired = options.password !== undefined && options.password !== "";
@@ -59,28 +54,31 @@ export class Auth {
 	hostAllowed(hostHeader: string | null): boolean {
 		if (hostHeader === null || hostHeader === "") return false;
 		const host = hostWithoutPort(hostHeader);
-		return LOOPBACK_HOSTS[host] === true || this.allowedHosts.has(host);
+		return !!host && (LOOPBACK_HOSTS[host] === true || this.allowedHosts.has(host));
 	}
 
 	/** Origin check for WS upgrades and non-GET routes: absent, or same host. */
 	originAllowed(req: Request): boolean {
 		const origin = req.headers.get("origin");
-		if (origin === null || origin === "" || origin === "null") return origin !== "null";
-		let parsed: URL;
+		if (origin === null) return true;
+		const host = req.headers.get("host");
+		if (!host || !this.hostAllowed(host)) return false;
 		try {
-			parsed = new URL(origin);
+			return origin === new URL(`${this.requestSecure(req) ? "https" : "http"}://${host}`).origin;
 		} catch {
 			return false;
 		}
-		if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
-		const host = req.headers.get("host");
-		if (host === null) return false;
-		return parsed.host.toLowerCase() === host.trim().toLowerCase();
 	}
 
 	/** Constant-time password check with a per-IP rate limit. */
 	tryLogin(password: string, ip: string): { ok: true; token: string } | { ok: false; status: 401 | 429 } {
 		const now = Date.now();
+		if (now >= this.nextSweep) {
+			for (const [key, failures] of this.loginAttempts) {
+				if (now - failures[failures.length - 1]! >= LOGIN_WINDOW_MS) this.loginAttempts.delete(key);
+			}
+			this.nextSweep = now + LOGIN_WINDOW_MS;
+		}
 		const attempts = (this.loginAttempts.get(ip) ?? []).filter(t => now - t < LOGIN_WINDOW_MS);
 		if (attempts.length >= LOGIN_MAX_ATTEMPTS) {
 			this.loginAttempts.set(ip, attempts);
@@ -106,9 +104,10 @@ export class Auth {
 		return token !== null && this.tokens.has(token);
 	}
 
-	logout(req: Request): void {
+	logout(req: Request): string | null {
 		const token = this.cookieToken(req);
 		if (token !== null) this.tokens.delete(token);
+		return token;
 	}
 
 	cookieHeader(token: string, secure: boolean): string {
@@ -129,7 +128,7 @@ export class Auth {
 		}
 	}
 
-	private cookieToken(req: Request): string | null {
+	cookieToken(req: Request): string | null {
 		const cookie = req.headers.get("cookie");
 		if (cookie === null) return null;
 		for (const part of cookie.split(";")) {

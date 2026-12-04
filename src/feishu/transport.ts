@@ -66,12 +66,29 @@ function apiError(what: string, code: unknown, msg: unknown): Error {
 	return new Error(`feishu ${what} failed: code ${typeof code === "number" ? code : "?"} ${typeof msg === "string" ? msg : ""}`.trim());
 }
 
+/** Largest inbound chat image forwarded to the agent (20 MiB, Feishu's own upload cap). */
+const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+
+/** Returns the MIME type from the file's magic bytes; null when it is not a supported image. */
+function sniffImageMime(bytes: Buffer): string | null {
+	if (bytes.length >= 8 && bytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return "image/png";
+	if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
+	if (bytes.length >= 6 && (bytes.subarray(0, 6).equals(Buffer.from("GIF87a")) || bytes.subarray(0, 6).equals(Buffer.from("GIF89a")))) return "image/gif";
+	if (bytes.length >= 12 && bytes.subarray(0, 4).equals(Buffer.from("RIFF")) && bytes.subarray(8, 12).equals(Buffer.from("WEBP"))) return "image/webp";
+	if (bytes.length >= 12 && bytes.subarray(4, 8).equals(Buffer.from("ftyp"))) return "image/heic";
+	return null;
+}
+
 export function createLarkTransport(config: FeishuConfig, log: FeishuLog): LarkTransport {
 	const domain = config.domain === "lark" ? lark.Domain.Lark : lark.Domain.Feishu;
+	// The SDK logs raw Axios errors (including request bodies) on token and API failures.
+	// Emit operation-level diagnostics in the bridge; never pass SDK objects to the logger.
+	const logger = { error: () => log("error", "feishu: SDK request failed"), warn: () => {}, info: () => {}, debug: () => {}, trace: () => {} };
 	const client = new lark.Client({
 		appId: config.appId,
 		appSecret: config.appSecret,
 		domain,
+		logger,
 		loggerLevel: lark.LoggerLevel.error,
 	});
 	let wsClient: lark.WSClient | null = null;
@@ -128,6 +145,7 @@ export function createLarkTransport(config: FeishuConfig, log: FeishuLog): LarkT
 				appId: config.appId,
 				appSecret: config.appSecret,
 				domain,
+				logger,
 				loggerLevel: lark.LoggerLevel.error,
 				autoReconnect: true,
 				onReady: () => log("info", "feishu: long connection established"),
@@ -174,13 +192,17 @@ export function createLarkTransport(config: FeishuConfig, log: FeishuLog): LarkT
 				path: { message_id: messageId, file_key: fileKey },
 			});
 			const chunks: Buffer[] = [];
+			let received = 0;
 			for await (const chunk of res.getReadableStream()) {
-				chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array));
+				const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+				received += buf.byteLength;
+				if (received > MAX_IMAGE_BYTES) throw new Error(`image ${fileKey} exceeds ${MAX_IMAGE_BYTES} bytes`);
+				chunks.push(buf);
 			}
-			const headers: unknown = res.headers;
-			const contentType = isRecord(headers) && typeof headers["content-type"] === "string" ? headers["content-type"] : "";
-			const mimeType = contentType.startsWith("image/") ? contentType.split(";")[0]! : "image/png";
-			return { type: "image", mimeType, data: Buffer.concat(chunks).toString("base64") };
+			const bytes = Buffer.concat(chunks);
+			const mimeType = sniffImageMime(bytes);
+			if (mimeType === null) throw new Error(`downloaded resource ${fileKey} is not a supported image`);
+			return { type: "image", mimeType, data: bytes.toString("base64") };
 		},
 	};
 }

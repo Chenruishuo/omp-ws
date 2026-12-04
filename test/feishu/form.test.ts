@@ -177,7 +177,7 @@ describe("pending UI through the bridge", () => {
 		const s = await linkedSetup();
 		s.session.emit({ kind: "message", message: { index: 0, message: { role: "user", content: "work", attribution: "user" } } });
 		await settle();
-		const reply = await s.transport.cardAction({ chatId: "oc_1", value: { a: "abort" } });
+		const reply = await s.transport.cardAction({ chatId: "oc_1", messageId: s.transport.sentCards[0]!.messageId, value: { a: "abort" } });
 		expect(reply?.toast?.content).toContain("Abort");
 		expect(s.session.commands.some((c) => c.cmd.type === "abort")).toBe(true);
 	});

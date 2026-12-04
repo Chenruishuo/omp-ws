@@ -33,7 +33,7 @@ export function InsertButton({
 					return;
 				}
 				const range = selection.getRangeAt(0);
-				const content = container.querySelector(contentSelector);
+				const content = container.matches(contentSelector) ? container : container.querySelector(contentSelector);
 				if (!content || !content.contains(range.commonAncestorContainer)) {
 					setPos(null);
 					return;
@@ -108,6 +108,8 @@ const COMMENT_BY_LANG: Record<string, [string, string]> = {
 export function fencedBlock(header: string, text: string, language: string): string {
 	const [open, close] = COMMENT_BY_LANG[language] ?? ["// ", ""];
 	const body = text.replace(/\n$/, "");
-	const fence = body.includes("```") ? "````" : "```";
+	let length = 3;
+	for (const match of body.matchAll(/`{3,}/g)) length = Math.max(length, match[0].length + 1);
+	const fence = "`".repeat(length);
 	return `${fence}${language}\n${open}${header}${close}\n${body}\n${fence}`;
 }

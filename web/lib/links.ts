@@ -75,8 +75,8 @@ export function parseLink(href: string, cwd: string): LinkTarget | null {
 		if (!spec.rest.startsWith("/")) return null;
 		return { kind: "file", path: spec.rest, ...lineProps(spec) };
 	}
-	if (/^[a-z][a-z0-9+.-]*:/i.test(href)) return null; // other schemes
 	const spec = splitLineSpec(href);
+	if (/^[a-z][a-z0-9+.-]*:/i.test(spec.rest)) return null; // not a filename's trailing :line
 	const path = spec.rest.startsWith("/") ? spec.rest : resolvePath(cwd, spec.rest);
 	if (!spec.rest) return null;
 	return { kind: "file", path, ...lineProps(spec) };
@@ -99,5 +99,5 @@ export function imageSrc(src: string, cwd: string): string {
 	let path = src;
 	if (/^file:\/\//i.test(src)) path = src.replace(/^file:\/\/[^/]*/i, "");
 	if (!path.startsWith("/")) path = resolvePath(cwd, path);
-	return `/api/fs/raw?path=${encodeURIComponent(path)}`;
+	return `/api/fs/raw?path=${encodeURIComponent(path)}${/\.svg$/i.test(path) ? "&render=1" : ""}`;
 }

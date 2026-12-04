@@ -216,16 +216,14 @@ function AskCard({ req }: { req: UiRequest & { method: "ask" } }) {
 
 /** Injects the automatic "Other" rows into rendered radio/checkbox groups. */
 function injectOtherRows(form: HTMLFormElement): void {
-	const groups: Record<string, HTMLInputElement[]> = {};
+	const groups: Record<string, HTMLInputElement[]> = Object.create(null);
 	for (const el of [...form.querySelectorAll<HTMLInputElement>("input[type=radio][name],input[type=checkbox][name]")]) {
-		(groups[el.name] ??= []).push(el);
+		(groups[`${el.type}:${el.name}`] ??= []).push(el);
 	}
-	for (const [name, inputs] of Object.entries(groups)) {
-		const type = inputs[0]?.type;
-		if (!type) continue;
-		const sameType = inputs.filter(i => i.type === type);
+	for (const sameType of Object.values(groups)) {
+		const { type, name } = sameType[0]!;
 		if (sameType.length < 2) continue;
-		const labels = sameType.map(input => input.closest("label")?.textContent?.trim() || input.value);
+		const labels = sameType.map(input => input.labels?.[0]?.textContent?.trim() || input.value);
 		if (!groupTakesOther(labels)) continue;
 		const row = document.createElement("label");
 		row.className = "form-other-row";
@@ -252,6 +250,7 @@ function injectOtherRows(form: HTMLFormElement): void {
 function extractControls(form: HTMLFormElement): ControlInfo[] {
 	const controls: ControlInfo[] = [];
 	for (const el of [...form.elements]) {
+		if (el.matches(":disabled") && !(el instanceof HTMLInputElement && (el.type === "radio" || el.type === "checkbox"))) continue;
 		if (el instanceof HTMLInputElement) {
 			if (el.type === "submit" || el.type === "button" || el.type === "reset" || el.type === "file" || el.type === "image") continue;
 			if (el.dataset.ompwsOther === "1") {
@@ -265,7 +264,7 @@ function extractControls(form: HTMLFormElement): ControlInfo[] {
 				type: el.type,
 				value: el.value,
 				checked: el.checked,
-				disabled: el.disabled,
+				disabled: el.matches(":disabled"),
 				required: el.required,
 				min: el.min,
 				max: el.max,
@@ -274,12 +273,15 @@ function extractControls(form: HTMLFormElement): ControlInfo[] {
 				...(el.pattern ? { pattern: el.pattern } : {}),
 			});
 		} else if (el instanceof HTMLSelectElement) {
+			const options = [...el.options];
+			const enabled = new Set(options.filter(o => !o.matches(":disabled")).map(o => o.value));
 			controls.push({
 				name: el.name,
 				type: el.multiple ? "select-multiple" : "select",
 				value: el.value,
-				options: [...el.options].map(o => o.value),
-				selected: [...el.selectedOptions].map(o => o.value),
+				options: options.map(o => o.value),
+				disabledOptions: options.filter(o => !enabled.has(o.value)).map(o => o.value),
+				selected: [...el.selectedOptions].filter(o => !o.matches(":disabled")).map(o => o.value),
 				disabled: el.disabled,
 				required: el.required,
 			});
@@ -315,10 +317,6 @@ function FormCard({ req }: { req: UiRequest & { method: "form" } }) {
 	const submit = () => {
 		const form = ref.current;
 		if (!form) return;
-		if (!form.checkValidity()) {
-			form.reportValidity();
-			return;
-		}
 		const { data, issues } = serializeControls(extractControls(form));
 		if (issues.length > 0) {
 			setError(issues.map(issue => `${issue.name}: ${issue.message}`).join("; "));
@@ -333,6 +331,7 @@ function FormCard({ req }: { req: UiRequest & { method: "form" } }) {
 			<form
 				ref={ref}
 				class="ui-form"
+				noValidate
 				onSubmit={e => {
 					e.preventDefault();
 					submit();

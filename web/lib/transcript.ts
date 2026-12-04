@@ -31,6 +31,7 @@ export type TranscriptItem =
 	| { kind: "user"; key: string; message: UserMessage }
 	| { kind: "text"; key: string; text: string; streaming: boolean }
 	| { kind: "thinking"; key: string; text: string; streaming: boolean }
+	| { kind: "image"; key: string; src: string }
 	| { kind: "tools"; key: string; rows: ToolRow[] }
 	| { kind: "error"; key: string; message: string }
 	| { kind: "divider"; key: string; role: string; text: string };
@@ -66,6 +67,7 @@ export function buildTranscript({ messages, streaming, runningTools }: BuildInpu
 	const running = new Set((runningTools ?? []).map(tool => tool.toolCallId));
 	const partials = new Map((runningTools ?? []).map(tool => [tool.toolCallId, tool.partial]));
 
+	const paired = new Set<string>();
 	const items: TranscriptItem[] = [];
 	const pushTool = (row: ToolRow) => {
 		const last = items[items.length - 1];
@@ -82,8 +84,11 @@ export function buildTranscript({ messages, streaming, runningTools }: BuildInpu
 				if (block.text.trim()) items.push({ kind: "text", key: blockKey, text: block.text, streaming: lastBlock });
 			} else if (block.type === "thinking" && typeof block.thinking === "string") {
 				if (block.thinking.trim()) items.push({ kind: "thinking", key: blockKey, text: block.thinking, streaming: lastBlock });
+			} else if (block.type === "image" && typeof block.data === "string" && typeof block.mimeType === "string") {
+				items.push({ kind: "image", key: blockKey, src: `data:${block.mimeType};base64,${block.data}` });
 			} else if (isToolCall(block)) {
 				const result = results.get(block.id);
+				if (result) paired.add(block.id);
 				const status: ToolStatus = result ? (result.isError ? "error" : "ok") : running.has(block.id) || live ? "running" : "pending";
 				pushTool({
 					key: blockKey,
@@ -108,7 +113,12 @@ export function buildTranscript({ messages, streaming, runningTools }: BuildInpu
 	for (const dm of messages) {
 		const key = `m${dm.index}`;
 		const message = dm.message;
-		if (isToolResult(message)) continue;
+		if (isToolResult(message)) {
+			// The call can be outside the loaded page. Keep its result visible until it is paired.
+			if (!paired.has(message.toolCallId)) pushTool({ key, toolCallId: message.toolCallId, name: message.toolName, args: {}, label: message.toolName,
+				status: message.isError ? "error" : "ok", result: message });
+			continue;
+		}
 		if (isUser(message)) {
 			items.push({ kind: "user", key, message });
 			continue;

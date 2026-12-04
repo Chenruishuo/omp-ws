@@ -47,15 +47,16 @@ export function matchInlineMath(src: string): MathMatch | null {
 	const after = src[1];
 	// No space (or line break) right after the opening `$`, and not another `$`.
 	if (after === undefined || /\s/.test(after) || after === "$") return null;
-	// Scan closing candidates; skip ones that fail the rules.
-	for (let i = 2; i < src.length; i++) {
+	// An unescaped dollar cannot be both part of this TeX and a later opener.
+	for (let i = 1; i < src.length; i++) {
 		const ch = src[i];
 		if (ch === "\n") return null; // inline math stays on one line
+		if (ch === "\\" && (src[i + 1] === "$" || src[i + 1] === "\\")) { i++; continue; }
 		if (ch !== "$") continue;
 		const before = src[i - 1];
 		const following = src[i + 1];
-		if (before !== undefined && /\s/.test(before)) continue; // no space before closing `$`
-		if (following !== undefined && /\d/.test(following)) continue; // `$3–$5` style ranges
+		if (before !== undefined && /\s/.test(before)) return null;
+		if (following !== undefined && /\d/.test(following)) return null;
 		const tex = src.slice(1, i);
 		if (!tex.trim()) return null;
 		if (!texLooksLikeMath(tex)) return null;

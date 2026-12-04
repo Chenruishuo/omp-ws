@@ -40,6 +40,10 @@ export class FakeSession implements SessionHandle {
 	}
 
 	async snapshot(): Promise<SessionSnapshot> {
+		return this.currentSnapshot();
+	}
+
+	currentSnapshot(): SessionSnapshot {
 		return {
 			summary: this.summaryData,
 			messages: [],

@@ -141,25 +141,38 @@ export async function handleFsRaw(rawPath: string | null, render: boolean): Prom
 	const file = Bun.file(path);
 	const st = await stat(path).catch(() => null);
 	if (!st || !st.isFile()) return errorResponse(`Not a file: ${path}`, 404);
-	const headers: Record<string, string> = { "X-Content-Type-Options": "nosniff" };
+	const headers: Record<string, string> = { "X-Content-Type-Options": "nosniff", "Content-Security-Policy": CANVAS_CSP };
 	const guessed = file.type && file.type.length > 0 ? file.type : "application/octet-stream";
 	const isMarkup = /^(text\/html|image\/svg|application\/xhtml)/.test(guessed);
 	if (isMarkup && !render) {
 		headers["Content-Type"] = "text/plain; charset=utf-8";
 	} else {
 		headers["Content-Type"] = guessed;
-		if (isMarkup) headers["Content-Security-Policy"] = CANVAS_CSP;
 	}
 	return new Response(file, { headers });
 }
 
 // -- git ---------------------------------------------------------------------
 
-async function git(cwd: string, args: string[]): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+async function git(cwd: string, args: string[], limit?: number): Promise<{ ok: boolean; stdout: string; stderr: string; truncated: boolean }> {
 	const proc = Bun.spawn({ cmd: ["git", "-C", cwd, ...args], stdout: "pipe", stderr: "pipe", stdin: "ignore" });
-	const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+	let truncated = false;
+	const readOutput = async () => {
+		if (limit === undefined) return new Response(proc.stdout).text();
+		const decoder = new TextDecoder();
+		let left = limit, text = "";
+		for await (const bytes of proc.stdout) {
+			if (bytes.byteLength > left) truncated = true;
+			if (!left) continue;
+			const kept = bytes.byteLength > left ? bytes.subarray(0, left) : bytes;
+			text += decoder.decode(kept, { stream: true });
+			left -= kept.byteLength;
+		}
+		return truncated ? text : text + decoder.decode();
+	};
+	const [stdout, stderr] = await Promise.all([readOutput(), new Response(proc.stderr).text()]);
 	const code = await proc.exited;
-	return { ok: code === 0, stdout, stderr };
+	return { ok: code === 0, stdout, stderr, truncated };
 }
 
 export async function handleGitStatus(rawCwd: string | null): Promise<Response> {
@@ -172,11 +185,16 @@ export async function handleGitStatus(rawCwd: string | null): Promise<Response> 
 	if (branch.ok) status.branch = branch.stdout.trim();
 	const head = await git(cwd, ["rev-parse", "HEAD"]);
 	if (head.ok) status.head = head.stdout.trim();
-	const porcelain = await git(cwd, ["status", "--porcelain"]);
-	if (porcelain.ok) {
-		for (const line of porcelain.stdout.split("\n")) {
+	const porcelain = await git(cwd, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
+	if (!porcelain.ok) return errorResponse(porcelain.stderr.trim() || "git status failed", 400);
+	{
+		const records = porcelain.stdout.split("\0");
+		for (let i = 0; i < records.length; i++) {
+			const line = records[i]!;
 			if (line.length < 4) continue;
-			status.files.push({ index: line[0] ?? " ", worktree: line[1] ?? " ", path: line.slice(3) });
+			const index = line[0]!, worktree = line[1]!;
+			status.files.push({ index, worktree, path: line.slice(3) });
+			if (/[RC]/.test(index + worktree)) i++; // -z emits the original name after the destination
 		}
 	}
 	return json(status);
@@ -188,28 +206,24 @@ export async function handleGitDiff(rawCwd: string | null, rev: string | null, p
 	const root = await git(cwd, ["rev-parse", "--show-toplevel"]);
 	if (!root.ok) return errorResponse("Not a git repository", 404);
 	const target = rev === null || rev === "" ? "HEAD" : rev;
+	if (target.startsWith("-")) return errorResponse("Invalid revision", 400);
 	let args: string[];
 	let label: string;
 	if (target.includes("..")) {
-		args = ["diff", target];
+		args = ["diff", "--no-ext-diff", "--no-textconv", target];
 		label = target;
 	} else if (target === "HEAD") {
-		args = ["diff", "HEAD"];
+		args = ["diff", "--no-ext-diff", "--no-textconv", "HEAD"];
 		label = "HEAD..worktree";
 	} else {
-		args = ["show", "--format=", "--patch", target];
+		args = ["show", "--no-ext-diff", "--no-textconv", "--format=", "--patch", target];
 		label = `${target}^..${target}`;
 	}
-	if (path !== null && path !== "") args.push("--", path);
-	const result = await git(cwd, args);
+	args.push("--");
+	if (path !== null && path !== "") args.push(path);
+	const result = await git(cwd, args, MAX_DIFF_BYTES);
 	if (!result.ok) return errorResponse(result.stderr.trim() || "git diff failed", 400);
-	let diff = result.stdout;
-	let truncated = false;
-	if (diff.length > MAX_DIFF_BYTES) {
-		diff = diff.slice(0, MAX_DIFF_BYTES);
-		truncated = true;
-	}
-	const payload: GitDiff = { root: root.stdout.trim(), diff, label };
-	if (truncated) payload.truncated = true;
+	const payload: GitDiff = { root: root.stdout.trim(), diff: result.stdout, label };
+	if (result.truncated) payload.truncated = true;
 	return json(payload);
 }

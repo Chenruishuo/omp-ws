@@ -119,6 +119,15 @@ describe("card throttling", () => {
 });
 
 describe("card trimming", () => {
+	test("an oversized UTF-8 approval falls back to the web without a misleading confirm button", () => {
+		const card = buildTurnCard({ title: "t", status: "waiting", prompt: "", reply: "", running: true, tools: [],
+			pendingUi: [{ id: "x", method: "confirm", title: "Approve?", message: "中".repeat(11000) }] });
+		const json = JSON.stringify(card);
+		expect(Buffer.byteLength(json)).toBeLessThanOrEqual(CARD_JSON_LIMIT);
+		expect(json).toContain("web workspace");
+		expect(json).not.toContain('"kind":"confirm"');
+	});
+
 	test("trimTop keeps the tail and notes the cut", () => {
 		const text = Array.from({ length: 200 }, (_, i) => `line ${i}`).join("\n");
 		const trimmed = trimTop(text, 300);

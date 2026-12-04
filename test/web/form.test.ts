@@ -97,6 +97,19 @@ describe("serializeControls", () => {
 		expect(data).toEqual({ s: "b", m: ["x", "z"] });
 	});
 
+	test("a visible select overrides its same-name hidden default and duplicate option values are sent once", () => {
+		const { data } = serializeControls([{ name: "kind", type: "hidden", value: "default" },
+			{ name: "kind", type: "select", value: "chosen", selected: ["chosen"] }, checkbox("flag", "x", true), checkbox("flag", "x", true)]);
+		expect(data).toEqual({ kind: "chosen", flag: ["x"] });
+	});
+
+	test("a shared name uses the selected field's shape, while a required incompatible field is still checked", () => {
+		const controls = [radio("x", "a"), checkbox("x", "b", true), checkbox("x", "c")];
+		expect(serializeControls(controls)).toEqual({ data: { x: ["b"] }, issues: [] });
+		controls[0]!.required = true;
+		expect(serializeControls(controls).issues[0]?.name).toBe("x");
+	});
+
 	test("multi-select with a single option → lone value", () => {
 		const { data } = serializeControls([{ name: "m", type: "select-multiple", value: "", options: ["only"], selected: ["only"] }]);
 		expect(data).toEqual({ m: "only" });

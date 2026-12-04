@@ -75,11 +75,12 @@ const BY_NAME: Record<string, string> = {
 export function languageForPath(path: string): string {
 	const base = path.split("/").pop() ?? path;
 	const lowered = base.toLowerCase();
-	const named = BY_NAME[lowered.replace(/\.(txt|in)$/, "")] ?? BY_NAME[lowered];
-	if (named) return named;
+	const name = lowered.replace(/\.(txt|in)$/, "");
+	if (Object.hasOwn(BY_NAME, name)) return BY_NAME[name]!;
 	const dot = lowered.lastIndexOf(".");
 	if (dot < 0) return "";
-	return BY_EXT[lowered.slice(dot + 1)] ?? "";
+	const ext = lowered.slice(dot + 1);
+	return Object.hasOwn(BY_EXT, ext) ? BY_EXT[ext]! : "";
 }
 
 const IMAGE_EXT: Record<string, true> = { png: true, jpg: true, jpeg: true, gif: true, webp: true, bmp: true, ico: true, avif: true, svg: true };

@@ -44,6 +44,8 @@ export interface SessionRecord {
 	model?: string;
 	thinkingLevel?: string;
 	name?: string;
+	/** Preserve requested launch overrides across restarts until the first successful spawn. */
+	launchPending?: true;
 	createdAt: number;
 	lastActivityAt: number;
 	lastAssistantAt?: number;
@@ -166,13 +168,17 @@ export class WorkspaceSession implements SessionHandle {
 
 	async snapshot(): Promise<SessionSnapshot> {
 		await this.ensureStarted();
+		return this.currentSnapshot();
+	}
+
+	currentSnapshot(): SessionSnapshot {
 		const tail = this.transcript.slice(-SNAPSHOT_TAIL);
 		return {
 			summary: this.summary(),
 			messages: tail,
 			hasMore: this.transcript.length > tail.length,
 			streaming: this.streaming ? { messageId: this.streaming.messageId, message: structuredClone(this.streaming.message) } : null,
-			runningTools: [...this.runningTools.values()],
+			runningTools: [...this.runningTools.values()].map(tool => ({ ...tool })),
 			pendingUi: [...this.pendingUi.values()],
 			state: this.state,
 			subagents: this.subagents,
@@ -193,6 +199,8 @@ export class WorkspaceSession implements SessionHandle {
 				if (intercepted !== null) return intercepted;
 			}
 			if (cmd.type === "older_messages") return this.olderMessages(cmd.before, cmd.limit);
+			// session_start hooks may be waiting for this reply before negotiation can finish.
+			if (cmd.type === "ui_response" && this.client && !this.closed) return await this.runCommand(cmd);
 			await this.ensureStarted();
 			return await this.runCommand(cmd);
 		} catch (err) {
@@ -203,6 +211,10 @@ export class WorkspaceSession implements SessionHandle {
 	}
 
 	// -- hub-facing extras ----------------------------------------------------
+
+	publishSummary(summary: SessionSummary): void {
+		this.emitEvent({ kind: "summary", summary });
+	}
 
 	setFeishuLinked(linked: boolean): void {
 		if (this.feishuLinked === linked) return;
@@ -222,7 +234,7 @@ export class WorkspaceSession implements SessionHandle {
 
 	// -- spawning ---------------------------------------------------------------
 
-	private async ensureStarted(): Promise<void> {
+	async ensureStarted(): Promise<void> {
 		if (this.closed) throw new WorkspaceError("Session is closed", "session_closed");
 		if (this.phase === "ready" && this.client && !this.client.exited) return;
 		this.startPromise ??= this.spawn().finally(() => {
@@ -253,12 +265,16 @@ export class WorkspaceSession implements SessionHandle {
 			const text = await this.canvas.show(toolArgs);
 			return { content: [{ type: "text", text }] };
 		});
-		client.onFrame(frame => this.handleFrame(frame));
+		client.onFrame(frame => { if (this.client === client) this.handleFrame(frame); });
 		client.onExit(info => this.handleExit(client, info));
 		this.client = client;
 		try {
 			await client.start();
 			await client.request({ type: "set_event_filter", events: null, messageUpdates: "delta" });
+			await client.request({ type: "set_ask_dialog", enabled: true }).catch((err: unknown) => {
+				if (!(err instanceof RpcError) || client.exited) throw err;
+				this.hooks.log("warn", "omp ask dialog unavailable; using select/editor dialogs");
+			});
 			await client.request({ type: "set_subagent_subscription", level: "progress" });
 			await client.sendHostTools();
 			this.applyState(await client.request({ type: "get_state" }), { emit: false, allowReload: false });
@@ -273,10 +289,13 @@ export class WorkspaceSession implements SessionHandle {
 			await this.loadHistory();
 			this.phase = "ready";
 			this.fresh = false;
+			delete this.record.launchPending;
 			this.hooks.notifyChanged();
 		} catch (err) {
 			const msg = errorMessage(err);
 			this.phase = "error";
+			this.pendingUi.clear();
+			this.emitEvent({ kind: "ui_pending", pendingUi: [] });
 			this.lastError = msg;
 			this.client = null;
 			void client.close();
@@ -310,22 +329,31 @@ export class WorkspaceSession implements SessionHandle {
 	private async loadHistory(): Promise<void> {
 		const client = this.client;
 		if (!client) return;
-		let collected: unknown[] = [];
+		const sessionId = this.record.ompSessionId;
+		const install = (messages: unknown[]) => {
+			if (client === this.client && sessionId === this.record.ompSessionId) this.installHistory(messages);
+		};
+		const collected: unknown[] = [];
+		let cursor: string | undefined;
 		try {
-			let cursor: string | undefined;
-			for (;;) {
-				const page = await client.request({ type: "get_messages_page", ...(cursor !== undefined ? { cursor } : {}), limit: 100 });
-				if (!isRecord(page) || !Array.isArray(page.messages)) throw new RpcError("Malformed get_messages_page response");
-				collected.push(...page.messages);
-				const next = typeof page.nextCursor === "string" && page.nextCursor.length > 0 ? page.nextCursor : undefined;
-				if (next === undefined) break;
-				cursor = next;
-			}
-		} catch {
-			collected = [];
-			const data = await client.request({ type: "get_messages" });
-			if (isRecord(data) && Array.isArray(data.messages)) collected = data.messages;
+			do {
+				await client.request({ type: "get_messages_page", cursor, limit: 100 }, { onData: page => {
+					if (!isRecord(page) || !Array.isArray(page.messages)) throw new RpcError("Malformed get_messages_page response");
+					collected.push(...page.messages);
+					cursor = typeof page.nextCursor === "string" && page.nextCursor ? page.nextCursor : undefined;
+					if (!cursor) install(collected);
+				} });
+			} while (cursor);
+		} catch (err) {
+			if (!(err instanceof RpcError) || (err.code !== "session_busy" && err.code !== "stale_cursor")) throw err;
+			await client.request({ type: "get_messages" }, { onData: data => {
+				if (!isRecord(data) || !Array.isArray(data.messages)) throw new RpcError("Malformed get_messages response");
+				install(data.messages);
+			} });
 		}
+	}
+
+	private installHistory(collected: unknown[]): void {
 		const messages = collected.filter((m): m is AgentMessage => isRecord(m) && typeof m.role === "string");
 		this.transcript = messages.map((message, index) => ({ index, message: slimMessage(message) }));
 		this.firstUserText = undefined;
@@ -364,8 +392,8 @@ export class WorkspaceSession implements SessionHandle {
 			case "message_start": {
 				const message = frame.message;
 				const messageId = typeof frame.messageId === "string" ? frame.messageId : "";
-				if (messageId && isRecord(message) && message.role === "assistant" && (!this.streaming || this.streaming.messageId !== messageId)) {
-					this.streaming = { messageId, message: { role: "assistant", content: [] } };
+				if (messageId && isRecord(message) && message.role === "assistant" && Array.isArray(message.content) && this.streaming?.messageId !== messageId) {
+					this.streaming = { messageId, message: structuredClone({ ...message, role: "assistant", content: message.content }) };
 				}
 				this.forward(frame);
 				return;
@@ -420,6 +448,8 @@ export class WorkspaceSession implements SessionHandle {
 				this.forward(frame);
 				this.scheduleStateRefresh();
 				return;
+			case "session_info_update":
+			case "prompt_result":
 			case "model_changed":
 			case "thinking_level_changed":
 			case "goal_updated":
@@ -528,7 +558,9 @@ export class WorkspaceSession implements SessionHandle {
 		const client = this.client;
 		if (!client || client.exited || this.closed) return;
 		try {
-			this.applyState(await client.request({ type: "get_state" }), { emit: true, allowReload: true });
+			await client.request({ type: "get_state" }, { onData: data => {
+				if (client === this.client) this.applyState(data, { emit: true, allowReload: true });
+			} });
 		} catch (err) {
 			this.hooks.log("warn", `get_state refresh failed: ${errorMessage(err)}`);
 		}
@@ -633,7 +665,14 @@ export class WorkspaceSession implements SessionHandle {
 				}
 				if (cmd.images !== undefined && cmd.images.length > 0) payload.images = cmd.images;
 				// Resolves on admission (the prompt response), not on turn end.
-				return await client.request(payload, { timeoutMs: null });
+				const data = await client.request(payload, { timeoutMs: null });
+				if (isRecord(data) && data.agentInvoked === false) {
+					// A locally completed slash command (e.g. /clear) can rewrite the
+					// visible history without changing the session id.
+					void this.reloadHistory();
+					this.scheduleStateRefresh();
+				}
+				return data;
 			}
 			case "abort":
 				return await client.request({ type: "abort" });
@@ -648,15 +687,16 @@ export class WorkspaceSession implements SessionHandle {
 				if (!this.pendingUi.has(id)) {
 					throw new WorkspaceError("This request was already answered", "ui_already_answered");
 				}
+				client.sendUiResponse(cmd.response);
 				this.pendingUi.delete(id);
 				this.emitEvent({ kind: "ui_pending", pendingUi: [...this.pendingUi.values()] });
 				this.hooks.notifyChanged();
-				client.sendUiResponse(cmd.response);
 				return { ok: true };
 			}
 			case "set_model": {
 				const payload: JsonRecord = { type: "set_model", provider: cmd.provider, modelId: cmd.modelId };
 				if (cmd.thinkingLevel !== undefined) payload.thinkingLevel = cmd.thinkingLevel;
+				if (cmd.role !== undefined) payload.role = cmd.role;
 				const data = await client.request(payload);
 				this.scheduleStateRefresh();
 				return data;

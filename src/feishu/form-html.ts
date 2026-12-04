@@ -27,9 +27,11 @@ const ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"'
 
 export function decodeEntities(text: string): string {
 	return text.replace(/&(#\d+|#x[0-9a-fA-F]+|[a-zA-Z]+\d*);/g, (whole, body: string) => {
-		if (body.startsWith("#x") || body.startsWith("#X")) return String.fromCodePoint(parseInt(body.slice(2), 16));
-		if (body.startsWith("#")) return String.fromCodePoint(parseInt(body.slice(1), 10));
-		return ENTITIES[body] ?? whole;
+		if (body.startsWith("#")) {
+			const cp = body.startsWith("#x") ? parseInt(body.slice(2), 16) : Number(body.slice(1));
+			return cp > 0 && cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff) ? String.fromCodePoint(cp) : "\uFFFD";
+		}
+		return Object.hasOwn(ENTITIES, body) ? ENTITIES[body]! : whole;
 	});
 }
 
@@ -92,7 +94,7 @@ export function parseSimpleForm(html: string): ParsedForm | null {
 	let textBuffer = "";
 	/** Option whose label is the next text run (radio/checkbox just seen). */
 	let awaitingLabel: FormOption | null = null;
-	let select: { field: Extract<FormField, { kind: "select" }>; option: FormOption | null } | null = null;
+	let select: { field: Extract<FormField, { kind: "select" }>; option: FormOption | null; selected: FormOption[] } | null = null;
 	let textarea: { field: Extract<FormField, { kind: "text" }>; buffer: string } | null = null;
 
 	const flushText = (): void => {
@@ -125,9 +127,11 @@ export function parseSimpleForm(html: string): ParsedForm | null {
 			continue;
 		}
 		const tag = token.name;
+		// These constraints cannot be represented faithfully by the card controls.
+		if (["disabled", "readonly", "required", "min", "max", "minlength", "maxlength", "pattern", "step"].some(k => k in token.attrs)) return null;
 		if (textarea) {
 			if (tag === "textarea" && token.closing) {
-				textarea.field.initial = textarea.buffer.trim();
+				textarea.field.initial = textarea.buffer;
 				textarea = null;
 			} else {
 				return null; // markup inside textarea: not simple
@@ -141,7 +145,8 @@ export function parseSimpleForm(html: string): ParsedForm | null {
 					select.option = null;
 				} else {
 					const option: FormOption = { value: token.attrs.value ?? "", label: "" };
-					if ("selected" in token.attrs) select.field.initial.push(option.value);
+					if ("value" in token.attrs && token.attrs.value === "") return null; // a card option cannot carry an empty value
+					if ("selected" in token.attrs) select.selected.push(option);
 					select.field.options.push(option);
 					select.option = option;
 				}
@@ -153,6 +158,8 @@ export function parseSimpleForm(html: string): ParsedForm | null {
 					if (!option.label) option.label = option.value;
 					if (!option.value) option.value = option.label;
 				}
+				const chosen = select.selected.length ? select.selected : !select.field.multiple ? select.field.options.slice(0, 1) : [];
+				select.field.initial = chosen.map(o => o.value);
 				select = null;
 				continue;
 			}
@@ -216,7 +223,7 @@ export function parseSimpleForm(html: string): ParsedForm | null {
 					initial: [],
 				};
 				if (!addField(field)) return null;
-				select = { field, option: null };
+				select = { field, option: null, selected: [] };
 				break;
 			}
 			case "textarea": {
@@ -257,6 +264,14 @@ export function parseSimpleForm(html: string): ParsedForm | null {
 	return { items, fields: [...fieldsByName.values()] };
 }
 
+/** Name of the synthetic free-text answer without shadowing an actual control. */
+export function otherKey(field: FormField, fields: readonly FormField[]): string | undefined {
+	if ((field.kind !== "checkbox" && field.kind !== "radio") || field.options.length < 2 || field.options.some(o => o.label.trim().toLowerCase() === "other")) return undefined;
+	let key = `other_${fields.indexOf(field)}`;
+	while (fields.some(f => f.name === key)) key += "_";
+	return key;
+}
+
 function submittedStrings(raw: unknown): string[] {
 	if (typeof raw === "string") return raw ? [raw] : [];
 	if (typeof raw === "number" || typeof raw === "boolean") return [String(raw)];
@@ -271,22 +286,29 @@ function submittedStrings(raw: unknown): string[] {
  * multi-selects of 2+ options give arrays, number inputs give numbers, hidden
  * inputs keep the form's own values.
  */
-export function formValueToUiData(fields: readonly FormField[], formValue: unknown): Record<string, string | number | string[]> {
+export function formValueToUiData(fields: readonly FormField[], formValue: unknown): Record<string, string | number | string[]> | null {
 	const submitted = isRecord(formValue) ? formValue : {};
-	const data: Record<string, string | number | string[]> = {};
+	const data: Record<string, string | number | string[]> = Object.create(null);
 	for (const field of fields) {
 		const raw = submitted[field.name];
+		const key = otherKey(field, fields);
+		const extra = key ? submitted[key] : undefined;
+		const custom = typeof extra === "string" ? extra.trim() : "";
+		if (field.kind === "select" || field.kind === "radio" || field.kind === "checkbox") {
+			if (submittedStrings(raw).some(v => !field.options.some(option => option.value === v))) return null;
+		}
 		switch (field.kind) {
 			case "hidden":
 				data[field.name] = field.value;
 				break;
 			case "radio": {
 				const values = submittedStrings(raw);
-				if (values.length > 0) data[field.name] = values[0]!;
+				if (custom) data[field.name] = custom;
+				else if (values.length > 0) data[field.name] = values[0]!;
 				break;
 			}
 			case "checkbox": {
-				const values = [...new Set(submittedStrings(raw))];
+				const values = [...new Set([...submittedStrings(raw), ...(custom ? [custom] : [])])];
 				if (field.options.length >= 2) data[field.name] = values;
 				else if (values.length > 0) data[field.name] = values[0]!;
 				break;
@@ -302,7 +324,8 @@ export function formValueToUiData(fields: readonly FormField[], formValue: unkno
 				if (field.inputType === "number") {
 					if (text.trim() !== "") {
 						const num = Number(text);
-						if (!Number.isNaN(num)) data[field.name] = num;
+						if (!Number.isFinite(num)) return null;
+						data[field.name] = num;
 					}
 				} else {
 					data[field.name] = text;

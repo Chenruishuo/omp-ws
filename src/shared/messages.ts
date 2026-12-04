@@ -30,8 +30,7 @@ function isBlock(value: unknown): value is ContentBlock {
 export function applyAssistantDelta(message: AssistantMessage, event: AssistantDeltaEvent): AssistantMessage {
 	const ev: JsonRecord = event;
 	if (ev.type === "start" && isRecord(ev.message) && Array.isArray(ev.message.content)) {
-		const restarted: AssistantMessage = { ...structuredClone(ev.message), role: "assistant", content: structuredClone(ev.message.content) };
-		return restarted;
+		return structuredClone({ ...ev.message, role: "assistant", content: ev.message.content });
 	}
 	const index = typeof ev.contentIndex === "number" ? ev.contentIndex : -1;
 	if (index < 0) return message;
@@ -61,10 +60,7 @@ export function applyAssistantDelta(message: AssistantMessage, event: AssistantD
 			if (block.type === "text") block.text = str(block.text) + delta;
 			else if (block.type === "thinking") block.thinking = str(block.thinking) + delta;
 			else if (block.type === "toolCall") {
-				const partialJson = str(block.partialJson) + delta;
-				block.partialJson = partialJson;
-				const parsed = tryParseJson(partialJson);
-				if (isRecord(parsed)) block.arguments = parsed;
+				block.partialJson = str(block.partialJson) + delta; // only toolcall_end guarantees complete arguments
 			}
 			return message;
 		}
@@ -91,13 +87,6 @@ function placeholderBlock(type: unknown): JsonRecord & ContentBlock {
 	return { type: "text", text: "" };
 }
 
-function tryParseJson(text: string): unknown {
-	try {
-		return JSON.parse(text);
-	} catch {
-		return undefined;
-	}
-}
 
 function cutText(text: string, max: number): string {
 	if (text.length <= max) return text;

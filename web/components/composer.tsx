@@ -7,8 +7,10 @@ import { useApp } from "../lib/hooks.ts";
 import { app } from "../lib/store.ts";
 
 interface RestoredQueue {
-	steering?: { text: string }[];
-	followUp?: { text: string }[];
+	steering?: { text: string; images?: ImageContent[] }[];
+	followUp?: { text: string; images?: ImageContent[] }[];
+	imagesDropped?: boolean;
+	truncated?: boolean;
 }
 
 function readImageFile(file: File): Promise<ImageContent | null> {
@@ -78,7 +80,8 @@ export function Composer({ snapshot }: { snapshot: SessionSnapshot }) {
 		setImages([]);
 		app.prompt(body, images, mode).catch(err => {
 			app.toast("error", err instanceof Error ? err.message : String(err));
-			setText(prev => prev || body);
+			setText(prev => [body, prev].filter(Boolean).join("\n"));
+			if (images.length) setImages(prev => [...images, ...prev]);
 		});
 	};
 
@@ -88,13 +91,18 @@ export function Composer({ snapshot }: { snapshot: SessionSnapshot }) {
 			.then(data => {
 				if (!isRecord(data)) return;
 				const restored = data as RestoredQueue;
-				const texts = [...(restored.steering ?? []), ...(restored.followUp ?? [])].map(e => e.text).filter(Boolean);
+				const entries = [...(restored.steering ?? []), ...(restored.followUp ?? [])];
+				const texts = entries.map(e => e.text).filter(Boolean);
+				const attachments = entries.flatMap(e => e.images ?? []);
+				if (attachments.length) setImages(prev => [...prev, ...attachments]);
+				if (restored.truncated || restored.imagesDropped) app.toast("warning", "The restored queue exceeded the transport limit; some content was not returned.");
 				if (texts.length) setText(prev => [prev, ...texts].filter(Boolean).join("\n"));
 			})
 			.catch(err => app.toast("error", err instanceof Error ? err.message : String(err)));
 	};
 
 	const onKeyDown = (event: KeyboardEvent) => {
+		if (event.isComposing || event.keyCode === 229) return;
 		if (popupOpen) {
 			if (event.key === "ArrowDown") {
 				event.preventDefault();

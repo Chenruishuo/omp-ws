@@ -222,6 +222,9 @@ function handleCommand(cmd: Json): void {
 		case "set_event_filter":
 			respond(cmd, { events: cmd.events ?? null, messageUpdates: cmd.messageUpdates ?? "full" });
 			return;
+		case "set_ask_dialog":
+			respond(cmd, { enabled: cmd.enabled });
+			return;
 		case "set_subagent_subscription":
 			respond(cmd, { level: cmd.level });
 			return;
@@ -323,9 +326,11 @@ function handleLine(line: string): void {
 		return;
 	}
 	if (frame.type === "host_tool_update") return;
+	if (startupGate) { startupGate.push(frame); return; }
 	handleCommand(frame);
 }
 
+let startupGate: Json[] | null = process.env.FAKE_STARTUP_DIALOG ? [] : null;
 out({
 	type: "ready",
 	protocolVersion: 1,
@@ -334,6 +339,14 @@ out({
 	maxReassembledFrameBytes: 67108864,
 	supportsBashExcludeFromContext: true,
 });
+if (startupGate) {
+	pendingUiWaits.set("startup", () => {
+		const queued = startupGate!;
+		startupGate = null;
+		for (const cmd of queued) handleCommand(cmd);
+	});
+	out({ type: "extension_ui_request", method: "confirm", id: "startup", title: "Startup hook" });
+}
 
 let stdinTail = "";
 for await (const chunk of process.stdin) {

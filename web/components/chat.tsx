@@ -16,7 +16,7 @@ import { TodoPanel } from "./todos.tsx";
 function goalText(goal: unknown): string {
 	if (typeof goal === "string") return goal;
 	if (isRecord(goal)) {
-		for (const key of ["title", "text", "goal", "description"]) {
+		for (const key of ["objective", "title", "text", "goal", "description"]) {
 			const value = goal[key];
 			if (typeof value === "string" && value) return value;
 		}
@@ -119,7 +119,7 @@ export function Chat() {
 
 	const st = snapshot.state;
 	const model = st?.model;
-	const thinking = st?.thinkingLevel ?? snapshot.summary.thinkingLevel ?? "";
+	const thinking = st?.configuredThinkingLevel ?? st?.thinkingLevel ?? snapshot.summary.thinkingLevel ?? "";
 	const context = st?.contextUsage;
 	const goal = goalText(st?.goal);
 	const status = snapshot.summary.status;

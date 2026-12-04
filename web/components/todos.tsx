@@ -20,7 +20,7 @@ export function TodoPanel({ phases }: { phases: TodoPhase[] }) {
 				<span class="todo-progress">
 					{done}/{all.length}
 				</span>
-				<span class="todo-current">{active ? active.content : open ? "plan" : "plan done"}</span>
+				<span class="todo-current">{active?.content ?? (all.some(t => t.status === "pending") ? "plan" : "plan done")}</span>
 				<span class="tool-caret">{open ? "▾" : "▸"}</span>
 			</button>
 			{open && (

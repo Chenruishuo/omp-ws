@@ -15,6 +15,7 @@ export function FilesPane({ board, cwd }: { board: BoardState; cwd: string }) {
 	useEffect(() => {
 		let cancelled = false;
 		setError("");
+		setListing(null);
 		api.fsList(path).then(
 			data => !cancelled && setListing(data),
 			err => !cancelled && setError(err instanceof Error ? err.message : String(err)),
@@ -30,7 +31,7 @@ export function FilesPane({ board, cwd }: { board: BoardState; cwd: string }) {
 	};
 
 	const parts = path.split("/").filter(Boolean);
-	const entries = (listing?.entries ?? []).filter(e => board.showHidden || !e.name.startsWith("."));
+	const entries = (listing?.path === path ? listing.entries : []).filter(e => board.showHidden || !e.name.startsWith("."));
 
 	return (
 		<div class="files-pane">

@@ -1,10 +1,8 @@
 #!/usr/bin/env bun
 // omp-ws CLI entry: argument parsing, hub + Feishu bridge + HTTP startup,
 // graceful shutdown (closes every omp child over stdin EOF).
-import { mkdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import type { SessionHub } from "./hub-types.ts";
 import { Auth } from "./auth.ts";
 import { expandHome, Hub } from "./hub.ts";
 import { startHttpServer } from "./http.ts";
@@ -128,35 +126,39 @@ async function promptHidden(label: string): Promise<string> {
 	const stdin = process.stdin;
 	if (!stdin.isTTY) {
 		// Piped stdin: read one line.
+		stdin.setEncoding("utf8");
+		let line = "";
 		for await (const chunk of stdin) {
-			process.stdout.write("\n");
-			return String(chunk).split("\n", 1)[0] ?? "";
+			line += chunk;
+			if (line.includes("\n")) break;
 		}
-		return "";
+		process.stdout.write("\n");
+		return line.split("\n", 1)[0]!.replace(/\r$/, "");
 	}
 	stdin.setRawMode(true);
 	stdin.resume();
 	const { promise, resolve } = Promise.withResolvers<string>();
 	let value = "";
+	const decoder = new TextDecoder();
 	const onData = (chunk: Buffer): void => {
-		for (const byte of chunk) {
-			if (byte === 0x03) {
+		for (const char of decoder.decode(chunk, { stream: true })) {
+			if (char === "\x03") {
 				// Ctrl-C
 				cleanup();
 				process.stdout.write("\n");
 				process.exit(130);
 			}
-			if (byte === 0x0d || byte === 0x0a) {
+			if (char === "\r" || char === "\n") {
 				cleanup();
 				process.stdout.write("\n");
 				resolve(value);
 				return;
 			}
-			if (byte === 0x7f || byte === 0x08) {
-				value = value.slice(0, -1);
+			if (char === "\x7f" || char === "\b") {
+				value = value.replace(/.$/u, "");
 				continue;
 			}
-			value += String.fromCharCode(byte);
+			value += char;
 		}
 	};
 	const cleanup = (): void => {
@@ -175,7 +177,7 @@ function isLoopback(hostname: string): boolean {
 
 async function main(): Promise<void> {
 	const options = parseArgs(process.argv.slice(2));
-	if (options.promptPassword && options.password === undefined) {
+	if (options.promptPassword && !options.password) {
 		options.password = await promptHidden("Password: ");
 		if (options.password === "") fail("Empty password");
 	}
@@ -189,7 +191,6 @@ async function main(): Promise<void> {
 		else console.log(`${time} [${level}] ${msg}`);
 	};
 
-	await mkdir(options.stateDir, { recursive: true });
 	const hub = await Hub.load({
 		stateDir: options.stateDir,
 		ompPath: options.ompPath,

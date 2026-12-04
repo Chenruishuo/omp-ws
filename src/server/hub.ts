@@ -1,6 +1,6 @@
 // Hub: session registry + persistence (state.json) + workspace commands + presets.
 import { randomUUID } from "node:crypto";
-import { mkdir, rename, stat } from "node:fs/promises";
+import { mkdir, rename, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import YAML from "yaml";
@@ -38,10 +38,12 @@ function canvasTokenNew(): string {
 	return Buffer.from(bytes).toString("base64url");
 }
 
+const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
 function parseSessionRecord(value: unknown): SessionRecord | null {
 	if (!isRecord(value)) return null;
 	const { id, ompSessionId, cwd, createdAt, lastActivityAt, canvasToken } = value;
-	if (typeof id !== "string" || typeof cwd !== "string") return null;
+	if (typeof id !== "string" || !SESSION_ID.test(id) || typeof cwd !== "string") return null;
 	const record: SessionRecord = {
 		id,
 		ompSessionId: typeof ompSessionId === "string" ? ompSessionId : id,
@@ -54,6 +56,7 @@ function parseSessionRecord(value: unknown): SessionRecord | null {
 	if (typeof value.model === "string") record.model = value.model;
 	if (typeof value.thinkingLevel === "string") record.thinkingLevel = value.thinkingLevel;
 	if (typeof value.name === "string") record.name = value.name;
+	if (value.launchPending === true) record.launchPending = true;
 	if (typeof value.lastAssistantAt === "number") record.lastAssistantAt = value.lastAssistantAt;
 	if (isRecord(value.canvas) && typeof value.canvas.version === "number") {
 		record.canvas = {
@@ -77,6 +80,7 @@ export class Hub implements SessionHub {
 	private readonly sessions = new Map<string, WorkspaceSession>();
 	private readonly commands = new Map<string, WorkspaceCommandHandler>();
 	private readonly changeListeners = new Set<(sessions: SessionSummary[]) => void>();
+	private readonly dirtySummaries = new Set<string>();
 
 	private persistTimer: Timer | undefined;
 	private changedTimer: Timer | undefined;
@@ -95,21 +99,18 @@ export class Hub implements SessionHub {
 	/** Creates the hub and restores persisted sessions as dormant. */
 	static async load(options: HubOptions): Promise<Hub> {
 		const hub = new Hub(options);
-		await mkdir(hub.stateDir, { recursive: true });
-		await mkdir(join(hub.stateDir, "canvas"), { recursive: true });
+		await mkdir(hub.stateDir, { recursive: true, mode: 0o700 });
+		await mkdir(join(hub.stateDir, "canvas"), { recursive: true, mode: 0o700 });
 		const file = Bun.file(join(hub.stateDir, "state.json"));
 		if (await file.exists()) {
-			try {
-				const data: unknown = JSON.parse(await file.text());
-				if (isRecord(data) && Array.isArray(data.sessions)) {
-					for (const raw of data.sessions) {
-						const record = parseSessionRecord(raw);
-						if (!record || hub.sessions.has(record.id)) continue;
-						hub.sessions.set(record.id, hub.buildSession(record, false));
-					}
-				}
-			} catch (err) {
-				hub.log("error", `Failed to read state.json: ${err instanceof Error ? err.message : String(err)}`);
+			let data: unknown;
+			try { data = JSON.parse(await file.text()); }
+			catch { throw new Error("Cannot read state.json; restore or repair it before restarting"); }
+			if (!isRecord(data) || data.version !== 1 || !Array.isArray(data.sessions)) throw new Error("Unsupported or invalid state.json");
+			for (const raw of data.sessions) {
+				const record = parseSessionRecord(raw);
+				if (!record || hub.sessions.has(record.id)) throw new Error("Invalid or duplicate session in state.json");
+				hub.sessions.set(record.id, hub.buildSession(record, record.launchPending === true));
 			}
 		}
 		return hub;
@@ -121,7 +122,7 @@ export class Hub implements SessionHub {
 		return [...this.sessions.values()].map(session => session.summary()).sort((a, b) => b.lastActivityAt - a.lastActivityAt);
 	}
 
-	get(id: string): SessionHandle | undefined {
+	get(id: string): WorkspaceSession | undefined {
 		return this.sessions.get(id);
 	}
 
@@ -130,8 +131,11 @@ export class Hub implements SessionHub {
 		if (!cwd.startsWith("/")) throw new WorkspaceError("cwd must be an absolute path", "bad_request");
 		const st = await stat(cwd).catch(() => null);
 		if (!st?.isDirectory()) throw new WorkspaceError(`Not a directory: ${cwd}`, "bad_request");
-		const id = (request.resumeSessionId ?? randomUUID()).toLowerCase();
-		if (this.sessions.has(id)) throw new WorkspaceError(`Session ${id} is already registered`, "conflict");
+		const id = request.resumeSessionId ?? randomUUID();
+		if (!SESSION_ID.test(id)) throw new WorkspaceError("Session ID must be a lowercase UUID", "bad_request");
+		if (this.sessions.has(id) || [...this.sessions.values()].some(s => s.record.ompSessionId === id)) {
+			throw new WorkspaceError(`Session ${id} is already registered`, "conflict");
+		}
 		const now = Date.now();
 		const record: SessionRecord = {
 			id,
@@ -141,6 +145,7 @@ export class Hub implements SessionHub {
 			lastActivityAt: now,
 			canvasToken: canvasTokenNew(),
 		};
+		if (request.resumeSessionId === undefined) record.launchPending = true;
 		if (request.preset !== undefined) record.preset = request.preset;
 		if (request.model !== undefined) record.model = request.model;
 		if (request.thinkingLevel !== undefined) record.thinkingLevel = request.thinkingLevel;
@@ -245,6 +250,7 @@ export class Hub implements SessionHub {
 		clearTimeout(this.persistTimer);
 		await Promise.allSettled([...this.sessions.values()].map(session => session.close()));
 		this.canvas.dispose();
+		await this.persistChain;
 		await this.persistNow();
 	}
 
@@ -255,7 +261,7 @@ export class Hub implements SessionHub {
 			ompPath: this.ompPath,
 			canvas: this.canvas,
 			resolveWorkspaceCommand: name => this.resolveCommand(name),
-			notifyChanged: () => this.notifyChanged(),
+			notifyChanged: () => { this.dirtySummaries.add(record.id); this.notifyChanged(); },
 			log: this.log,
 		});
 	}
@@ -266,6 +272,8 @@ export class Hub implements SessionHub {
 		this.changedTimer = setTimeout(() => {
 			this.changedTimer = undefined;
 			const sessions = this.list();
+			for (const summary of sessions) if (this.dirtySummaries.has(summary.id)) this.sessions.get(summary.id)?.publishSummary(summary);
+			this.dirtySummaries.clear();
 			for (const listener of this.changeListeners) {
 				try {
 					listener(sessions);
@@ -294,7 +302,7 @@ export class Hub implements SessionHub {
 		const path = join(this.stateDir, "state.json");
 		const tmp = `${path}.tmp-${process.pid}`;
 		try {
-			await Bun.write(tmp, `${JSON.stringify(payload, null, "\t")}\n`);
+			await writeFile(tmp, `${JSON.stringify(payload, null, "\t")}\n`, { mode: 0o600 });
 			await rename(tmp, path);
 		} catch (err) {
 			this.log("error", `Failed to write state.json: ${err instanceof Error ? err.message : String(err)}`);

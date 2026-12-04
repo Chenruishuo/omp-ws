@@ -54,8 +54,11 @@ export function GitPane({ cwd }: { cwd: string }) {
 			</div>
 			{error && <div class="empty-note">{error}</div>}
 			<div class="files-list">
-				{(status?.files ?? []).map(file => (
-					<button key={file.path} class="file-row" onClick={() => app.openViewer({ type: "diff", rev: "HEAD", path: file.path })}>
+				{status?.files.map(file => (
+					<button key={file.path} class="file-row" onClick={() => {
+						const path = `${status.root}/${file.path}`;
+						app.openViewer(file.index === "?" ? { type: "file", path } : { type: "diff", rev: "HEAD", path });
+					}}>
 						<span class={`git-code ${codeClass(file.index.trim() || file.worktree.trim())}`}>
 							{(file.index + file.worktree).replace(/ /g, "·")}
 						</span>

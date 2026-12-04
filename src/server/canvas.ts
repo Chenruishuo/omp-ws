@@ -1,8 +1,8 @@
 // `canvas_show` host tool: per-session canvas store, capability-URL serving,
 // file watching for `path` mode. See docs/ARCHITECTURE.md "Canvas (host tool)".
 import { watch, type FSWatcher } from "node:fs";
-import { mkdir, stat } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { mkdir, realpath, stat, writeFile } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isRecord, type JsonRecord } from "../shared/messages.ts";
 import type { CanvasInfo } from "../shared/protocol.ts";
 import type { HostToolDefinition } from "./rpc-client.ts";
@@ -131,16 +131,17 @@ export class CanvasManager {
 		if ((html === undefined) === (rawPath === undefined)) {
 			throw new Error("canvas_show takes exactly one of `html` or `path`");
 		}
-		this.stopWatch(entry);
 		if (html !== undefined) {
-			await mkdir(join(this.stateDir, "canvas"), { recursive: true });
-			await Bun.write(this.inlineFile(entry.sessionId), html);
+			await mkdir(join(this.stateDir, "canvas"), { recursive: true, mode: 0o700 });
+			await writeFile(this.inlineFile(entry.sessionId), html, { mode: 0o600 });
+			this.stopWatch(entry);
 			entry.path = undefined;
 			entry.title = title;
 		} else if (rawPath !== undefined) {
 			const abs = isAbsolute(rawPath) ? resolve(rawPath) : resolve(entry.getCwd(), rawPath);
 			const st = await stat(abs).catch(() => null);
 			if (!st || !st.isFile()) throw new Error(`canvas_show: file not found: ${abs}`);
+			this.stopWatch(entry);
 			entry.path = abs;
 			entry.title = title ?? basename(abs);
 			this.startWatch(entry);
@@ -155,7 +156,9 @@ export class CanvasManager {
 	private startWatch(entry: CanvasEntry): void {
 		if (!entry.path) return;
 		try {
-			entry.watcher = watch(entry.path, () => {
+			const name = basename(entry.path);
+			entry.watcher = watch(dirname(entry.path), (_event, file) => {
+				if (file !== null && file !== name) return;
 				clearTimeout(entry.watchDebounce);
 				entry.watchDebounce = setTimeout(() => {
 					entry.version += 1;
@@ -184,23 +187,30 @@ export class CanvasManager {
 			"Content-Security-Policy": CANVAS_CSP,
 			"X-Content-Type-Options": "nosniff",
 			"Cache-Control": "no-store",
+			"Referrer-Policy": "no-referrer",
 		};
-		if (subpath === "" || subpath === "/") {
-			const docPath = entry.path ?? this.inlineFile(entry.sessionId);
-			const file = Bun.file(docPath);
-			if (!(await file.exists())) return new Response("Not found", { status: 404 });
-			headers["Content-Type"] = "text/html; charset=utf-8";
-			return new Response(file, { headers });
-		}
-		if (!entry.path) return new Response("Not found", { status: 404 });
-		const baseDir = dirname(entry.path);
-		const target = resolve(baseDir, subpath);
-		if (target !== baseDir && !target.startsWith(baseDir + sep)) {
-			return new Response("Forbidden", { status: 403 });
+		const document = subpath === "" || subpath === "/";
+		let target: string;
+		if (!entry.path) {
+			if (!document) return new Response("Not found", { status: 404 });
+			target = this.inlineFile(entry.sessionId);
+		} else {
+			const dir = dirname(entry.path);
+			const asset = document ? basename(entry.path) : subpath;
+			const within = (base: string, path: string): boolean => {
+				const diff = relative(base, path);
+				return diff !== ".." && !diff.startsWith(`..${sep}`) && !isAbsolute(diff);
+			};
+			const resolved = resolve(dir, asset);
+			if (!within(dir, resolved)) return new Response("Forbidden", { status: 403 });
+			const [base, file] = await Promise.all([realpath(dir).catch(() => null), realpath(resolved).catch(() => null)]);
+			if (!base || !file) return new Response("Not found", { status: 404 });
+			if (!within(base, file)) return new Response("Forbidden", { status: 403 });
+			target = file;
 		}
 		const file = Bun.file(target);
 		if (!(await file.exists())) return new Response("Not found", { status: 404 });
-		headers["Content-Type"] = contentTypeFor(target);
+		headers["Content-Type"] = document ? "text/html; charset=utf-8" : contentTypeFor(target);
 		return new Response(file, { headers });
 	}
 

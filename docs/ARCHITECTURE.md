@@ -42,10 +42,10 @@ The wire contract is code: `src/shared/protocol.ts` (browser/server/Feishu types
   Resuming an existing omp session passes `--session-id <resumeSessionId>` (it opens
   that session); its `id` is that session id.
 - Startup sequence after `ready`: `negotiate_protocol {2}` →
-  `set_event_filter {events:null, messageUpdates:"delta"}` →
+  `set_event_filter {events:null, messageUpdates:"delta"}` → `set_ask_dialog {enabled:true}` →
   `set_subagent_subscription {level:"progress"}` → `set_host_tools [canvas_show]` →
   `get_state` → `get_available_commands` → `get_subagents` → load history with
-  `get_messages_page` (cursor loop; on `session_busy` fall back to `get_messages`).
+  `get_messages_page` (cursor loop; on `session_busy` or `stale_cursor` fall back to `get_messages`).
 - `ompSessionId` tracks `get_state.sessionId`; it changes when the user runs `/new`,
   `/fork`, `/resume` etc. inside omp. On such a change, history is reloaded and a
   `{kind:"reset"}` event is emitted.
@@ -176,7 +176,7 @@ an agent with a shell on this machine.
 
 `<stateDir>` = `--state-dir` or `~/.omp-ws`:
 
-- `state.json`: `{ version: 1, sessions: [{ id, ompSessionId, cwd, preset?, model?, thinkingLevel?, name?, createdAt, lastActivityAt, lastAssistantAt?, canvasToken, canvas?: { title?, path?, version } }] }`,
+- `state.json`: `{ version: 1, sessions: [{ id, ompSessionId, cwd, preset?, model?, thinkingLevel?, launchPending?, name?, createdAt, lastActivityAt, lastAssistantAt?, canvasToken, canvas?: { title?, path?, version } }] }`,
   written atomically (tmp + rename), debounced 500 ms.
 - `canvas/<id>.html`: last inline canvas.
 - `feishu.json`: Feishu links (`{ links: [{ chatId, sessionId, linkedAt }] }`).
@@ -184,7 +184,7 @@ an agent with a shell on this machine.
 
 ## Feishu bridge
 
-Enabled when `secrets/feishu.env` exists (or `--feishu`); uses
+Enabled when `secrets/feishu.env` exists (unless `--no-feishu` is set); uses
 `@larksuiteoapi/node-sdk` long connection (`WSClient`, no public callback URL), bot
 in p2p or group chats.
 

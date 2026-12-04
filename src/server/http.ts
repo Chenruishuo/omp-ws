@@ -1,7 +1,7 @@
 // Bun.serve: REST routes, static SPA, `/ws` WebSocket hub, `/canvas/<token>/`.
 import { join, normalize } from "node:path";
 import { isRecord } from "../shared/messages.ts";
-import { WS_PATH, type ClientFrame, type CreateSessionRequest, type ServerFrame, type SessionEvent } from "../shared/protocol.ts";
+import { WS_PATH, type ClientFrame, type CreateSessionRequest, type ServerFrame } from "../shared/protocol.ts";
 import { WorkspaceError } from "./hub-types.ts";
 import type { Auth } from "./auth.ts";
 import { handleFsList, handleFsRaw, handleFsRead, handleGitDiff, handleGitStatus } from "./fs-api.ts";
@@ -28,6 +28,7 @@ export interface HttpServer {
 
 interface WsData {
 	subs: Map<string, () => void>;
+	authToken: string | null;
 }
 
 const NOT_BUILT_PAGE = `<!doctype html><meta charset="utf-8"><title>omp-ws</title><body style="font-family:system-ui;padding:2rem"><h1>omp-ws</h1><p>The web UI is not built. Run <code>bun run build:web</code>, then reload.</p></body>`;
@@ -70,34 +71,40 @@ export function startHttpServer(options: HttpServerOptions): HttpServer {
 	};
 
 	const subscribeSession = (ws: Bun.ServerWebSocket<WsData>, sessionId: string): void => {
-		if (ws.data.subs.has(sessionId)) return;
+		ws.data.subs.get(sessionId)?.(); // a second subscribe explicitly requests a fresh snapshot
 		const handle = hub.get(sessionId);
 		if (!handle) {
 			send(ws, { t: "event", sessionId, event: { kind: "notice", level: "error", message: `Unknown session: ${sessionId}` } });
 			return;
 		}
-		// Buffer events until the snapshot is delivered so the client always
-		// receives `snapshot` first, then the live events that follow it.
-		let buffer: SessionEvent[] | null = [];
+		let live = false;
+		const publish = () => {
+			if (ws.data.subs.get(sessionId) !== unsub) return;
+			send(ws, { t: "snapshot", sessionId, snapshot: handle.currentSnapshot() });
+			live = true;
+		};
 		const unsub = handle.subscribe(event => {
-			if (buffer) buffer.push(event);
-			else send(ws, { t: "event", sessionId, event });
+			if (!live) {
+				if (event.kind === "ui_pending" && event.pendingUi.length) publish();
+				else if (event.kind === "notice" || (event.kind === "omp" && event.frame.type === "extension_ui_request")) {
+					publish();
+					send(ws, { t: "event", sessionId, event });
+				}
+				return; // stateful events preceding capture are already in the snapshot
+			}
+			send(ws, { t: "event", sessionId, event });
 		});
 		ws.data.subs.set(sessionId, unsub);
-		handle
-			.snapshot()
-			.then(snapshot => {
-				if (!ws.data.subs.has(sessionId)) return; // unsubscribed meanwhile
-				send(ws, { t: "snapshot", sessionId, snapshot });
-				const queued = buffer ?? [];
-				buffer = null;
-				for (const event of queued) send(ws, { t: "event", sessionId, event });
-			})
-			.catch((err: unknown) => {
-				buffer = null;
-				const message = err instanceof Error ? err.message : String(err);
-				send(ws, { t: "event", sessionId, event: { kind: "notice", level: "error", message } });
-			});
+		const summary = handle.summary();
+		if (["idle", "waiting", "running"].includes(summary.status)) { publish(); return; }
+		if (summary.pendingUi > 0) publish(); // attaching to a blocked session_start hook
+		void handle.ensureStarted().then(publish).catch((err: unknown) => {
+			if (ws.data.subs.get(sessionId) !== unsub) return;
+			unsub();
+			ws.data.subs.delete(sessionId);
+			const message = err instanceof Error ? err.message : String(err);
+			send(ws, { t: "event", sessionId, event: { kind: "notice", level: "error", message } });
+		});
 	};
 
 	const unsubscribeSession = (ws: Bun.ServerWebSocket<WsData>, sessionId: string): void => {
@@ -148,16 +155,18 @@ export function startHttpServer(options: HttpServerOptions): HttpServer {
 	};
 
 	const serveStatic = async (pathname: string): Promise<Response> => {
+		const headers = { "Content-Security-Policy": "frame-ancestors 'none'", "X-Frame-Options": "DENY" };
 		const indexFile = Bun.file(join(distDir, "index.html"));
 		if (pathname !== "/") {
 			const relative = normalize(pathname).replace(/^\/+/, "");
 			if (!relative.startsWith("..") && relative !== "") {
 				const file = Bun.file(join(distDir, relative));
-				if (await file.exists()) return new Response(file);
+				if (await file.exists()) return new Response(file, { headers });
 			}
 		}
-		if (await indexFile.exists()) return new Response(indexFile, { headers: { "Content-Type": "text/html; charset=utf-8" } });
-		return new Response(NOT_BUILT_PAGE, { headers: { "Content-Type": "text/html; charset=utf-8" } });
+		const htmlHeaders = { ...headers, "Content-Type": "text/html; charset=utf-8" };
+		if (await indexFile.exists()) return new Response(indexFile, { headers: htmlHeaders });
+		return new Response(NOT_BUILT_PAGE, { headers: htmlHeaders });
 	};
 
 	const handleApi = async (req: Request, url: URL, server: Bun.Server<WsData>): Promise<Response> => {
@@ -182,7 +191,8 @@ export function startHttpServer(options: HttpServerOptions): HttpServer {
 		}
 		if (!auth.authenticated(req)) return errorJson("Authentication required", 401);
 		if (method === "POST" && pathname === "/api/logout") {
-			auth.logout(req);
+			const revoked = auth.logout(req);
+			if (revoked) for (const ws of sockets) if (ws.data.authToken === revoked) ws.terminate();
 			return json({ ok: true }, 200, { "Set-Cookie": auth.clearCookieHeader() });
 		}
 		if (method === "GET" && pathname === "/api/sessions") return json(hub.list());
@@ -227,7 +237,10 @@ export function startHttpServer(options: HttpServerOptions): HttpServer {
 			if (!auth.hostAllowed(req.headers.get("host"))) return new Response("Misdirected Request", { status: 421 });
 			const canvasMatch = /^\/canvas\/([A-Za-z0-9_-]+)\/(.*)$/.exec(url.pathname);
 			if (canvasMatch?.[1] !== undefined && method === "GET") {
-				return await hub.canvas.serve(canvasMatch[1], decodeURIComponent(canvasMatch[2] ?? ""));
+				let subpath: string;
+				try { subpath = decodeURIComponent(canvasMatch[2] ?? ""); }
+				catch { return new Response("Invalid asset path", { status: 400 }); }
+				return await hub.canvas.serve(canvasMatch[1], subpath);
 			}
 			const isWs = url.pathname === WS_PATH;
 			if ((method !== "GET" && method !== "HEAD") || isWs) {
@@ -235,7 +248,7 @@ export function startHttpServer(options: HttpServerOptions): HttpServer {
 			}
 			if (isWs) {
 				if (auth.passwordRequired && !auth.authenticated(req)) return new Response("Authentication required", { status: 401 });
-				if (srv.upgrade(req, { data: { subs: new Map<string, () => void>() } })) return undefined as unknown as Response;
+				if (srv.upgrade(req, { data: { subs: new Map<string, () => void>(), authToken: auth.cookieToken(req) } })) return undefined as unknown as Response;
 				return new Response("WebSocket upgrade failed", { status: 400 });
 			}
 			if (url.pathname.startsWith("/api/")) {
@@ -253,6 +266,8 @@ export function startHttpServer(options: HttpServerOptions): HttpServer {
 			return await serveStatic(url.pathname);
 		},
 		websocket: {
+			maxPayloadLength: 64 * 1024 * 1024, // image pastes exceed Bun's 16 MiB default
+			closeOnBackpressureLimit: true, // a dropped delta requires reconnect + fresh snapshot
 			open(ws) {
 				sockets.add(ws);
 				send(ws, { t: "hello", version: options.version, user: { authenticated: true, passwordRequired: auth.passwordRequired } });
@@ -272,7 +287,7 @@ export function startHttpServer(options: HttpServerOptions): HttpServer {
 	const port = server.port ?? options.port;
 	return {
 		server,
-		url: `http://${options.hostname}:${port}`,
+		url: `http://${options.hostname.includes(":") ? `[${options.hostname}]` : options.hostname}:${port}`,
 		port,
 		async stop() {
 			unsubscribeHub();
