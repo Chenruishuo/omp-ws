@@ -1259,6 +1259,30 @@ a {
 	display: flex;
 	gap: 12px;
 }
+.cwd-wrap {
+	display: flex;
+	gap: 6px;
+}
+.cwd-wrap input {
+	flex: 1;
+}
+.cwd-toggle {
+	flex: 0 0 auto;
+	width: 34px;
+	background: var(--bg-inset);
+	border: 1px solid var(--line);
+	border-radius: 7px;
+	cursor: pointer;
+	color: var(--ink-faint);
+}
+.cwd-toggle:hover {
+	border-color: var(--accent);
+	color: var(--accent);
+}
+.cwd-menu {
+	margin-top: 6px;
+	max-height: 160px;
+}
 .resume-filter {
 	margin-bottom: 6px;
 }

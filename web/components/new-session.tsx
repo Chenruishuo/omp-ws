@@ -22,6 +22,7 @@ export function NewSessionDialog() {
 	const [resume, setResume] = useState("");
 	const [past, setPast] = useState<OmpSessionInfo[]>([]);
 	const [filter, setFilter] = useState("");
+	const [cwdOpen, setCwdOpen] = useState(false);
 	const [name, setName] = useState("");
 	const [busy, setBusy] = useState(false);
 	const [error, setError] = useState("");
@@ -70,21 +71,45 @@ export function NewSessionDialog() {
 
 	const needle = filter.trim().toLowerCase();
 	const shown = needle ? past.filter(s => `${s.title} ${s.cwd} ${s.id}`.toLowerCase().includes(needle)) : past;
+	const recentDirs = [...new Set([...(presets?.recentCwds ?? []), ...(presets?.home ? [presets.home] : [])])];
 
 	return (
 		<div class="overlay" onClick={e => e.target === e.currentTarget && close()}>
 			<div class="dialog" role="dialog" aria-label="New session">
 				<div class="dialog-title">New session</div>
-				<label class="field">
+				<div class="field">
 					<span>Working directory</span>
-					<input list="recent-cwds" value={cwd} autoFocus onInput={e => setCwd((e.target as HTMLInputElement).value)} placeholder={presets?.home ?? "~"} />
-					<datalist id="recent-cwds">
-						{(presets?.recentCwds ?? []).map(dir => (
-							<option key={dir} value={dir} />
-						))}
-						{presets?.home && <option value={presets.home} />}
-					</datalist>
-				</label>
+					<div class="cwd-wrap">
+						<input
+							value={cwd}
+							autoFocus
+							onInput={e => setCwd((e.target as HTMLInputElement).value)}
+							placeholder={presets?.home ?? "~"}
+						/>
+						{recentDirs.length > 0 && (
+							<button type="button" class="cwd-toggle" aria-label="Recent directories" onClick={() => setCwdOpen(o => !o)}>
+								▾
+							</button>
+						)}
+					</div>
+					{cwdOpen && (
+						<div class="resume-list cwd-menu">
+							{recentDirs.map(dir => (
+								<button
+									key={dir}
+									type="button"
+									class={`resume-item${cwd === dir ? " selected" : ""}`}
+									onClick={() => {
+										setCwd(dir);
+										setCwdOpen(false);
+									}}
+								>
+									<span class="resume-title">{dir}</span>
+								</button>
+							))}
+						</div>
+					)}
+				</div>
 				<div class="field-row">
 					<label class="field">
 						<span>Preset</span>

@@ -14,15 +14,21 @@ export interface MathMatch {
 	display: boolean;
 }
 
-/** Index of the next `$` in `src` from `index`, for marked's `start()`. */
+/** Index of the next possible math opener (`$`, `\(`, `\[`) in `src` from `index`. */
 export function nextMathStart(src: string, index = 0): number {
-	return src.indexOf("$", index);
+	let next = -1;
+	for (const delim of ["$", "\\(", "\\["]) {
+		const at = src.indexOf(delim, index);
+		if (at >= 0 && (next < 0 || at < next)) next = at;
+	}
+	return next;
 }
 
-/** Matches display math `$$…$$` at the start of `src`. */
+/** Matches display math `$$…$$` or `\[…\]` at the start of `src`. */
 export function matchDisplayMath(src: string): MathMatch | null {
-	if (!src.startsWith("$$")) return null;
-	const end = src.indexOf("$$", 2);
+	const open = src.startsWith("$$") ? "$$" : src.startsWith("\\[") ? "\\[" : null;
+	if (open === null) return null;
+	const end = src.indexOf(open === "$$" ? "$$" : "\\]", 2);
 	if (end < 0) return null;
 	const tex = src.slice(2, end);
 	if (!tex.trim()) return null;
@@ -40,8 +46,16 @@ function texLooksLikeMath(tex: string): boolean {
 	return true;
 }
 
-/** Matches inline math `$…$` at the start of `src` per the currency/shell rules. */
+/** Matches inline math `\(…\)` or `$…$` (the latter per the currency/shell rules) at the start of `src`. */
 export function matchInlineMath(src: string): MathMatch | null {
+	if (src.startsWith("\\(")) {
+		// Explicit delimiters: always math; just keep it within one paragraph.
+		const end = src.indexOf("\\)", 2);
+		if (end < 0) return null;
+		const tex = src.slice(2, end);
+		if (!tex.trim() || tex.includes("\n\n")) return null;
+		return { raw: src.slice(0, end + 2), tex, display: false };
+	}
 	if (src.charCodeAt(0) !== 36 /* $ */) return null;
 	if (src.startsWith("$$")) return null;
 	const after = src[1];

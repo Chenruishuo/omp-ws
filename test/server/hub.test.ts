@@ -21,6 +21,7 @@ async function makeHub(stateDir: string, configPath?: string): Promise<Hub> {
 		stateDir,
 		ompPath: FAKE_OMP,
 		publicUrl: "https://ws.example.test",
+		sessionStoreRoot: join(stateDir, "no-omp-store"),
 		...(configPath !== undefined ? { configPath } : {}),
 		log: () => {},
 	});
@@ -75,7 +76,7 @@ describe("Hub", () => {
 		// Lazy respawn: snapshot spawns the fake omp and resolves with a live session.
 		const snapshot = await again!.snapshot();
 		expect(snapshot.summary.status).toBe("idle");
-		expect(restored.recentCwds()).toEqual([cwd]);
+		expect(await restored.recentCwds()).toEqual([cwd]);
 	});
 
 	test("onSessionsChanged fires debounced with full summaries", async () => {

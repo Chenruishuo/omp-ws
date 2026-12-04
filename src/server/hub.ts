@@ -10,6 +10,7 @@ import { WorkspaceError, type CommandOrigin, type SessionHandle, type SessionHub
 import { CanvasManager } from "./canvas.ts";
 import type { LogFn } from "./rpc-client.ts";
 import { WorkspaceSession, type SessionRecord } from "./session.ts";
+import { listOmpSessions } from "./omp-sessions.ts";
 
 const PERSIST_DEBOUNCE_MS = 500;
 const SESSIONS_CHANGED_DEBOUNCE_MS = 100;
@@ -23,6 +24,8 @@ export interface HubOptions {
 	publicUrl?: string;
 	/** omp config for presets; default `~/.omp/agent/config.yml` (injectable for tests). */
 	configPath?: string;
+	/** omp session store for recent-cwd suggestions; default `~/.omp/agent/sessions` (injectable for tests). */
+	sessionStoreRoot?: string;
 	log?: LogFn;
 }
 
@@ -75,6 +78,7 @@ export class Hub implements SessionHub {
 	private readonly ompPath: string;
 	private readonly publicBaseUrl: string | undefined;
 	private readonly configPath: string;
+	private readonly sessionStoreRoot: string | undefined;
 	private readonly log: LogFn;
 
 	private readonly sessions = new Map<string, WorkspaceSession>();
@@ -92,6 +96,7 @@ export class Hub implements SessionHub {
 		this.ompPath = options.ompPath ?? "omp";
 		this.publicBaseUrl = options.publicUrl;
 		this.configPath = options.configPath ?? join(homedir(), ".omp", "agent", "config.yml");
+		this.sessionStoreRoot = options.sessionStoreRoot;
 		this.log = options.log ?? (() => {});
 		this.canvas = new CanvasManager(this.stateDir);
 	}
@@ -199,7 +204,7 @@ export class Hub implements SessionHub {
 	// -- presets ---------------------------------------------------------------
 
 	async presets(): Promise<PresetsResponse> {
-		const response: PresetsResponse = { presets: [], recentCwds: this.recentCwds(), home: homedir() };
+		const response: PresetsResponse = { presets: [], recentCwds: await this.recentCwds(), home: homedir() };
 		const file = Bun.file(this.configPath);
 		if (!(await file.exists())) return response;
 		let config: unknown;
@@ -228,14 +233,19 @@ export class Hub implements SessionHub {
 		return response;
 	}
 
-	recentCwds(): string[] {
+	/** Workspace sessions' cwds first, then recent terminal omp sessions' cwds. */
+	async recentCwds(): Promise<string[]> {
 		const seen = new Set<string>();
 		const cwds: string[] = [];
 		const ordered = [...this.sessions.values()].sort((a, b) => b.record.lastActivityAt - a.record.lastActivityAt);
-		for (const session of ordered) {
-			if (seen.has(session.record.cwd)) continue;
-			seen.add(session.record.cwd);
-			cwds.push(session.record.cwd);
+		const fromStore = await listOmpSessions(undefined, {
+			...(this.sessionStoreRoot !== undefined ? { root: this.sessionStoreRoot } : {}),
+			probeLeases: () => Promise.resolve(new Set()),
+		}).catch(() => []);
+		for (const cwd of [...ordered.map(s => s.record.cwd), ...fromStore.map(s => s.cwd)]) {
+			if (seen.has(cwd)) continue;
+			seen.add(cwd);
+			cwds.push(cwd);
 			if (cwds.length >= RECENT_CWDS_LIMIT) break;
 		}
 		return cwds;

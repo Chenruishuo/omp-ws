@@ -85,3 +85,30 @@ describe("matchDisplayMath", () => {
 		expect(matchDisplayMath("$$ $$")).toBeNull();
 	});
 });
+
+describe("backslash delimiters", () => {
+	test("matches \\(…\\) inline", () => {
+		const m = matchInlineMath("\\(E = mc^2\\) rest");
+		expect(m).toEqual({ raw: "\\(E = mc^2\\)", tex: "E = mc^2", display: false });
+	});
+
+	test("\\(…\\) accepts CJK-adjacent text and spaces (explicit delimiters)", () => {
+		expect(matchInlineMath("\\( 概率 p \\)")?.tex).toBe(" 概率 p ");
+	});
+
+	test("rejects unterminated or blank-line-crossing \\(", () => {
+		expect(matchInlineMath("\\(x")).toBeNull();
+		expect(matchInlineMath("\\(a\n\nb\\)")).toBeNull();
+	});
+
+	test("matches \\[…\\] display, multi-line", () => {
+		const m = matchDisplayMath("\\[\n\\sum_i x_i\n\\] after");
+		expect(m?.tex).toBe("\n\\sum_i x_i\n");
+		expect(m?.display).toBe(true);
+		expect(m?.raw).toBe("\\[\n\\sum_i x_i\n\\]");
+	});
+
+	test("rejects unterminated \\[", () => {
+		expect(matchDisplayMath("\\[x$$")).toBeNull();
+	});
+});
