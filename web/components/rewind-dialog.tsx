@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef } from "preact/hooks";
 import type { RewindPicker } from "../lib/rewind.ts";
 import { app } from "../lib/store.ts";
+import { ReloadHistory } from "./reload-history.tsx";
 
 export function RewindDialog({ picker, hasDraft, suspended }: { picker: RewindPicker; hasDraft: boolean; suspended: boolean }) {
 	const dialog = useRef<HTMLDialogElement>(null);
@@ -31,7 +32,10 @@ export function RewindDialog({ picker, hasDraft, suspended }: { picker: RewindPi
 			<div id="rewind-title" class="dialog-title">Rewind conversation</div>
 			<p id="rewind-help">When the session is idle and has no queued input, choose a message on the current branch. Rewind keeps the original conversation and does not change your files. A user message opens as an unsent draft.</p>
 			{view.phase === "loading" && <p role="status">Loading messages…</p>}
-			{(view.phase === "error" || view.phase === "unknown") && <div class="form-error" role="alert">{view.message}</div>}
+			{(view.phase === "error" || view.phase === "unknown") && <>
+				<div class="form-error" role="alert">{view.message}</div>
+				<ReloadHistory key={picker.workspaceId} workspaceId={picker.workspaceId} />
+			</>}
 			{view.phase === "applying" && <p role="status">Rewinding… Closing now won’t cancel the rewind or load its draft.</p>}
 			{view.phase === "committed" && <>
 				<p class="ui-message" role="status">{view.message}</p>

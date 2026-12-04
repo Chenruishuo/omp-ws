@@ -6,7 +6,7 @@ import { CanvasManager } from "../../src/server/canvas.ts";
 import { WorkspaceError, type WorkspaceCommandHandler } from "../../src/server/hub-types.ts";
 import { WorkspaceSession, type SessionRecord } from "../../src/server/session.ts";
 import { isRecord } from "../../src/shared/messages.ts";
-import type { RewindResult, RewindTargets, SessionEvent } from "../../src/shared/protocol.ts";
+import type { DisplayMessage, MessageEditSource, RewindResult, RewindTargets, SessionEvent } from "../../src/shared/protocol.ts";
 
 const FAKE_OMP = new URL("../fixtures/fake-omp.ts", import.meta.url).pathname;
 
@@ -91,6 +91,11 @@ function isFakeReceived(event: SessionEvent, message: string): boolean {
 		isRecord(event.frame.command) &&
 		event.frame.command.message === message
 	);
+}
+
+async function openEdit(h: Harness, row: DisplayMessage): Promise<MessageEditSource> {
+	if (!row.editKey) throw new Error(`Missing edit affordance at index ${row.index}`);
+	return await h.session.command({ type: "edit_message", index: row.index, editKey: row.editKey, sourceSessionId: h.session.record.ompSessionId }) as MessageEditSource;
 }
 
 describe("WorkspaceSession", () => {
@@ -206,7 +211,7 @@ describe("WorkspaceSession", () => {
 		await h.waitForEvent(e => e.kind === "ui_pending" && e.pendingUi.some(r => r.id === "ui_2"));
 		await h.session.command({ type: "ui_response", response: { id: "ui_2", confirmed: true } });
 		expect(await accepted).toEqual({ cancelled: false, sessionId: h.session.summary().ompSessionId });
-		expect(h.session.currentSnapshot().messages).toEqual(before.messages.slice(0, 2));
+		expect(h.session.currentSnapshot().messages.map(m => m.message)).toEqual(before.messages.slice(0, 2).map(m => m.message));
 	});
 
 	test("selecting the current non-user leaf leaves its original native file open", async () => {
@@ -241,7 +246,7 @@ describe("WorkspaceSession", () => {
 		await expect(h.session.command({ type: "prompt", expectedSessionId: sourceSessionId, text: "old tab draft" })).rejects.toMatchObject({ code: "stale_session" });
 		await h.session.command({ type: "reload_history" });
 		const recovered = h.session.currentSnapshot();
-		expect(recovered.messages).toEqual(before.messages.slice(0, 2));
+		expect(recovered.messages.map(m => m.message)).toEqual(before.messages.slice(0, 2).map(m => m.message));
 		expect(recovered.summary.ompSessionId).not.toBe(sourceSessionId);
 		expect(recovered.summary.error).toBeUndefined();
 		expect(h.events.some(e => e.kind === "history")).toBe(true);
@@ -407,6 +412,185 @@ describe("WorkspaceSession", () => {
 		if (!isRecord(rest) || !Array.isArray(rest.messages)) throw new Error("bad older_messages result");
 		expect(rest.messages).toHaveLength(2);
 		expect(rest.hasMore).toBe(false);
+	});
+
+	test("older duplicate prompts resolve to their own native entry and resend once in the new session", async () => {
+		const user = { role: "user", content: "same", timestamp: 1 };
+		const h = makeHarness({ env: { FAKE_HISTORY_JSON: JSON.stringify([user, { ...user, timestamp: 2 }]), FAKE_HISTORY_COUNT: "200", FAKE_ECHO_COMMANDS: "1" } });
+		const before = await h.session.snapshot();
+		const sourceSessionId = before.summary.ompSessionId;
+		const { messages } = await h.session.command({ type: "older_messages", before: before.messages[0]!.index }) as { messages: DisplayMessage[] };
+		expect(messages.map(m => m.index)).toEqual([0, 1]);
+		await expect(h.session.command({ type: "edit_message", index: 1, editKey: messages[0]!.editKey!, sourceSessionId })).rejects.toMatchObject({ code: "stale_rewind" });
+		expect(await openEdit(h, messages[0]!)).toEqual({ entryId: "e1", text: "same", images: [] });
+		const edit = await openEdit(h, messages[1]!);
+		expect(edit).toEqual({ entryId: "e2", text: "same", images: [] });
+		expect(h.session.currentSnapshot()).toEqual(before);
+		const resend = { type: "resend_message" as const, sourceSessionId, entryId: edit.entryId, text: "revised" };
+		expect(await h.session.command(resend)).toEqual({ status: "sent" });
+		await h.waitForEvent(e => e.kind === "omp" && e.frame.type === "session_settled");
+		const after = h.session.currentSnapshot();
+		expect(after.messages.map(m => m.message.role)).toEqual(["user", "user", "assistant"]);
+		expect(after.messages[0]?.message).toEqual(user);
+		expect(after.messages[1]?.message.content).toEqual([{ type: "text", text: "revised" }]);
+		expect(after.summary.ompSessionId).not.toBe(sourceSessionId);
+		expect(h.events.filter(e => isFakeReceived(e, "revised"))).toMatchObject([{ frame: { sessionId: after.summary.ompSessionId } }]);
+		await expect(h.session.command(resend)).rejects.toMatchObject({ code: "stale_rewind" });
+	});
+
+	test.each([true, false])("live edits preserve server-owned image bytes (unchanged: %p)", async unchanged => {
+		const h = makeHarness({ env: { FAKE_ECHO_COMMANDS: "1", FAKE_DELAY_MS: "0" } });
+		const images = [{ type: "image" as const, mimeType: "image/png", data: "Zmlyc3Q=" }, { type: "image" as const, mimeType: "image/jpeg", data: "c2Vjb25k" }];
+		const original = "  line 1\r\nline 2\r  ";
+		await h.session.command({ type: "prompt", text: original, images });
+		await h.waitForEvent(e => e.kind === "omp" && e.frame.type === "session_settled");
+		const live = h.events.find(e => e.kind === "message" && e.message.message.role === "user");
+		if (live?.kind !== "message") throw new Error("Missing live prompt");
+		const sourceSessionId = h.session.record.ompSessionId;
+		const edit = await openEdit(h, live.message);
+		expect(edit).toEqual({ entryId: "e1", text: original, images });
+		const text = unchanged ? edit.text : ""; // images alone are a valid revised turn
+		expect(await h.session.command({ type: "resend_message", sourceSessionId, entryId: edit.entryId, text })).toEqual({ status: "sent" });
+		const sent = h.events.filter(e => isFakeReceived(e, text) && e.kind === "omp" && e.frame.sessionId !== sourceSessionId);
+		expect(sent).toMatchObject([{ frame: { command: { message: text, images } } }]);
+	});
+
+	test("supported custom rows recover the invocation or collab draft, never expanded skill instructions", async () => {
+		const base = { role: "custom", attribution: "user", customType: "skill-prompt", content: "expanded body", timestamp: 888 };
+		const invocation = "/skill:review  mine\r\n";
+		const h = makeHarness({ env: { FAKE_HISTORY_JSON: JSON.stringify([
+			{ ...base, details: { prompt: invocation } }, { ...base, customType: "collab-prompt", content: [{ type: "text", text: "a\n" }, { type: "text", text: "b" }] },
+			base, { ...base, attribution: "agent", details: { prompt: invocation } }, { role: "user", timestamp: 3, attribution: "agent", content: "not mine" },
+			{ role: "user", synthetic: true, timestamp: 4, content: "not mine" }, { ...base, customType: "extension", content: "not mine" },
+			{ role: "user", timestamp: 5, content: [{ type: "unknown", data: "unsupported attachment" }] },
+		]), FAKE_ECHO_COMMANDS: "1" } });
+		const before = await h.session.snapshot();
+		expect(before.messages.slice(2).every(m => m.editKey === undefined)).toBe(true);
+		expect(await openEdit(h, before.messages[1]!)).toEqual({ entryId: "e2", text: "a\nb", images: [] });
+		const edit = await openEdit(h, before.messages[0]!);
+		expect(edit.text).toBe(invocation);
+		expect(await h.session.command({ type: "resend_message", sourceSessionId: before.summary.ompSessionId, entryId: edit.entryId, text: edit.text })).toEqual({ status: "sent" });
+		expect(h.events.filter(e => isFakeReceived(e, invocation))).toHaveLength(1);
+	});
+
+	test("legacy rows without timestamps are editable only when their complete native content is unique", async () => {
+		const row = { role: "user", content: [{ type: "text", text: "prefix".repeat(40) }] };
+		const distinct = { role: "user", content: [...row.content, { type: "text", text: " tail" }] };
+		const h = makeHarness({ env: { FAKE_HISTORY_JSON: JSON.stringify([row, distinct, row]) } });
+		const { messages } = await h.session.snapshot();
+		expect(await openEdit(h, messages[1]!)).toEqual({ entryId: "e2", text: "prefix".repeat(40) + " tail", images: [] });
+		await expect(openEdit(h, messages[2]!)).rejects.toMatchObject({ code: "stale_rewind" });
+	});
+
+	test("indistinguishable native rows require an explicit durable ID, not an index or stream ID", async () => {
+		const same = { role: "user", content: [{ type: "text", text: "identical" }], attribution: "user", timestamp: 1 };
+		const h = makeHarness({ env: { FAKE_HISTORY_JSON: JSON.stringify([same, { ...same, entryId: "e1" }]), FAKE_LIVE_ENTRY_ID: "1", FAKE_PROMPT_TIMESTAMP: "1" } });
+		const before = await h.session.snapshot();
+		await expect(openEdit(h, before.messages[1]!)).rejects.toMatchObject({ code: "stale_rewind" });
+		expect(h.session.currentSnapshot()).toEqual(before);
+		await h.session.command({ type: "prompt", text: "identical" });
+		await h.waitForEvent(e => e.kind === "omp" && e.frame.type === "session_settled");
+		expect(await openEdit(h, h.session.currentSnapshot().messages[2]!)).toEqual({ entryId: "e3", text: "identical", images: [] });
+	});
+
+	test("invalid edit input never branches or executes workspace commands; /clear makes an open entry stale", async () => {
+		let linked = false;
+		const h = makeHarness({ env: { FAKE_HISTORY_COUNT: "2", FAKE_ECHO_COMMANDS: "1" }, commands: { link: async () => { linked = true; return "linked"; } } });
+		const before = await h.session.snapshot();
+		const edit = await openEdit(h, before.messages[0]!);
+		const send = { type: "resend_message" as const, sourceSessionId: before.summary.ompSessionId, entryId: edit.entryId };
+		for (const text of ["/clear", "/queue later", "/link", "/model", "/skill:unavailable", "/rewind"]) {
+			await expect(h.session.command({ ...send, text })).rejects.toMatchObject({ code: "unsupported_command" });
+		}
+		await expect(h.session.command({ ...send, text: "   " })).rejects.toMatchObject({ code: "invalid_message" });
+		expect(linked).toBe(false);
+		expect(h.session.currentSnapshot().messages).toEqual(before.messages);
+		expect(h.session.record.ompSessionId).toBe(send.sourceSessionId);
+		await h.session.command({ type: "prompt", text: "/clear" });
+		expect(h.session.record.ompSessionId).toBe(send.sourceSessionId);
+		await expect(h.session.command({ ...send, text: "stale" })).rejects.toMatchObject({ code: "stale_rewind" });
+		expect(h.events.some(e => e.kind === "omp" && e.frame.type === "fake_received")).toBe(false);
+	});
+
+	test("read-only edit may open during a turn; Send is gated until pending work settles", async () => {
+		const h = makeHarness({ env: { FAKE_HISTORY_COUNT: "2" } });
+		const before = await h.session.snapshot();
+		await h.session.command({ type: "prompt", text: "HOLD_TICKET" });
+		const edit = await openEdit(h, before.messages[0]!);
+		await expect(h.session.command({ type: "resend_message", sourceSessionId: before.summary.ompSessionId, entryId: edit.entryId, text: "late" })).rejects.toMatchObject({ code: "session_busy" });
+		expect(h.session.currentSnapshot().messages).toEqual(before.messages);
+	});
+
+	test("cancelling a branch hook preserves the old edit; the accepted mutation stays exclusive through prompt acknowledgement", async () => {
+		const h = makeHarness({ env: { FAKE_HISTORY_COUNT: "3", FAKE_REWIND_CONFIRM: "1", FAKE_ECHO_COMMANDS: "1" } });
+		const before = await h.session.snapshot();
+		const { entryId } = await openEdit(h, before.messages[2]!);
+		const send = { type: "resend_message" as const, sourceSessionId: before.summary.ompSessionId, entryId, text: "GATE_INPUT" };
+		const cancelled = h.session.command(send);
+		await h.waitForEvent(e => e.kind === "ui_pending" && e.pendingUi.some(r => r.id === "ui_1"));
+		await expect(h.session.command(send)).rejects.toMatchObject({ code: "session_busy" });
+		await h.session.command({ type: "ui_response", response: { id: "ui_1", confirmed: false } });
+		expect(await cancelled).toEqual({ status: "cancelled" });
+		expect(h.session.currentSnapshot().messages).toEqual(before.messages);
+		expect(h.session.record.ompSessionId).toBe(send.sourceSessionId);
+		const accepted = h.session.command(send);
+		await h.waitForEvent(e => e.kind === "ui_pending" && e.pendingUi.some(r => r.id === "ui_2"));
+		await h.session.command({ type: "ui_response", response: { id: "ui_2", confirmed: true } });
+		await h.waitForEvent(e => e.kind === "ui_pending" && e.pendingUi.some(r => r.id === "admission"));
+		for (const cmd of [{ type: "prompt", text: "interleave" }, { type: "reload_history" }, { type: "abort" }, send] as const) {
+			await expect(h.session.command(cmd)).rejects.toMatchObject({ code: "session_busy" });
+		}
+		await h.session.command({ type: "ui_response", response: { id: "admission", confirmed: true } });
+		expect(await accepted).toEqual({ status: "sent" });
+		expect(h.events.filter(e => isFakeReceived(e, "GATE_INPUT"))).toHaveLength(1);
+	});
+
+	test.each(["sibling", "reset"])("a moved native leaf (%s) invalidates an open row without any display or session-ID change", async leaf => {
+		const h = makeHarness({ env: { FAKE_HISTORY_COUNT: "2", FAKE_MOVE_LEAF: leaf, FAKE_ECHO_COMMANDS: "1" } });
+		const before = await h.session.snapshot();
+		const { entryId } = await openEdit(h, before.messages[0]!);
+		await expect(h.session.command({ type: "resend_message", sourceSessionId: before.summary.ompSessionId, entryId, text: "wrong turn" })).rejects.toMatchObject({ code: "stale_rewind" });
+		expect(h.session.record.ompSessionId).toBe(before.summary.ompSessionId);
+		expect(h.events.some(e => isFakeReceived(e, "wrong turn"))).toBe(false);
+	});
+
+	test("an oversized edited payload is refused before the branch", async () => {
+		const h = makeHarness({ env: { FAKE_HISTORY_COUNT: "2", FAKE_MAX_FRAME: "4096", FAKE_MAX_REASSEMBLED: "4096" } });
+		const before = await h.session.snapshot();
+		const { entryId } = await openEdit(h, before.messages[0]!);
+		await expect(h.session.command({ type: "resend_message", entryId, text: "x".repeat(4096), sourceSessionId: before.summary.ompSessionId })).rejects.toMatchObject({ code: "frame_too_large" });
+		expect(h.session.record.ompSessionId).toBe(before.summary.ompSessionId);
+		expect(h.session.currentSnapshot().messages).toEqual(before.messages);
+	});
+
+	test.each(["unchanged", "retained_suffix", "new_notice"])("branch hooks cannot feed the discarded context into an edited prompt (%s)", async behavior => {
+		const h = makeHarness({ env: { FAKE_HISTORY_COUNT: "4", FAKE_BRANCH_CONTEXT: behavior, FAKE_ECHO_COMMANDS: "1" } });
+		const before = await h.session.snapshot();
+		const { entryId } = await openEdit(h, before.messages[2]!);
+		const result = await h.session.command({ type: "resend_message", sourceSessionId: before.summary.ompSessionId, entryId, text: "fresh turn" });
+		expect(h.session.record.ompSessionId).not.toBe(before.summary.ompSessionId);
+		if (behavior === "new_notice") expect(result).toEqual({ status: "sent" });
+		else expect(result).toMatchObject({ status: "not_sent", reason: expect.stringContaining("old conversation context") });
+		expect(h.events.filter(e => isFakeReceived(e, "fresh turn"))).toHaveLength(behavior === "new_notice" ? 1 : 0);
+	});
+
+	test.each(["get_state", "get_messages_page", "prompt"])("explicit post-commit %s failure is unsent and cannot reuse the old edit", async failure => {
+		const h = makeHarness({ env: { FAKE_HISTORY_COUNT: "2", FAKE_AFTER_REWIND_FAIL: failure, FAKE_ECHO_COMMANDS: "1" } });
+		const before = await h.session.snapshot();
+		const { entryId } = await openEdit(h, before.messages[0]!);
+		const send = { type: "resend_message" as const, sourceSessionId: before.summary.ompSessionId, entryId, text: "rejected" };
+		expect(await h.session.command(send)).toMatchObject({ status: "not_sent", reason: expect.stringContaining("Injected read failure") });
+		await expect(h.session.command(send)).rejects.toBeInstanceOf(WorkspaceError);
+		expect(h.events.some(e => isFakeReceived(e, send.text))).toBe(false);
+	});
+
+	test.each(["branch", "prompt"])("ambiguous %s acknowledgement never enables a duplicate retry", async phase => {
+		const h = makeHarness({ env: { FAKE_HISTORY_COUNT: "2", ...(phase === "branch" ? { FAKE_AFTER_REWIND_FAIL: "branch" } : {}) } });
+		const before = await h.session.snapshot();
+		const { entryId } = await openEdit(h, before.messages[0]!);
+		const send = { type: "resend_message" as const, sourceSessionId: before.summary.ompSessionId, entryId, text: "CRASH" };
+		await expect(h.session.command(send)).rejects.toMatchObject({ code: "rewind_unknown" });
+		await expect(h.session.command(send)).rejects.toBeInstanceOf(WorkspaceError);
 	});
 
 	test("crash turns the session exited; next snapshot respawns it", async () => {

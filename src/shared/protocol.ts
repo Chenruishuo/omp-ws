@@ -204,6 +204,8 @@ export interface DisplayMessage {
 	index: number;
 	/** omp `messageId` when the message arrived live; absent for history loaded from disk. */
 	messageId?: string;
+	/** Opaque server binding for an editable, user-authored row; never use the stream messageId as an entry ID. */
+	editKey?: string;
 	message: AgentMessage;
 }
 
@@ -257,6 +259,14 @@ export type RewindResult = { cancelled: true } | ({ cancelled: false; text?: str
 	| { sessionId?: undefined; unchanged?: undefined; historyError: string }
 ));
 
+export interface MessageEditSource {
+	entryId: string;
+	text: string;
+	images: ImageContent[];
+}
+
+export type ResendResult = { status: "sent" | "cancelled" } | { status: "not_sent"; reason: string };
+
 export type ClientCommand =
 	/**
 	 * Send user input. Idle: starts a turn. Running: queued as steer by default
@@ -278,6 +288,10 @@ export type ClientCommand =
 	| { type: "compact"; instructions?: string }
 	| { type: "rewind_targets" }
 	| { type: "rewind"; sourceSessionId: string; entryId: string }
+	/** Read-only: resolves the displayed row to one durable active entry and returns MessageEditSource. */
+	| { type: "edit_message"; sourceSessionId: string; index: number; editKey: string }
+	/** Branch before the opened entry, then submit once with its original images. Returns ResendResult. */
+	| { type: "resend_message"; sourceSessionId: string; entryId: string; text: string }
 	/** Re-read the current native identity and transcript; does not perform a session transition. */
 	| { type: "reload_history" }
 	| { type: "rename"; name: string }

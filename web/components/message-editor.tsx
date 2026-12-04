@@ -1,0 +1,55 @@
+import { useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
+import type { MessageEdit } from "../lib/message-edit.ts";
+import { ReloadHistory } from "./reload-history.tsx";
+
+export function MessageEditor({ edit, atSource, pending, onClose }: { edit: MessageEdit; atSource: boolean; pending: boolean; onClose: () => void }) {
+	const root = useRef<HTMLElement>(null);
+	const input = useRef<HTMLTextAreaElement>(null);
+	const [, redraw] = useState(0);
+	const { phase, source } = edit;
+	const ready = atSource && phase === "editing";
+	const terminal = phase === "unknown" || phase === "not_sent";
+	const waitReason = ready ? edit.waitReason : "";
+	const images = useMemo(() => source?.images.map((img, i) => (
+		<img key={i} class="user-thumb" src={`data:${img.mimeType};base64,${img.data}`} alt={`Original attachment ${i + 1}`} />
+	)), [source]);
+
+	useLayoutEffect(() => {
+		// Don't take focus back from a hook, the composer or another pane after an async response.
+		if (document.activeElement === document.body || document.activeElement === root.current || document.activeElement === root.current?.nextElementSibling) {
+			if (phase === "loading") root.current?.focus();
+			else if (ready) input.current?.focus();
+		}
+	}, [edit, phase, ready]);
+
+	return (
+		<section ref={root} tabIndex={-1} class="msg-user message-editor" aria-label="Edit message" data-phase={phase}
+			onKeyDown={e => {
+				if (e.isComposing || e.keyCode === 229) return;
+				if (e.repeat && e.key === "Enter" && e.target instanceof HTMLButtonElement) { e.preventDefault(); return; }
+				if (e.key === "Escape" && phase !== "sending") { e.preventDefault(); onClose(); }
+				if (e.target === input.current && e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+					e.preventDefault();
+					if (ready && !e.repeat) void edit.send();
+				}
+			}}>
+			{phase === "loading" && <div role="status">Loading original message…</div>}
+			{phase === "sending" && <div role="status">{pending ? "Waiting for the omp request below. Answer it to continue." : "Branching and sending…"}</div>}
+			{edit.message && <div class="form-error" role="alert">{edit.message}</div>}
+			{terminal && <ReloadHistory key={edit.workspaceId} workspaceId={edit.workspaceId} />}
+			{!atSource && !terminal && phase !== "sending" && <div role="status">The original message is no longer displayed, or history is refreshing. Nothing will be sent.</div>}
+			{source && <>
+				<label class="edit-label" for="message-edit-text">{terminal || !atSource ? "Your edited message" : "Edit message"}</label>
+				<textarea ref={input} id="message-edit-text" class="ui-editor" value={edit.text} readOnly={!ready} rows={4}
+					onInput={e => { if (ready && edit.phase === "editing") { edit.text = e.currentTarget.value; redraw(n => n + 1); } }} />
+				{images?.length ? <div class="message-edit-images" aria-label="Original attachments, kept with this message">{images}</div> : null}
+			</>}
+			{ready && <div class="edit-hint">Send starts a new branch here and keeps the original conversation.{waitReason && ` ${waitReason}`}</div>}
+			<div class="edit-actions">
+				{phase !== "sending" && <button type="button" class="btn-ghost edit-cancel" onClick={onClose}>{terminal || phase === "load_error" ? "Close" : "Cancel"}</button>}
+				{(ready || phase === "sending") && <button type="button" class="btn-primary edit-send" title="Send edited message (Ctrl/⌘ + Enter)"
+					disabled={!ready || !!waitReason || !edit.hasInput} onClick={() => void edit.send()}>Send</button>}
+			</div>
+		</section>
+	);
+}

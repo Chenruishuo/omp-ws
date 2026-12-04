@@ -158,6 +158,15 @@ export function slimFrame(frame: OmpFrame): OmpFrame {
 	}
 }
 
+/** Recover the authored skill invocation, never its expanded instructions. Legacy sessions predate details.prompt. */
+export function skillPromptText(message: JsonRecord): string | undefined {
+	const d = message.details;
+	if (message.customType !== "skill-prompt" || !isRecord(d)) return undefined;
+	if (typeof d.prompt === "string" && d.prompt) return d.prompt;
+	if (typeof d.name === "string" && d.name) return `/skill:${d.name}${typeof d.args === "string" && d.args ? ` ${d.args}` : ""}`;
+	return undefined;
+}
+
 /** Plain text of a message's text blocks (user string content included). */
 export function messageText(message: AgentMessage): string {
 	const content: unknown = message.content;

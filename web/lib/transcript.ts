@@ -12,7 +12,7 @@ import type {
 	ToolResultMessage,
 	UserMessage,
 } from "../../src/shared/protocol.ts";
-import { isRecord, messageText, toolCallLabel } from "../../src/shared/messages.ts";
+import { isRecord, messageText, skillPromptText, toolCallLabel } from "../../src/shared/messages.ts";
 
 export type ToolStatus = "running" | "ok" | "error" | "pending";
 
@@ -28,7 +28,7 @@ export interface ToolRow {
 }
 
 export type TranscriptItem =
-	| { kind: "user"; key: string; message: UserMessage }
+	| { kind: "user"; key: string; message: UserMessage; editSource?: DisplayMessage }
 	| { kind: "text"; key: string; text: string; streaming: boolean }
 	| { kind: "thinking"; key: string; text: string; streaming: boolean }
 	| { kind: "image"; key: string; src: string }
@@ -120,7 +120,19 @@ export function buildTranscript({ messages, streaming, runningTools }: BuildInpu
 			continue;
 		}
 		if (isUser(message)) {
-			items.push({ kind: "user", key, message });
+			items.push({ kind: "user", key, message, editSource: dm.editKey ? dm : undefined });
+			continue;
+		}
+		if (dm.editKey && message.role === "custom") {
+			// The server proved this is an authored skill/collaboration turn with displayable content.
+			let content = message.content as UserMessage["content"];
+			const command = skillPromptText(message);
+			if (command !== undefined) {
+				// Never present the expanded skill instructions as the user's own words.
+				const images = Array.isArray(content) ? content.filter(b => b.type === "image") : undefined;
+				content = images?.length ? [{ type: "text", text: command }, ...images] : command;
+			}
+			items.push({ kind: "user", key, editSource: dm, message: { role: "user", content } });
 			continue;
 		}
 		if (isAssistant(message)) {

@@ -17,6 +17,7 @@ import { MAX_WS_COMMAND_BYTES, WS_PATH } from "../../src/shared/protocol.ts";
 import { applyAssistantDelta, isRecord } from "../../src/shared/messages.ts";
 import type { AssistantDeltaEvent } from "../../src/shared/protocol.ts";
 import { api } from "./api.ts";
+import { MessageEdit } from "./message-edit.ts";
 import { RewindPicker, RewindOutcomeUnknown } from "./rewind.ts";
 
 export type ConnState = "boot" | "login" | "connecting" | "open" | "closed";
@@ -76,6 +77,15 @@ interface PendingCmd {
 	type: ClientCommand["type"];
 }
 
+function branchMutation(type: ClientCommand["type"]): boolean {
+	return type === "rewind" || type === "resend_message";
+}
+
+function unknownBranchOutcome(type: ClientCommand["type"], detail: string): RewindOutcomeUnknown {
+	const action = type === "rewind" ? "Rewind" : "Edited send";
+	return new RewindOutcomeUnknown(`${action} outcome is unknown: ${detail}. Inspect the current conversation before trying again.`);
+}
+
 export class App {
 	conn: ConnState = "boot";
 	version = "";
@@ -93,6 +103,7 @@ export class App {
 	toasts: Toast[] = [];
 	/** Unsent input belongs to the workspace tab, including while its composer is unmounted. */
 	private drafts = new Map<string, ComposerDraft>();
+	readonly messageEdits = new Map<string, MessageEdit>();
 
 	sidebarCollapsed = localStorage.getItem(SIDEBAR_KEY) === "1";
 	mobilePane: "chat" | "board" = "chat";
@@ -207,7 +218,7 @@ export class App {
 			}
 			for (const [reqId, p] of Object.entries(this.pending)) {
 				clearTimeout(p.timer);
-				p.reject(p.type === "rewind" ? new RewindOutcomeUnknown("Connection lost after sending Rewind. Its outcome is unknown. Inspect the conversation after reconnecting before starting another rewind.") : new Error("connection lost"));
+				p.reject(branchMutation(p.type) ? unknownBranchOutcome(p.type, "connection lost after dispatch") : new Error("connection lost"));
 				delete this.pending[reqId];
 			}
 			this.conn = "closed";
@@ -226,6 +237,7 @@ export class App {
 						this.modal = null;
 						this.transcriptSessionId = null;
 						this.drafts.clear();
+						this.messageEdits.clear();
 						this.sessions = [];
 						this.touch();
 						return;
@@ -258,7 +270,7 @@ export class App {
 		const { promise, resolve, reject } = Promise.withResolvers<unknown>();
 		this.ws.send(frame);
 		// Native before_branch hooks can legitimately wait for a human indefinitely.
-		const timer = cmd.type === "rewind" ? undefined : window.setTimeout(() => {
+		const timer = branchMutation(cmd.type) ? undefined : window.setTimeout(() => {
 			delete this.pending[reqId];
 			reject(new Error(`command ${cmd.type} timed out`));
 		}, 600_000);
@@ -292,6 +304,7 @@ export class App {
 			case "sessions": {
 				this.sessions = frame.sessions;
 				for (const id of this.drafts.keys()) if (!frame.sessions.some(s => s.id === id)) this.drafts.delete(id);
+				for (const id of this.messageEdits.keys()) if (!frame.sessions.some(s => s.id === id)) this.messageEdits.delete(id);
 				const current = frame.sessions.find(s => s.id === this.currentId);
 				if (current && this.snapshot) this.snapshot.summary = current;
 				if (this.currentId && !current) {
@@ -324,7 +337,7 @@ export class App {
 					clearTimeout(pending.timer);
 					delete this.pending[frame.reqId];
 					if (frame.ok) pending.resolve(frame.data);
-					else if (pending.type === "rewind" && frame.code === "rewind_unknown") pending.reject(new RewindOutcomeUnknown(`Rewind outcome is unknown: ${frame.error}. Inspect the current conversation before starting another rewind.`));
+					else if (branchMutation(pending.type) && frame.code === "rewind_unknown") pending.reject(unknownBranchOutcome(pending.type, frame.error));
 					else pending.reject(new Error(frame.error));
 				}
 				break;
@@ -522,8 +535,21 @@ export class App {
 		this.touch();
 	}
 
+	openMessageEdit(workspaceId: string, sourceSessionId: string | null, row: DisplayMessage): void {
+		if (!row.editKey || !sourceSessionId || this.messageEdits.has(workspaceId)) return;
+		const edit = new MessageEdit(this, workspaceId, sourceSessionId, row.index, row.editKey);
+		if (!edit.atSource) return;
+		this.messageEdits.set(workspaceId, edit);
+		this.touch();
+		void edit.load();
+	}
+
 	openRewind(): void {
 		if (!this.currentId || this.modal?.kind === "rewind") return;
+		if (this.messageEdits.get(this.currentId)?.phase === "sending") {
+			this.toast("warning", "Wait for the edited message to finish branching before starting Rewind.");
+			return;
+		}
 		if (this.snapshot?.pendingUi.length) {
 			this.toast("warning", "Answer the pending omp request before starting a rewind.");
 			return;

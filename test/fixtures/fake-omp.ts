@@ -40,10 +40,13 @@ let sessionName: string | undefined;
 let turnChain: Promise<void> = Promise.resolve();
 let failNextRead: unknown;
 let stateReads = 0;
+let treeReads = 0;
 let releaseEntries: (() => void) | undefined;
 let heldTicket: unknown;
+let hookContext: Json[] | undefined;
 
-const messages: Json[] = [];
+const messages: Json[] = process.env.FAKE_HISTORY_JSON ? JSON.parse(process.env.FAKE_HISTORY_JSON) : [];
+const beforeClear: Json[] = [];
 const historyCount = Number(process.env.FAKE_HISTORY_COUNT ?? 0);
 for (let i = 0; i < historyCount; i++) {
 	const even = i % 2 === 0;
@@ -52,6 +55,19 @@ for (let i = 0; i < historyCount; i++) {
 			? { role: "user", content: [{ type: "text", text: `history user ${i}` }], attribution: "user", timestamp: 1000 + i }
 			: { role: "assistant", content: [{ type: "text", text: `history assistant ${i}` }], stopReason: "stop", timestamp: 1000 + i },
 	);
+}
+
+function durableHistory(): Json[] {
+	const entries = [...beforeClear];
+	for (const message of messages) {
+		const id = `e${entries.length + 1}`;
+		const parentId = entries.at(-1)?.id ?? null;
+		if (message.role === "custom") {
+			const { role: _, ...custom } = message;
+			entries.push({ ...custom, type: "custom_message", id, parentId, timestamp: new Date(Number(message.timestamp)).toISOString() });
+		} else entries.push({ type: "message", id, parentId, message });
+	}
+	return entries;
 }
 
 const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
@@ -122,7 +138,7 @@ let hostSeq = 0;
 function commitMessage(message: Json): void {
 	const messageId = `m${++msgSeq}`;
 	out({ type: "message_start", message, messageId });
-	out({ type: "message_end", message, messageId });
+	out({ type: "message_end", message, messageId, ...(process.env.FAKE_LIVE_ENTRY_ID ? { entryId: `e${beforeClear.length + messages.length + 1}` } : {}) });
 	messages.push(message);
 }
 
@@ -163,7 +179,7 @@ async function runTurn(cmd: Json, text: string): Promise<void> {
 	out({ type: "turn_start" });
 	const skill = text.startsWith("/skill:review");
 	const content = [{ type: "text", text: skill ? "Expanded skill instructions" : text }, ...(Array.isArray(cmd.images) ? cmd.images : [])];
-	commitMessage({ ...(skill ? { role: "custom", customType: "skill-prompt", details: { prompt: text } } : { role: "user" }), content, attribution: "user", timestamp: Date.now() });
+	commitMessage({ ...(skill ? { role: "custom", customType: "skill-prompt", details: { prompt: text } } : { role: "user" }), content, attribution: "user", timestamp: Number(process.env.FAKE_PROMPT_TIMESTAMP ?? Date.now()) });
 
 	if (text.startsWith("TOOL")) {
 		const toolCallId = `tc${msgSeq + 1}`;
@@ -246,6 +262,8 @@ function handleCommand(cmd: Json): void {
 		}
 		case "clear_context": {
 			const droppedCount = messages.length;
+			const entries = durableHistory();
+			beforeClear.push(...entries.slice(beforeClear.length), { type: "reset_boundary", id: `r${entries.length + 1}`, parentId: entries.at(-1)?.id ?? null });
 			messages.length = 0;
 			respond(cmd, { droppedCount });
 			return;
@@ -265,15 +283,13 @@ function handleCommand(cmd: Json): void {
 			respond(cmd, { subagents: [] });
 			return;
 		case "get_entries": {
-			const entries: Json[] = [];
-			let leafId: string | null = null;
-			for (let i = 0; i < messages.length; i++) {
-				const id = `e${i + 1}`;
-				const message = messages[i]!;
-				entries.push(message.role === "custom" ? { ...message, type: "custom_message", id, parentId: leafId } : { type: "message", id, parentId: leafId, message });
-				leafId = id;
-			}
+			const entries = durableHistory();
+			let leafId = entries.at(-1)?.id ?? null;
 			entries.push({ type: "message", id: "sibling", parentId: null, message: { role: "assistant", content: "inactive" } });
+			if (++treeReads > 1 && process.env.FAKE_MOVE_LEAF) {
+				if (process.env.FAKE_MOVE_LEAF === "reset") entries.push({ type: "reset_boundary", id: "reset", parentId: leafId });
+				leafId = process.env.FAKE_MOVE_LEAF;
+			}
 			if (process.env.FAKE_ENTRIES_GATE) {
 				releaseEntries = () => respond(cmd, { entries, leafId });
 				out({ type: "fake_entries_waiting" });
@@ -282,16 +298,20 @@ function handleCommand(cmd: Json): void {
 		}
 		case "branch":
 		case "fork": {
-			const index = messages.findIndex((_, i) => `e${i + 1}` === cmd.entryId);
+			const index = messages.findIndex((_, i) => `e${beforeClear.length + i + 1}` === cmd.entryId);
 			const selected = messages[index];
 			if (!selected || (cmd.type === "branch" && selected.role !== "user" && selected.role !== "custom") || (cmd.type === "fork" && selected.role === "custom")) {
 				respondError(cmd, "Invalid target"); return;
 			}
 			const finish = (answer?: Json) => {
 				if (answer && !answer.confirmed) { respond(cmd, { cancelled: true }); return; }
+				if (process.env.FAKE_BRANCH_CONTEXT === "unchanged") hookContext = [...messages];
+				if (process.env.FAKE_BRANCH_CONTEXT === "retained_suffix") hookContext = [...messages.slice(0, index), ...messages.slice(index + 1)];
+				if (process.env.FAKE_BRANCH_CONTEXT === "new_notice") hookContext = [...messages.slice(0, index), { role: "custom", content: "Independent branch notice", timestamp: Date.now() }];
 				messages.length = index + (cmd.type === "fork" ? 1 : 0);
 				sessionId = crypto.randomUUID();
 				if (process.env.FAKE_REWIND_DISCONNECT) process.exit(3);
+				if (process.env.FAKE_AFTER_REWIND_FAIL === "branch") { respondError(cmd, "Post-switch branch hook failed"); return; }
 				failNextRead = process.env.FAKE_AFTER_REWIND_FAIL;
 				const text = (selected.details as Json | undefined)?.prompt ?? (Array.isArray(selected.content) ? selected.content.filter(b => b.type === "text").map(b => b.text).join("") : selected.content);
 				respond(cmd, cmd.type === "branch" ? { cancelled: false, text } : { cancelled: false });
@@ -310,14 +330,15 @@ function handleCommand(cmd: Json): void {
 			}
 			const limit = typeof cmd.limit === "number" ? cmd.limit : 100;
 			const offset = typeof cmd.cursor === "string" ? Number(cmd.cursor) : 0;
-			const page = messages.slice(offset, offset + limit);
-			const data: Json = { messages: page, totalMessages: messages.length };
-			if (offset + limit < messages.length) data.nextCursor = String(offset + limit);
+			const live = hookContext ?? messages;
+			const page = live.slice(offset, offset + limit);
+			const data: Json = { messages: page, totalMessages: live.length };
+			if (offset + limit < live.length) data.nextCursor = String(offset + limit);
 			respond(cmd, data);
 			return;
 		}
 		case "get_messages":
-			respond(cmd, { messages });
+			respond(cmd, { messages: hookContext ?? messages });
 			return;
 		case "set_session_name":
 			sessionName = typeof cmd.name === "string" ? cmd.name : sessionName;
@@ -357,7 +378,15 @@ function handleCommand(cmd: Json): void {
 			const text = typeof cmd.message === "string" ? cmd.message : "";
 			if (text === "CRASH") process.exit(3);
 			if (text === "NEVER") return; // never answered: timeout tests
-			if (ECHO_COMMANDS) out({ type: "fake_received", command: cmd });
+			if (ECHO_COMMANDS) out({ type: "fake_received", sessionId, command: cmd });
+			if (text === "GATE_INPUT") {
+				pendingUiWaits.set("admission", () => {
+					respond(cmd, {});
+					turnChain = turnChain.then(() => runTurn(cmd, text));
+				});
+				out({ type: "extension_ui_request", id: "admission", method: "confirm", title: "Input hook", message: "Admit?" });
+				return;
+			}
 			respond(cmd, {});
 			if (text === "HOLD_TICKET") {
 				heldTicket = cmd.id;
@@ -408,7 +437,7 @@ out({
 	protocolVersion: 1,
 	supportedProtocolVersions: [1, 2],
 	maxFrameBytes: MAX_FRAME,
-	maxReassembledFrameBytes: 67108864,
+	maxReassembledFrameBytes: Number(process.env.FAKE_MAX_REASSEMBLED ?? 67108864),
 	supportsBashExcludeFromContext: true,
 });
 if (startupGate) {

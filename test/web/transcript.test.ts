@@ -109,6 +109,16 @@ describe("buildTranscript", () => {
 		expect(divider.text).toBe("Summary of 50 messages");
 	});
 
+	test("authored skills and collaboration turns show the user's input, not expanded skill instructions", () => {
+		const image = { type: "image", mimeType: "image/png", data: "aQ==" };
+		const skill = dm(10, { role: "custom", customType: "skill-prompt", attribution: "user", details: { prompt: "/skill:review inspect" }, content: [{ type: "text", text: "expanded skill instructions" }, image] });
+		const collab = dm(11, { role: "custom", customType: "collab-prompt", attribution: "user", content: "compare the two results" });
+		const [first, second, readonly] = buildTranscript({ messages: [{ ...skill, editKey: "a" }, { ...collab, editKey: "b" }, { ...skill, index: 12 }] });
+		expect(first?.kind === "user" && first.message.content).toEqual([{ type: "text", text: "/skill:review inspect" }, image]);
+		expect(second?.kind === "user" && second.message.content).toBe("compare the two results");
+		expect(readonly?.kind).toBe("divider");
+	});
+
 	test("streaming message appends live items and marks the last block streaming", () => {
 		const streaming: AssistantMessage = {
 			role: "assistant",

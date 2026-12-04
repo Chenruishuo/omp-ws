@@ -534,6 +534,31 @@ a {
 	display: block;
 }
 
+/* Keep the action's space even when the mouse is elsewhere. Touch users never need hover. */
+.editable-message > .msg-user { margin-bottom: 0; }
+.message-edit-trigger:not([hidden]) {
+	display: block;
+	margin: 2px 0 6px auto;
+	min-height: 26px;
+}
+@media (hover: hover) and (pointer: fine) {
+	.editable-message:where(:not(:hover):not(:focus-within)) .message-edit-trigger:not([hidden]) { opacity: 0; }
+}
+@media (any-pointer: coarse) {
+	.editable-message .message-edit-trigger:not([hidden]) { opacity: 1; min-height: 42px; }
+}
+.message-editor { width: min(100%, 38rem); }
+.edit-label { display: block; font-weight: 600; margin-bottom: 6px; }
+.message-edit-images, .edit-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.message-edit-images .user-thumb { max-width: min(100%, 120px); max-height: 80px; }
+.edit-hint { color: var(--ink-dim); font-size: 11px; margin-top: 4px; }
+.edit-actions { justify-content: flex-end; margin-top: 6px; }
+.history-recovery { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-block: 6px; }
+.history-recovery [role] { font-size: 11px; }
+.detached-edit { max-height: 32vh; overflow: auto; padding-inline: 12px; }
+.detached-edit .message-editor { margin: 4px auto; }
+.app.narrow .message-editor textarea { font-size: 16px; }
+
 .msg-assistant {
 	margin: 12px 0;
 	max-width: 100%;

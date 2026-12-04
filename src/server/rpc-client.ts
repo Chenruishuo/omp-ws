@@ -161,6 +161,17 @@ export interface OmpRpcClientOptions {
 	log?: LogFn;
 }
 
+export interface PreparedRequest {
+	id: string;
+	type: string;
+	line: string;
+}
+
+interface RequestOptions {
+	timeoutMs?: number | null;
+	onData?: (data: unknown, requestId: string) => void;
+}
+
 interface PendingRequest {
 	resolve: (data: unknown) => void;
 	reject: (err: Error) => void;
@@ -265,19 +276,25 @@ export class OmpRpcClient {
 		return ready;
 	}
 
-	/** Sends a command and resolves with its response `data`; rejects on failure/timeout. */
-	request(command: JsonRecord, options?: { timeoutMs?: number | null; onData?: (data: unknown, requestId: string) => void }): Promise<unknown> {
-		if (this.hasExited || !this.proc) {
-			return Promise.reject(new RpcError("omp process is not running", "process_exited"));
-		}
+	/** Serialize and size-check without writing, e.g. before an irreversible native branch. */
+	prepareRequest(command: JsonRecord): PreparedRequest {
 		const id = `c${++this.seq}`;
+		return { id, type: String(command.type), line: this.encodeFrame({ ...command, id }) };
+	}
+
+	request(command: JsonRecord, options?: RequestOptions): Promise<unknown> {
+		try { return this.sendPrepared(this.prepareRequest(command), options); }
+		catch (err) { return Promise.reject(err); }
+	}
+
+	sendPrepared({ id, type, line }: PreparedRequest, options?: RequestOptions): Promise<unknown> {
 		const timeoutMs = options?.timeoutMs === undefined ? this.commandTimeoutMs : options.timeoutMs;
 		const { promise, resolve, reject } = Promise.withResolvers<unknown>();
 		let timer: Timer | undefined;
 		if (timeoutMs !== null && timeoutMs > 0) {
 			timer = setTimeout(() => {
 				this.pending.delete(id);
-				reject(new RpcError(`Command ${String(command.type)} timed out after ${timeoutMs}ms`, "timeout", String(command.type)));
+				reject(new RpcError(`Command ${type} timed out after ${timeoutMs}ms`, "timeout", type));
 			}, timeoutMs);
 			timer.unref?.();
 		}
@@ -287,7 +304,7 @@ export class OmpRpcClient {
 			try { onData(data, id); resolve(data); } catch (err) { reject(err); }
 		} : resolve, reject, timer });
 		try {
-			this.writeFrame({ ...command, id });
+			this.writeLine(line);
 		} catch (err) {
 			this.pending.delete(id);
 			clearTimeout(timer);
@@ -335,10 +352,18 @@ export class OmpRpcClient {
 
 	// -- internals ------------------------------------------------------------
 
-	private writeFrame(frame: JsonRecord): void {
-		if (this.hasExited || !this.proc) throw new RpcError("omp process is not running", "process_exited");
+	private encodeFrame(frame: JsonRecord): string {
 		const line = `${JSON.stringify(frame)}\n`;
 		if (Buffer.byteLength(line) - 1 > this.maxInputBytes) throw new RpcError("Input exceeds the omp transport limit", "frame_too_large");
+		return line;
+	}
+
+	private writeFrame(frame: JsonRecord): void {
+		this.writeLine(this.encodeFrame(frame));
+	}
+
+	private writeLine(line: string): void {
+		if (this.hasExited || !this.proc) throw new RpcError("omp process is not running", "process_exited");
 		const proc = this.proc;
 		proc.stdin.write(line);
 		const flushed = proc.stdin.flush();
@@ -447,11 +472,11 @@ export class OmpRpcClient {
 				this.pending.delete(id);
 				clearTimeout(entry.timer);
 				if (frame.success === true) entry.resolve(frame.data);
-				else {
+				else if (frame.success === false) {
 					const command = typeof frame.command === "string" ? frame.command : undefined;
 					const code = typeof frame.code === "string" ? frame.code : undefined;
 					entry.reject(new RpcError(typeof frame.error === "string" ? frame.error : "Command failed", code, command));
-				}
+				} else entry.reject(new RpcError("Malformed RPC acknowledgement"));
 				return;
 			}
 			case "host_tool_call": {

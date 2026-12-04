@@ -1,0 +1,97 @@
+// An edit belongs to a workspace, not to the bubble (which may disappear during the branch).
+import type { DisplayMessage, MessageEditSource, SessionSnapshot } from "../../src/shared/protocol.ts";
+import { isRecord } from "../../src/shared/messages.ts";
+import { RewindOutcomeUnknown } from "./rewind.ts";
+import type { App } from "./store.ts";
+
+type EditSnapshot = Pick<SessionSnapshot, "messages" | "pendingUi"> & { summary: Pick<SessionSnapshot["summary"], "status" | "queued"> };
+type Owner = Pick<App, "cmd" | "touch" | "isDisplayedSession" | "messageEdits"> & { snapshot: EditSnapshot | null };
+type Phase = "loading" | "load_error" | "editing" | "sending" | "not_sent" | "unknown";
+
+export class MessageEdit {
+	phase: Phase = "loading";
+	message = "";
+	text = "";
+	source?: MessageEditSource;
+	private originalInput = "";
+
+	constructor(private app: Owner, readonly workspaceId: string, readonly sourceSessionId: string, readonly index: number, readonly editKey: string) {}
+
+	matches(row: DisplayMessage): boolean {
+		return row.index === this.index && row.editKey === this.editKey;
+	}
+
+	get atSource(): boolean {
+		return this.app.isDisplayedSession(this.workspaceId, this.sourceSessionId) && !!this.app.snapshot?.messages.some(row => this.matches(row));
+	}
+
+	get waitReason(): string {
+		const snap = this.app.snapshot;
+		if (snap?.pendingUi.length || snap?.summary.status === "waiting") return "Answer the pending omp request before sending.";
+		if (snap?.summary.status === "running" || snap?.summary.queued) return "Wait for the current turn and queued input to finish before sending.";
+		return "";
+	}
+
+	get hasInput(): boolean {
+		return !!this.source?.images.length || /\S/.test(this.text);
+	}
+
+	private get owned(): boolean {
+		return this.app.messageEdits.get(this.workspaceId) === this;
+	}
+
+	close(): void {
+		if (!this.owned || this.phase === "sending") return;
+		this.app.messageEdits.delete(this.workspaceId);
+		this.app.touch();
+	}
+
+	async load(): Promise<void> {
+		try {
+			const { sourceSessionId, index, editKey } = this;
+			const result = await this.app.cmd({ type: "edit_message", sourceSessionId, index, editKey }, this.workspaceId);
+			if (!this.owned) return; // Cancelled while loading.
+			if (!isRecord(result) || typeof result.entryId !== "string" || !result.entryId || typeof result.text !== "string" || !Array.isArray(result.images)
+				|| !result.images.every(img => isRecord(img) && img.type === "image" && typeof img.mimeType === "string" && typeof img.data === "string")) {
+				throw new Error("The server did not return the original message.");
+			}
+			this.source = { entryId: result.entryId, text: result.text, images: result.images };
+			// HTML textareas normalize CR/CRLF to LF. An untouched (or undone) edit must send the original bytes.
+			this.text = this.originalInput = result.text.includes("\r") ? result.text.replace(/\r\n?/g, "\n") : result.text;
+			this.phase = "editing";
+		} catch (err) {
+			if (!this.owned) return;
+			this.phase = "load_error";
+			this.message = err instanceof Error ? err.message : String(err);
+		}
+		this.app.touch();
+	}
+
+	async send(): Promise<void> {
+		if (!this.owned || this.phase !== "editing" || !this.source || !this.atSource || this.waitReason || !this.hasInput) return;
+		this.phase = "sending"; // Take ownership synchronously, before the button redraws or any hook runs.
+		this.message = "";
+		this.app.touch();
+		try {
+			const text = this.text === this.originalInput ? this.source.text : this.text;
+			const result = await this.app.cmd({ type: "resend_message", sourceSessionId: this.sourceSessionId, entryId: this.source.entryId, text }, this.workspaceId);
+			if (!this.owned) return;
+			if (isRecord(result) && result.status === "sent") {
+				this.app.messageEdits.delete(this.workspaceId);
+			} else if (isRecord(result) && result.status === "cancelled") {
+				this.phase = "editing";
+				this.message = "The branch was cancelled. Nothing was sent.";
+			} else if (isRecord(result) && result.status === "not_sent" && typeof result.reason === "string") {
+				this.phase = "not_sent";
+				this.message = `The branch was created, but your message was not sent: ${result.reason}. Copy your edit before closing.`;
+			} else {
+				throw new RewindOutcomeUnknown("The server did not confirm whether the edit was sent. Inspect the conversation before sending anything again.");
+			}
+		} catch (err) {
+			if (!this.owned) return;
+			this.phase = err instanceof RewindOutcomeUnknown ? "unknown" : "editing";
+			this.message = err instanceof Error ? err.message : String(err);
+		}
+		this.app.touch();
+	}
+}
