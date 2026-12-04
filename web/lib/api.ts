@@ -5,6 +5,7 @@ import type {
 	FileContent,
 	GitDiff,
 	GitStatus,
+	OmpSessionInfo,
 	PresetsResponse,
 	SessionSummary,
 } from "../../src/shared/protocol.ts";
@@ -44,6 +45,7 @@ export const api = {
 	createSession: (req: CreateSessionRequest) => request<SessionSummary>("POST", "/api/sessions", req),
 	deleteSession: (id: string) => request<{ ok: boolean }>("DELETE", `/api/sessions/${encodeURIComponent(id)}`),
 	presets: () => request<PresetsResponse>("GET", "/api/presets"),
+	ompSessions: () => request<OmpSessionInfo[]>("GET", "/api/omp-sessions"),
 	fsList: (path: string) => request<DirListing>("GET", `/api/fs/list?path=${encodeURIComponent(path)}`),
 	fsRead: (path: string) => request<FileContent>("GET", `/api/fs/read?path=${encodeURIComponent(path)}`),
 	gitStatus: (cwd: string) => request<GitStatus>("GET", `/api/git/status?cwd=${encodeURIComponent(cwd)}`),

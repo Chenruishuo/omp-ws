@@ -332,6 +332,16 @@ export interface PresetsResponse {
 	home: string;
 }
 
+/** A session in omp's own store (~/.omp/agent/sessions), offered for resume. */
+export interface OmpSessionInfo {
+	id: string;
+	cwd: string;
+	title: string;
+	mtimeMs: number;
+	/** A running omp process holds this session's lease; resuming would fail. */
+	held: boolean;
+}
+
 export interface DirEntry {
 	name: string;
 	kind: "file" | "dir" | "symlink" | "other";

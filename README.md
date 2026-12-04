@@ -84,7 +84,7 @@ Feishu  ── Lark long connection ──▶ feishu bridge ─┘        │
                                                             └ file & git viewers    → /api/fs/*, /api/git/*
 ```
 
-- Sessions persist in `<state-dir>/state.json` and are restored dormant; the omp child is spawned on first use and respawned (resuming the same omp session) after a crash. Conversation history lives where omp keeps it; closing a workspace session never deletes the omp transcript — recreate it later with "resume omp session id".
+- Sessions persist in `<state-dir>/state.json` and are restored dormant; the omp child is spawned on first use and respawned (resuming the same omp session) after a crash. Conversation history lives where omp keeps it; closing a workspace session never deletes the omp transcript. The new-session dialog lists your recent omp conversations (from `~/.omp/agent/sessions`, terminal ones included) — pick one to resume it in the workspace; sessions currently held by a running omp process are shown grayed out.
 - The canvas is served under an unguessable per-session token URL with a sandbox CSP, so canvas JavaScript can never reach the workspace API or cookies.
 - Design and wire contracts: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); omp's RPC reference: `omp read omp://rpc.md`.
 
