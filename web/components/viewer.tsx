@@ -111,6 +111,11 @@ function FileView({ path, line, endLine, cwd }: { path: string; line?: number; e
 	if (content.kind === "image" || isImagePath(path)) {
 		return (
 			<div class="image-view">
+				<div class="viewer-subbar">
+					<a class="btn-ghost viewer-dl" href={rawUrl(path, false, true)} title={`Download ${path}`}>
+						⤓ download
+					</a>
+				</div>
 				<img src={rawUrl(path, /\.svg$/i.test(path))} alt={path} />
 			</div>
 		);
@@ -118,10 +123,11 @@ function FileView({ path, line, endLine, cwd }: { path: string; line?: number; e
 	if (content.kind === "binary" || content.text === undefined) {
 		return (
 			<div class="empty-note">
-				Binary file · <a href={rawUrl(path)} target="_blank" rel="noopener noreferrer">download</a>
+				Binary file · <a href={rawUrl(path, false, true)}>download</a>
 			</div>
 		);
 	}
+
 
 	const markdown = isMarkdownPath(path);
 	const html = isHtmlPath(path);
@@ -129,8 +135,7 @@ function FileView({ path, line, endLine, cwd }: { path: string; line?: number; e
 
 	return (
 		<div class="file-view">
-			{(markdown || html || content.truncated) && (
-				<div class="viewer-subbar">
+			<div class="viewer-subbar">
 					{markdown && (
 						<>
 							<button class={`btn-toggle ${mdMode === "rendered" ? "on" : ""}`} onClick={() => setMdMode("rendered")}>
@@ -151,9 +156,11 @@ function FileView({ path, line, endLine, cwd }: { path: string; line?: number; e
 							</button>
 						</>
 					)}
-					{content.truncated && <span class="trunc-note">truncated · <a href={rawUrl(path)} target="_blank" rel="noopener noreferrer">raw</a></span>}
-				</div>
-			)}
+				{content.truncated && <span class="trunc-note">truncated · <a href={rawUrl(path)} target="_blank" rel="noopener noreferrer">raw</a></span>}
+				<a class="btn-ghost viewer-dl" href={rawUrl(path, false, true)} title={`Download ${path}`}>
+					⤓ download
+				</a>
+			</div>
 			{markdown && mdMode === "rendered" ? (
 				<div class="md-preview">
 					<Md text={content.text} cwd={dir} />

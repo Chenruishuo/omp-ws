@@ -32,8 +32,8 @@ function parsePicker(data: unknown): PickerData {
 	};
 }
 
-export function ModelPicker({ onClose }: { onClose: () => void }) {
-	const [query, setQuery] = useState("");
+export function ModelPicker({ onClose, initialQuery = "" }: { onClose: () => void; initialQuery?: string }) {
+	const [query, setQuery] = useState(initialQuery);
 	const [data, setData] = useState<PickerData>({ rows: [], recent: 0, total: 0 });
 	const [selected, setSelected] = useState(0);
 	const [busy, setBusy] = useState(false);
@@ -41,7 +41,9 @@ export function ModelPicker({ onClose }: { onClose: () => void }) {
 
 	useEffect(() => {
 		const mySeq = ++seq.current;
-		const timer = setTimeout(() => {
+		let timer: ReturnType<typeof setTimeout>;
+		let attempts = 0;
+		const fetchRows = () => {
 			app
 				.cmd({ type: "model_picker", query, limit: 60 })
 				.then(result => {
@@ -50,8 +52,12 @@ export function ModelPicker({ onClose }: { onClose: () => void }) {
 						setSelected(0);
 					}
 				})
-				.catch(() => undefined);
-		}, 120);
+				.catch(() => {
+					// The omp child may still be starting (picker opened via /model right away).
+					if (seq.current === mySeq && attempts++ < 8) timer = setTimeout(fetchRows, 700);
+				});
+		};
+		timer = setTimeout(fetchRows, 120);
 		return () => clearTimeout(timer);
 	}, [query]);
 

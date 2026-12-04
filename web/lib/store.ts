@@ -89,6 +89,10 @@ export class App {
 
 	newSessionOpen = false;
 	subagentDrawer: string | null = null;
+	/** Model picker modal: null = closed; a string opens it with that initial query. */
+	modelPickerQuery: string | null = null;
+	/** Small list pickers opened by slash commands (`/modelpreset`, `/effort`). */
+	quickPick: "preset" | "effort" | null = null;
 	phoneSidebar = false;
 
 	private ws: WebSocket | null = null;

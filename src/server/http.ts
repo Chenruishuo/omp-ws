@@ -224,7 +224,9 @@ export function startHttpServer(options: HttpServerOptions): HttpServer {
 		}
 		if (method === "GET" && pathname === "/api/fs/list") return await handleFsList(url.searchParams.get("path"));
 		if (method === "GET" && pathname === "/api/fs/read") return await handleFsRead(url.searchParams.get("path"));
-		if (method === "GET" && pathname === "/api/fs/raw") return await handleFsRaw(url.searchParams.get("path"), url.searchParams.get("render") === "1");
+		if (method === "GET" && pathname === "/api/fs/raw") {
+			return await handleFsRaw(url.searchParams.get("path"), url.searchParams.get("render") === "1", url.searchParams.get("download") === "1");
+		}
 		if (method === "GET" && pathname === "/api/git/status") return await handleGitStatus(url.searchParams.get("cwd"));
 		if (method === "GET" && pathname === "/api/git/diff") {
 			return await handleGitDiff(url.searchParams.get("cwd"), url.searchParams.get("rev"), url.searchParams.get("path"));

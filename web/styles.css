@@ -1694,14 +1694,44 @@ a {
 }
 .file-row {
 	display: flex;
-	align-items: baseline;
-	gap: 9px;
+	align-items: center;
 	width: 100%;
-	text-align: left;
-	padding: 4px 8px;
 	border-radius: 6px;
 	font-size: 12px;
 	color: var(--ink-dim);
+}
+.file-main {
+	display: flex;
+	align-items: baseline;
+	gap: 9px;
+	flex: 1;
+	min-width: 0;
+	text-align: left;
+	padding: 4px 8px;
+	font-size: 12px;
+	color: inherit;
+	border-radius: 6px;
+}
+.file-dl {
+	flex: none;
+	padding: 4px 8px;
+	color: var(--ink-faint);
+	text-decoration: none;
+	visibility: hidden;
+}
+.file-row:hover .file-dl,
+.file-row:focus-within .file-dl {
+	visibility: visible;
+}
+.file-dl:hover {
+	color: var(--accent);
+}
+.viewer-dl {
+	margin-left: auto;
+	text-decoration: none;
+}
+.quick-pick {
+	width: min(380px, 94vw);
 }
 .file-row:hover {
 	background: var(--bg-raised);

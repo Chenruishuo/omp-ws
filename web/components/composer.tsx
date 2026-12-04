@@ -71,9 +71,37 @@ export function Composer({ snapshot }: { snapshot: SessionSnapshot }) {
 		taRef.current?.focus();
 	};
 
+	/** Slash commands that open a picker in the omp TUI get the workspace's picker instead. */
+	const interceptUiCommand = (body: string): boolean => {
+		const match = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(body);
+		if (!match) return false;
+		const name = match[1]!.toLowerCase();
+		const rest = (match[2] ?? "").trim();
+		if (name === "model" || name === "switch") {
+			app.modelPickerQuery = rest;
+			app.touch();
+			return true;
+		}
+		if (name === "modelpreset" && (rest === "" || rest === "list" || rest === "switch")) {
+			app.quickPick = "preset";
+			app.touch();
+			return true;
+		}
+		if ((name === "effort" || name === "thinking") && rest === "") {
+			app.quickPick = "effort";
+			app.touch();
+			return true;
+		}
+		return false;
+	};
+
 	const send = (modeOverride?: "steer" | "followUp") => {
 		const body = text.trim();
 		if (!body && images.length === 0) return;
+		if (images.length === 0 && interceptUiCommand(body)) {
+			setText("");
+			return;
+		}
 		app.ensureNotificationPermission();
 		const mode = running ? (modeOverride ?? (queueMode ? "followUp" : "steer")) : undefined;
 		setText("");

@@ -1,6 +1,6 @@
 // `/api/fs/*` and `/api/git/*` handlers. No shell: git runs via Bun.spawn argv.
 import { readdir, stat } from "node:fs/promises";
-import { extname, join } from "node:path";
+import { basename, extname, join } from "node:path";
 import type { DirEntry, DirListing, FileContent, GitDiff, GitStatus } from "../shared/protocol.ts";
 import { CANVAS_CSP } from "./canvas.ts";
 import { expandHome } from "./hub.ts";
@@ -135,7 +135,7 @@ export async function handleFsRead(rawPath: string | null): Promise<Response> {
 	return json(content);
 }
 
-export async function handleFsRaw(rawPath: string | null, render: boolean): Promise<Response> {
+export async function handleFsRaw(rawPath: string | null, render: boolean, download = false): Promise<Response> {
 	const path = resolveAbsolute(rawPath);
 	if (path instanceof Response) return path;
 	const file = Bun.file(path);
@@ -143,6 +143,12 @@ export async function handleFsRaw(rawPath: string | null, render: boolean): Prom
 	if (!st || !st.isFile()) return errorResponse(`Not a file: ${path}`, 404);
 	const headers: Record<string, string> = { "X-Content-Type-Options": "nosniff", "Content-Security-Policy": CANVAS_CSP };
 	const guessed = file.type && file.type.length > 0 ? file.type : "application/octet-stream";
+	if (download) {
+		// Attachment: original bytes and type; the browser saves instead of rendering.
+		headers["Content-Type"] = guessed;
+		headers["Content-Disposition"] = `attachment; filename*=UTF-8''${encodeURIComponent(basename(path))}`;
+		return new Response(file, { headers });
+	}
 	const isMarkup = /^(text\/html|image\/svg|application\/xhtml)/.test(guessed);
 	if (isMarkup && !render) {
 		headers["Content-Type"] = "text/plain; charset=utf-8";

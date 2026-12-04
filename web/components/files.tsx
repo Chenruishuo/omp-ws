@@ -1,7 +1,7 @@
 // Files tab: directory browser rooted at the session cwd.
 import { useEffect, useState } from "preact/hooks";
 import type { DirListing } from "../../src/shared/protocol.ts";
-import { api } from "../lib/api.ts";
+import { api, rawUrl } from "../lib/api.ts";
 import { isImagePath } from "../lib/lang.ts";
 import type { BoardState } from "../lib/store.ts";
 import { app } from "../lib/store.ts";
@@ -67,16 +67,19 @@ export function FilesPane({ board, cwd }: { board: BoardState; cwd: string }) {
 					const full = `${path.replace(/\/+$/, "")}/${entry.name}`;
 					const isDir = entry.kind === "dir";
 					return (
-						<button
-							key={entry.name}
-							class={`file-row fk-${entry.kind}`}
-							onClick={() => (isDir ? navigate(full) : app.openViewer({ type: "file", path: full }))}
-						>
-							<span class="file-icon">{isDir ? "▸" : isImagePath(entry.name) ? "◱" : "·"}</span>
-							<span class="file-name">{entry.name}{isDir ? "/" : ""}</span>
-							{!isDir && <span class="file-size">{fmtBytes(entry.size)}</span>}
-							<span class="file-age">{relAge(entry.mtimeMs)}</span>
-						</button>
+						<div key={entry.name} class={`file-row fk-${entry.kind}`}>
+							<button class="file-main" onClick={() => (isDir ? navigate(full) : app.openViewer({ type: "file", path: full }))}>
+								<span class="file-icon">{isDir ? "▸" : isImagePath(entry.name) ? "◱" : "·"}</span>
+								<span class="file-name">{entry.name}{isDir ? "/" : ""}</span>
+								{!isDir && <span class="file-size">{fmtBytes(entry.size)}</span>}
+								<span class="file-age">{relAge(entry.mtimeMs)}</span>
+							</button>
+							{!isDir && (
+								<a class="file-dl" href={rawUrl(full, false, true)} title={`Download ${entry.name}`} aria-label={`Download ${entry.name}`}>
+									⤓
+								</a>
+							)}
+						</div>
 					);
 				})}
 				{listing && entries.length === 0 && <div class="empty-note">Empty directory.</div>}

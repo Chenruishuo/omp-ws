@@ -57,6 +57,6 @@ export const api = {
 	},
 };
 
-export function rawUrl(path: string, render = false): string {
-	return `/api/fs/raw?path=${encodeURIComponent(path)}${render ? "&render=1" : ""}`;
+export function rawUrl(path: string, render = false, download = false): string {
+	return `/api/fs/raw?path=${encodeURIComponent(path)}${render ? "&render=1" : ""}${download ? "&download=1" : ""}`;
 }

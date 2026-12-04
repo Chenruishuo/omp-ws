@@ -8,6 +8,7 @@ import { app } from "../lib/store.ts";
 import { buildTranscript } from "../lib/transcript.ts";
 import { Composer } from "./composer.tsx";
 import { TranscriptItemView } from "./messages.tsx";
+import { QuickPick } from "./quick-pick.tsx";
 import { ModelPicker } from "./model-picker.tsx";
 import { PendingUi } from "./pending-ui.tsx";
 import { SubagentsDrawer } from "./subagents.tsx";
@@ -96,7 +97,6 @@ function Transcript({ snapshot }: { snapshot: SessionSnapshot }) {
 
 export function Chat() {
 	const state = useApp();
-	const [pickerOpen, setPickerOpen] = useState(false);
 	const snapshot = state.snapshot;
 	const summary = state.sessions.find(s => s.id === state.currentId);
 
@@ -144,7 +144,7 @@ export function Chat() {
 							{Math.round(context.percent)}%
 						</span>
 					)}
-					<button class="model-chip" title="Change model" onClick={() => setPickerOpen(true)}>
+					<button class="model-chip" title="Change model" onClick={() => ((app.modelPickerQuery = ""), app.touch())}>
 						{model ? `${model.provider}/${model.id}` : "model?"}
 					</button>
 					{st?.thinkingLevels && st.thinkingLevels.length > 0 && (
@@ -170,7 +170,10 @@ export function Chat() {
 			{st?.todoPhases && st.todoPhases.length > 0 && <TodoPanel phases={st.todoPhases} />}
 			<PendingUi requests={snapshot.pendingUi} />
 			<Composer snapshot={snapshot} />
-			{pickerOpen && <ModelPicker onClose={() => setPickerOpen(false)} />}
+			{state.modelPickerQuery !== null && (
+				<ModelPicker initialQuery={state.modelPickerQuery} onClose={() => ((app.modelPickerQuery = null), app.touch())} />
+			)}
+			{state.quickPick !== null && <QuickPick kind={state.quickPick} snapshot={snapshot} onClose={() => ((app.quickPick = null), app.touch())} />}
 			{state.subagentDrawer !== null && <SubagentsDrawer snapshot={snapshot} />}
 		</div>
 	);
