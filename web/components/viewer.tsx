@@ -101,7 +101,7 @@ function FileView({ path, line, endLine, cwd }: { path: string; line?: number; e
 	}, [path]);
 
 	if (error) return <div class="empty-note">⚠ {error}</div>;
-	if (!content) {
+	if (!content || content.path !== path) {
 		return (
 			<div class="drawer-loading">
 				<span class="spinner" />
@@ -110,13 +110,13 @@ function FileView({ path, line, endLine, cwd }: { path: string; line?: number; e
 	}
 	if (content.kind === "image" || isImagePath(path)) {
 		return (
-			<div class="image-view">
+			<div class="file-view">
 				<div class="viewer-subbar">
 					<a class="btn-ghost viewer-dl" href={rawUrl(path, false, true)} title={`Download ${path}`}>
 						⤓ download
 					</a>
 				</div>
-				<img src={rawUrl(path, /\.svg$/i.test(path))} alt={path} />
+				<div class="image-view"><img src={rawUrl(path, /\.svg$/i.test(path))} alt={path} /></div>
 			</div>
 		);
 	}

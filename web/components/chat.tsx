@@ -123,6 +123,8 @@ export function Chat() {
 	const context = st?.contextUsage;
 	const goal = goalText(st?.goal);
 	const status = snapshot.summary.status;
+	const modal = state.modal;
+	const closeModal = () => { if (app.modal === modal) app.setModal(null); };
 
 	return (
 		<div class="chat">
@@ -134,6 +136,7 @@ export function Chat() {
 					<span class={`status-pill st-${status}`}>{status}</span>
 				</div>
 				<div class="chat-tools">
+					<button type="button" class="btn-ghost" title="Rewind conversation (not files) · /rewind or /branch" onClick={() => app.openRewind()}>Rewind</button>
 					{goal && (
 						<span class="goal-chip" title={goal}>
 							◎ {goal}
@@ -144,7 +147,7 @@ export function Chat() {
 							{Math.round(context.percent)}%
 						</span>
 					)}
-					<button class="model-chip" title="Change model" onClick={() => ((app.modelPickerQuery = ""), app.touch())}>
+					<button class="model-chip" title="Change model" onClick={() => app.setModal({ kind: "model", query: "" })}>
 						{model ? `${model.provider}/${model.id}` : "model?"}
 					</button>
 					{st?.thinkingLevels && st.thinkingLevels.length > 0 && (
@@ -160,7 +163,7 @@ export function Chat() {
 						{st?.isCompacting ? "compacting…" : "compact"}
 					</button>
 					{snapshot.subagents.length > 0 && (
-						<button class="btn-ghost" onClick={() => ((app.subagentDrawer = app.subagentDrawer ? null : ""), app.touch())}>
+						<button class="btn-ghost" onClick={() => app.setModal({ kind: "agents" })}>
 							agents ({snapshot.subagents.length})
 						</button>
 					)}
@@ -168,13 +171,14 @@ export function Chat() {
 			</header>
 			<Transcript snapshot={snapshot} />
 			{st?.todoPhases && st.todoPhases.length > 0 && <TodoPanel phases={st.todoPhases} />}
-			<PendingUi requests={snapshot.pendingUi} />
-			<Composer snapshot={snapshot} />
-			{state.modelPickerQuery !== null && (
-				<ModelPicker initialQuery={state.modelPickerQuery} onClose={() => ((app.modelPickerQuery = null), app.touch())} />
+			{modal?.kind === "rewind" && modal.view.phase === "applying" && snapshot.pendingUi.length > 0 && (
+				<div id="rewind-pending" class="ui-message" role="status" tabIndex={-1}>Rewind paused for an omp request. Answer below to continue.</div>
 			)}
-			{state.quickPick !== null && <QuickPick kind={state.quickPick} snapshot={snapshot} onClose={() => ((app.quickPick = null), app.touch())} />}
-			{state.subagentDrawer !== null && <SubagentsDrawer snapshot={snapshot} />}
+			<PendingUi requests={snapshot.pendingUi} />
+			<Composer key={snapshot.summary.id} snapshot={snapshot} />
+			{modal?.kind === "model" && <ModelPicker sessionId={snapshot.summary.id} initialQuery={modal.query} onClose={closeModal} />}
+			{(modal?.kind === "preset" || modal?.kind === "effort") && <QuickPick kind={modal.kind} expectedSessionId={modal.kind === "preset" ? modal.expectedSessionId : null} snapshot={snapshot} onClose={closeModal} />}
+			{modal?.kind === "agents" && <SubagentsDrawer snapshot={snapshot} selectedId={modal.selected} />}
 		</div>
 	);
 }

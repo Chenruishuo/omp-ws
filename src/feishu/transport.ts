@@ -66,16 +66,32 @@ function apiError(what: string, code: unknown, msg: unknown): Error {
 	return new Error(`feishu ${what} failed: code ${typeof code === "number" ? code : "?"} ${typeof msg === "string" ? msg : ""}`.trim());
 }
 
-/** Largest inbound chat image forwarded to the agent (20 MiB, Feishu's own upload cap). */
+/** Workspace per-image memory budget, independent of Feishu's endpoint-specific limits. */
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 
 /** Returns the MIME type from the file's magic bytes; null when it is not a supported image. */
-function sniffImageMime(bytes: Buffer): string | null {
+export function sniffImageMime(bytes: Buffer): string | null {
 	if (bytes.length >= 8 && bytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return "image/png";
 	if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
 	if (bytes.length >= 6 && (bytes.subarray(0, 6).equals(Buffer.from("GIF87a")) || bytes.subarray(0, 6).equals(Buffer.from("GIF89a")))) return "image/gif";
 	if (bytes.length >= 12 && bytes.subarray(0, 4).equals(Buffer.from("RIFF")) && bytes.subarray(8, 12).equals(Buffer.from("WEBP"))) return "image/webp";
-	if (bytes.length >= 12 && bytes.subarray(4, 8).equals(Buffer.from("ftyp"))) return "image/heic";
+	if (bytes.length >= 14 && bytes.readUInt16BE(0) === 0x424d) return "image/bmp";
+	if (bytes.length >= 6 && bytes.readUInt32BE(0) === 0x00000100 && bytes.readUInt16LE(4) > 0) return "image/x-icon";
+	if (bytes.length >= 8 && (bytes.readUInt32BE(0) === 0x49492a00 || bytes.readUInt32BE(0) === 0x4d4d002a)) return "image/tiff";
+	if (bytes.length >= 16 && bytes.toString("latin1", 4, 8) === "ftyp") {
+		const end = bytes.readUInt32BE(0);
+		if (end < 16 || end > bytes.length || end % 4 !== 0) return null;
+		let heic = false, heif = false;
+		for (let pos = 8; pos < end; pos += 4) {
+			if (pos === 12) continue; // minor version is not a brand
+			const brand = bytes.toString("latin1", pos, pos + 4);
+			if (brand === "avif" || brand === "avis") return "image/avif";
+			if (/^hei[cx]$/.test(brand)) heic = true;
+			if (brand === "mif1") heif = true;
+		}
+		if (heic) return "image/heic";
+		if (heif) return "image/heif";
+	}
 	return null;
 }
 
@@ -199,7 +215,7 @@ export function createLarkTransport(config: FeishuConfig, log: FeishuLog): LarkT
 				if (received > MAX_IMAGE_BYTES) throw new Error(`image ${fileKey} exceeds ${MAX_IMAGE_BYTES} bytes`);
 				chunks.push(buf);
 			}
-			const bytes = Buffer.concat(chunks);
+			const bytes = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, received);
 			const mimeType = sniffImageMime(bytes);
 			if (mimeType === null) throw new Error(`downloaded resource ${fileKey} is not a supported image`);
 			return { type: "image", mimeType, data: bytes.toString("base64") };

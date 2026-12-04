@@ -1,11 +1,10 @@
 // Bun.serve: REST routes, static SPA, `/ws` WebSocket hub, `/canvas/<token>/`.
 import { join, normalize } from "node:path";
 import { isRecord } from "../shared/messages.ts";
-import { WS_PATH, type ClientFrame, type CreateSessionRequest, type ServerFrame } from "../shared/protocol.ts";
+import { MAX_WS_COMMAND_BYTES, WS_PATH, type ClientFrame, type CreateSessionRequest, type ServerFrame } from "../shared/protocol.ts";
 import { WorkspaceError } from "./hub-types.ts";
 import type { Auth } from "./auth.ts";
 import { handleFsList, handleFsRaw, handleFsRead, handleGitDiff, handleGitStatus } from "./fs-api.ts";
-import { listOmpSessions } from "./omp-sessions.ts";
 import type { Hub } from "./hub.ts";
 import type { LogFn } from "./rpc-client.ts";
 
@@ -178,11 +177,13 @@ export function startHttpServer(options: HttpServerOptions): HttpServer {
 		if (method === "GET" && pathname === "/api/me") {
 			return json({ authenticated: auth.authenticated(req), passwordRequired: auth.passwordRequired });
 		}
-		if (method === "POST" && pathname === "/api/login") {
+		const login = method === "POST" && pathname === "/api/login";
+		if (!login && !auth.authenticated(req)) return errorJson("Authentication required", 401);
+		if ((method === "POST" || method === "DELETE") && !/^application\/json(?:\s*;|$)/i.test(req.headers.get("content-type")?.trim() ?? "")) {
+			return errorJson("Content-Type must be application/json", 415);
+		}
+		if (login) {
 			if (!auth.passwordRequired) return json({ ok: true });
-			if (!req.headers.get("content-type")?.includes("application/json")) {
-				return errorJson("Content-Type must be application/json", 415);
-			}
 			const body: unknown = await req.json().catch(() => null);
 			const password = isRecord(body) && typeof body.password === "string" ? body.password : "";
 			const ip = server.requestIP(req)?.address ?? "unknown";
@@ -190,7 +191,6 @@ export function startHttpServer(options: HttpServerOptions): HttpServer {
 			if (!result.ok) return errorJson(result.status === 429 ? "Too many attempts, try again later" : "Invalid password", result.status);
 			return json({ ok: true }, 200, { "Set-Cookie": auth.cookieHeader(result.token, auth.requestSecure(req)) });
 		}
-		if (!auth.authenticated(req)) return errorJson("Authentication required", 401);
 		if (method === "POST" && pathname === "/api/logout") {
 			const revoked = auth.logout(req);
 			if (revoked) for (const ws of sockets) if (ws.data.authToken === revoked) ws.terminate();
@@ -198,9 +198,6 @@ export function startHttpServer(options: HttpServerOptions): HttpServer {
 		}
 		if (method === "GET" && pathname === "/api/sessions") return json(hub.list());
 		if (method === "POST" && pathname === "/api/sessions") {
-			if (!req.headers.get("content-type")?.includes("application/json")) {
-				return errorJson("Content-Type must be application/json", 415);
-			}
 			const body: unknown = await req.json().catch(() => null);
 			if (!isRecord(body) || typeof body.cwd !== "string") return errorJson("Body must be a CreateSessionRequest with `cwd`", 400);
 			const request: CreateSessionRequest = { cwd: body.cwd };
@@ -218,10 +215,7 @@ export function startHttpServer(options: HttpServerOptions): HttpServer {
 			return json({ ok: true });
 		}
 		if (method === "GET" && pathname === "/api/presets") return json(await hub.presets());
-		if (method === "GET" && pathname === "/api/omp-sessions") {
-			const adopted = new Set(hub.list().map(s => s.ompSessionId));
-			return json((await listOmpSessions()).filter(s => !adopted.has(s.id)));
-		}
+		if (method === "GET" && pathname === "/api/omp-sessions") return json(await hub.resumableSessions());
 		if (method === "GET" && pathname === "/api/fs/list") return await handleFsList(url.searchParams.get("path"));
 		if (method === "GET" && pathname === "/api/fs/read") return await handleFsRead(url.searchParams.get("path"));
 		if (method === "GET" && pathname === "/api/fs/raw") {
@@ -237,6 +231,7 @@ export function startHttpServer(options: HttpServerOptions): HttpServer {
 	const server = Bun.serve<WsData>({
 		hostname: options.hostname,
 		port: options.port,
+		maxRequestBodySize: 64 * 1024, // REST accepts only small login/session forms; attachments travel over authenticated WS
 		async fetch(req, srv) {
 			const url = new URL(req.url);
 			const method = req.method.toUpperCase();
@@ -260,7 +255,10 @@ export function startHttpServer(options: HttpServerOptions): HttpServer {
 			}
 			if (url.pathname.startsWith("/api/")) {
 				try {
-					return await handleApi(req, url, srv);
+					const response = await handleApi(req, url, srv);
+					response.headers.set("Cache-Control", "private, no-store");
+					response.headers.set("Referrer-Policy", "no-referrer");
+					return response;
 				} catch (err) {
 					if (err instanceof WorkspaceError) return errorJson(err.message, statusForWorkspaceError(err), err.code);
 					const message = err instanceof Error ? err.message : String(err);
@@ -273,7 +271,7 @@ export function startHttpServer(options: HttpServerOptions): HttpServer {
 			return await serveStatic(url.pathname);
 		},
 		websocket: {
-			maxPayloadLength: 64 * 1024 * 1024, // image pastes exceed Bun's 16 MiB default
+			maxPayloadLength: MAX_WS_COMMAND_BYTES, // image pastes exceed Bun's 16 MiB default
 			closeOnBackpressureLimit: true, // a dropped delta requires reconnect + fresh snapshot
 			open(ws) {
 				sockets.add(ws);

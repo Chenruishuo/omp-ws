@@ -12,6 +12,8 @@ import type { CardActionReply, FeishuCardAction, FeishuIncomingMessage, LarkTran
 import { TurnTracker } from "./turn.ts";
 
 export const CARD_FLUSH_INTERVAL_MS = 500;
+// Base64 alone above this size cannot possibly fit in omp's 64 MiB input record.
+const MAX_ENCODED_IMAGE_BYTES = 64 * 1024 * 1024;
 
 export interface Clock {
 	now(): number;
@@ -339,10 +341,19 @@ export class FeishuBridge {
 			return;
 		}
 
+		// A browser may rewind this stable workspace while an image is still downloading.
+		const expectedSessionId = session.summary().ompSessionId;
 		const images: ImageContent[] = [];
+		let encodedBytes = 0;
 		for (const key of imageKeys) {
 			try {
-				images.push(await this.transport.downloadImage(msg.messageId, key));
+				const image = await this.transport.downloadImage(msg.messageId, key);
+				encodedBytes += image.data.length;
+				if (encodedBytes > MAX_ENCODED_IMAGE_BYTES) {
+					await this.sendTextSafe(msg.chatId, "Combined attachments exceed the session limit. The prompt was not sent.");
+					return;
+				}
+				images.push(image);
 			} catch (err) {
 				this.log("error", `feishu: image download failed: ${err instanceof Error ? err.message : String(err)}`);
 				await this.sendTextSafe(msg.chatId, "Could not download the attachment. The prompt was not sent.");
@@ -355,9 +366,7 @@ export class FeishuBridge {
 		}
 		try {
 			if (this.linkStore.byChat(msg.chatId) !== link || this.streams.get(msg.chatId)?.session !== session) return;
-			const cmd: { type: "prompt"; text: string; images?: ImageContent[] } = { type: "prompt", text: trimmed };
-			if (images.length > 0) cmd.images = images;
-			const result = await session.command(cmd, origin);
+			const result = await session.command({ type: "prompt", text: trimmed, expectedSessionId, ...(images.length ? { images } : {}) }, origin);
 			if (isRecord(result) && typeof result.notice === "string") await this.sendTextSafe(msg.chatId, result.notice);
 		} catch (err) {
 			await this.sendTextSafe(msg.chatId, `⚠ ${errorMessage(err)}`);

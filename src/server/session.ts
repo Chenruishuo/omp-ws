@@ -9,8 +9,11 @@ import type {
 	AssistantMessage,
 	ClientCommand,
 	DisplayMessage,
+	ImageContent,
 	ModelRef,
 	OmpFrame,
+	RewindResult,
+	RewindTargets,
 	RunningTool,
 	SessionEvent,
 	SessionSnapshot,
@@ -39,6 +42,8 @@ export const WORKSPACE_SYSTEM_PROMPT = [
 export interface SessionRecord {
 	id: string;
 	ompSessionId: string;
+	/** A branch committed, but the child has not reported its new ID. Never reopen the old one. */
+	identityUnconfirmed?: true;
 	cwd: string;
 	preset?: string;
 	model?: string;
@@ -90,6 +95,42 @@ function clampTitle(text: string): string {
 	return one.length > 60 ? `${one.slice(0, 59)}…` : one;
 }
 
+function imageBlock(value: unknown): value is ImageContent {
+	return isRecord(value) && value.type === "image" && typeof value.mimeType === "string" && typeof value.data === "string";
+}
+
+/** get_entries includes abandoned siblings and bookkeeping. Only the leaf's ancestors are active. */
+function* activeRewindEntries(data: unknown): Generator<JsonRecord & { id: string }> {
+	if (!isRecord(data) || !Array.isArray(data.entries) || (data.leafId !== null && typeof data.leafId !== "string")) {
+		throw new RpcError("Malformed get_entries response");
+	}
+	const byId = new Map<string, JsonRecord & { id: string }>();
+	for (const e of data.entries) if (isRecord(e) && typeof e.id === "string") byId.set(e.id, e as JsonRecord & { id: string });
+	let id: unknown = data.leafId;
+	while (typeof id === "string") {
+		const e = byId.get(id);
+		if (!e) break;
+		byId.delete(id);
+		if (e.type === "message" || e.type === "custom_message") yield e;
+		id = e.parentId;
+	}
+}
+
+function rewindPreview(content: unknown, fallback: string): string {
+	let text = typeof content === "string" ? content : "";
+	if (Array.isArray(content)) {
+		for (const block of content) {
+			if (!isRecord(block)) continue;
+			if (block.type === "text" && typeof block.text === "string") text += block.text.slice(0, 161 - text.length);
+			else if (block.type === "toolCall" && typeof block.name === "string") text += `[${block.name}]`;
+			else if (block.type === "image") text += "[image]";
+			if (text.length >= 161) break;
+		}
+	}
+	const line = text.slice(0, 160).replace(/\s+/g, " ").trim();
+	return line ? line + (text.length > 160 ? "…" : "") : fallback;
+}
+
 export class WorkspaceSession implements SessionHandle {
 	readonly id: string;
 	readonly record: SessionRecord;
@@ -101,7 +142,7 @@ export class WorkspaceSession implements SessionHandle {
 	private client: OmpRpcClient | null = null;
 	private phase: "dormant" | "starting" | "ready" | "exited" | "error" = "dormant";
 	private startPromise: Promise<void> | null = null;
-	/** Pass preset/model/thinking argv only on the very first spawn of a new session. */
+	/** Apply requested launch overrides only on the first successful start after registration. */
 	private fresh: boolean;
 	private closed = false;
 	private lastError: string | undefined;
@@ -115,6 +156,10 @@ export class WorkspaceSession implements SessionHandle {
 	private subagents: SubagentInfo[] = [];
 	private commands: SlashCommandInfo[] = [];
 	private agentActive = false;
+	private rewinding = false;
+	private nativeRewindPending = false;
+	private inFlightCommands = 0;
+	private readonly admittedPrompts = new Set<string>();
 	private compacting = false;
 	private feishuLinked = false;
 	private stateTimer: Timer | undefined;
@@ -194,15 +239,36 @@ export class WorkspaceSession implements SessionHandle {
 
 	async command(cmd: ClientCommand, origin: CommandOrigin = { kind: "web" }): Promise<unknown> {
 		try {
+			if (this.rewinding && cmd.type !== "ui_response") throw new WorkspaceError("A rewind operation is in progress", "session_busy");
+			if (this.record.identityUnconfirmed && cmd.type !== "reload_history" && cmd.type !== "ui_response" && cmd.type !== "abort") {
+				throw new WorkspaceError("Rewind committed. Reload history to identify the new session before continuing.", "stale_session");
+			}
 			if (cmd.type === "prompt") {
-				const intercepted = await this.tryWorkspaceCommand(cmd.text, origin);
-				if (intercepted !== null) return intercepted;
+				this.assertPromptSession(cmd.expectedSessionId);
+				if (cmd.expectedSessionId === undefined) {
+					const intercepted = this.tryWorkspaceCommand(cmd.text, origin);
+					if (intercepted) return await intercepted;
+				}
 			}
 			if (cmd.type === "older_messages") return this.olderMessages(cmd.before, cmd.limit);
 			// session_start hooks may be waiting for this reply before negotiation can finish.
 			if (cmd.type === "ui_response" && this.client && !this.closed) return await this.runCommand(cmd);
 			await this.ensureStarted();
-			return await this.runCommand(cmd);
+			if (this.rewinding) throw new WorkspaceError("A rewind operation is in progress", "session_busy");
+			if (cmd.type === "rewind_targets" || cmd.type === "rewind") return await this.runRewind(cmd);
+			this.inFlightCommands++;
+			try {
+				if (cmd.type === "prompt" && cmd.expectedSessionId !== undefined) {
+					this.assertPromptSession(cmd.expectedSessionId);
+					const state = await this.readNativeState(this.requireClient());
+					if (state.sessionId !== this.record.ompSessionId) this.applyState(state, { emit: true, allowReload: true });
+					this.assertPromptSession(cmd.expectedSessionId);
+					const intercepted = this.tryWorkspaceCommand(cmd.text, origin);
+					if (intercepted) return await intercepted;
+				}
+				return await this.runCommand(cmd);
+			}
+			finally { this.inFlightCommands--; }
 		} catch (err) {
 			if (err instanceof WorkspaceError) throw err;
 			if (err instanceof RpcError) throw new WorkspaceError(err.message, err.code);
@@ -225,6 +291,7 @@ export class WorkspaceSession implements SessionHandle {
 	/** Stops the omp process and releases watchers; the omp transcript stays on disk. */
 	async close(): Promise<void> {
 		this.closed = true;
+		if (this.nativeRewindPending) this.invalidateNativeIdentity();
 		clearTimeout(this.stateTimer);
 		this.canvas.dispose();
 		const client = this.client;
@@ -237,6 +304,7 @@ export class WorkspaceSession implements SessionHandle {
 	async ensureStarted(): Promise<void> {
 		if (this.closed) throw new WorkspaceError("Session is closed", "session_closed");
 		if (this.phase === "ready" && this.client && !this.client.exited) return;
+		if (this.record.identityUnconfirmed) throw new WorkspaceError("Native identity was lost after rewind. Resume the saved branch separately.", "stale_session");
 		this.startPromise ??= this.spawn().finally(() => {
 			this.startPromise = null;
 		});
@@ -278,10 +346,11 @@ export class WorkspaceSession implements SessionHandle {
 			await client.request({ type: "set_subagent_subscription", level: "progress" });
 			await client.sendHostTools();
 			this.applyState(await client.request({ type: "get_state" }), { emit: false, allowReload: false });
-			const commandsData = await client.request({ type: "get_available_commands" });
-			if (isRecord(commandsData) && Array.isArray(commandsData.commands)) {
-				this.commands = commandsData.commands.filter((c): c is SlashCommandInfo => isRecord(c) && typeof c.name === "string");
-			}
+			await client.request({ type: "get_available_commands" }, { onData: data => {
+				if (isRecord(data) && Array.isArray(data.commands)) {
+					this.commands = data.commands.filter((c): c is SlashCommandInfo => isRecord(c) && typeof c.name === "string");
+				}
+			} });
 			const subagentsData = await client.request({ type: "get_subagents" });
 			if (isRecord(subagentsData) && Array.isArray(subagentsData.subagents)) {
 				this.subagents = subagentsData.subagents.filter((s): s is SubagentInfo => isRecord(s) && typeof s.id === "string");
@@ -310,6 +379,8 @@ export class WorkspaceSession implements SessionHandle {
 		this.client = null;
 		if (this.phase === "starting" || this.phase === "error") return; // spawn() reports this failure
 		this.phase = "exited";
+		if (this.nativeRewindPending) this.invalidateNativeIdentity();
+		this.admittedPrompts.clear();
 		this.streaming = null;
 		this.runningTools.clear();
 		this.agentActive = false;
@@ -327,11 +398,10 @@ export class WorkspaceSession implements SessionHandle {
 	// -- history ----------------------------------------------------------------
 
 	private async loadHistory(): Promise<void> {
-		const client = this.client;
-		if (!client) return;
+		const client = this.requireClient();
 		const sessionId = this.record.ompSessionId;
 		const install = (messages: unknown[]) => {
-			if (client === this.client && sessionId === this.record.ompSessionId) this.installHistory(messages);
+			if (client === this.client && sessionId === this.record.ompSessionId && !this.record.identityUnconfirmed) this.installHistory(messages);
 		};
 		const collected: unknown[] = [];
 		let cursor: string | undefined;
@@ -369,10 +439,11 @@ export class WorkspaceSession implements SessionHandle {
 		}
 	}
 
-	private async reloadHistory(): Promise<void> {
+	private async reloadHistory(kind: "reset" | "history" = "reset"): Promise<void> {
+		const client = this.client, sessionId = this.record.ompSessionId;
 		try {
 			await this.loadHistory();
-			this.emitEvent({ kind: "reset" });
+			if (client && client === this.client && sessionId === this.record.ompSessionId) this.emitEvent({ kind });
 		} catch (err) {
 			this.hooks.log("warn", `history reload failed: ${errorMessage(err)}`);
 		}
@@ -448,8 +519,13 @@ export class WorkspaceSession implements SessionHandle {
 				this.forward(frame);
 				this.scheduleStateRefresh();
 				return;
-			case "session_info_update":
 			case "prompt_result":
+				if (typeof frame.id === "string") this.admittedPrompts.delete(frame.id);
+				if (frame.agentInvoked === false && frame.status === "completed") void this.reloadHistory("history");
+				this.forward(frame);
+				this.scheduleStateRefresh();
+				return;
+			case "session_info_update":
 			case "model_changed":
 			case "thinking_level_changed":
 			case "goal_updated":
@@ -556,14 +632,30 @@ export class WorkspaceSession implements SessionHandle {
 
 	private async refreshStateNow(): Promise<void> {
 		const client = this.client;
-		if (!client || client.exited || this.closed) return;
+		if (!client || client.exited || this.closed || this.rewinding) return;
+		const sessionId = this.record.ompSessionId;
 		try {
 			await client.request({ type: "get_state" }, { onData: data => {
-				if (client === this.client) this.applyState(data, { emit: true, allowReload: true });
+				if (client === this.client && !this.rewinding && sessionId === this.record.ompSessionId) this.applyState(data, { emit: true, allowReload: true });
 			} });
 		} catch (err) {
 			this.hooks.log("warn", `get_state refresh failed: ${errorMessage(err)}`);
 		}
+	}
+
+	private invalidateNativeIdentity(): void {
+		this.record.identityUnconfirmed = true;
+		this.state = null;
+		this.installHistory([]);
+		this.subagents = [];
+		this.hooks.notifyChanged();
+	}
+
+	private async readNativeState(client: OmpRpcClient): Promise<JsonRecord & { sessionId: string }> {
+		const state = await client.request({ type: "get_state" });
+		if (client !== this.client || !isRecord(state) || typeof state.sessionId !== "string" ||
+			(this.record.identityUnconfirmed && state.sessionId === this.record.ompSessionId)) throw new RpcError("Cannot identify current omp session");
+		return state as JsonRecord & { sessionId: string };
 	}
 
 	private applyState(data: unknown, opts: { emit: boolean; allowReload: boolean }): void {
@@ -574,7 +666,13 @@ export class WorkspaceSession implements SessionHandle {
 		const sessionId = typeof slim.sessionId === "string" ? slim.sessionId : undefined;
 		if (sessionId !== undefined && sessionId !== this.record.ompSessionId) {
 			this.record.ompSessionId = sessionId;
-			if (opts.allowReload) void this.reloadHistory();
+			delete this.record.identityUnconfirmed;
+			this.installHistory([]);
+			this.subagents = [];
+			if (opts.allowReload) {
+				void this.reloadHistory();
+				void this.refreshSubagents();
+			}
 		}
 		if (opts.emit) this.emitEvent({ kind: "state", state: slim });
 		this.hooks.notifyChanged();
@@ -583,9 +681,10 @@ export class WorkspaceSession implements SessionHandle {
 	private async refreshSubagents(): Promise<void> {
 		const client = this.client;
 		if (!client || client.exited) return;
+		const sessionId = this.record.ompSessionId;
 		try {
 			const data = await client.request({ type: "get_subagents" });
-			if (isRecord(data) && Array.isArray(data.subagents)) {
+			if (client === this.client && sessionId === this.record.ompSessionId && isRecord(data) && Array.isArray(data.subagents)) {
 				this.subagents = data.subagents.filter((s): s is SubagentInfo => isRecord(s) && typeof s.id === "string");
 				this.emitEvent({ kind: "subagents", subagents: this.subagents });
 			}
@@ -624,14 +723,21 @@ export class WorkspaceSession implements SessionHandle {
 
 	// -- commands ---------------------------------------------------------------------
 
-	private async tryWorkspaceCommand(text: string, origin: CommandOrigin): Promise<unknown | null> {
+	private assertPromptSession(expected: string | undefined): void {
+		if (this.record.identityUnconfirmed || (expected !== undefined && expected !== this.record.ompSessionId)) {
+			throw new WorkspaceError("The native session changed. Review the current conversation before sending; nothing was sent.", "stale_session");
+		}
+	}
+
+	private tryWorkspaceCommand(text: string, origin: CommandOrigin): Promise<unknown> | null {
 		const match = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(text.trim());
 		if (!match || match[1] === undefined) return null;
 		const handler = this.hooks.resolveWorkspaceCommand(match[1]);
 		if (!handler) return null;
-		const notice = await handler(this, match[2]?.trim() ?? "", origin);
-		this.emitEvent({ kind: "notice", level: "info", message: notice });
-		return { notice };
+		return handler(this, match[2]?.trim() ?? "", origin).then(notice => {
+			this.emitEvent({ kind: "notice", level: "info", message: notice });
+			return { notice };
+		});
 	}
 
 	private olderMessages(before: number, limit?: number): { messages: DisplayMessage[]; hasMore: boolean } {
@@ -647,29 +753,165 @@ export class WorkspaceSession implements SessionHandle {
 		return client;
 	}
 
-	private async runCommand(cmd: ClientCommand): Promise<unknown> {
+	/** Check the parsed RPC name, not just a prefix: /model:x is a builtin, /plugin:x is a distinct extension. */
+	private rpcPromptText(text: string): string {
+		const trimmed = text.trimStart();
+		const token = /^\/(\S+)/.exec(trimmed)?.[1];
+		if (!token) return text;
+		const base = token.split(":", 1)[0]!;
+		const customDelimiter = trimmed.length === token.length + 1 || trimmed[token.length + 1] === " ";
+		for (const c of this.commands) {
+			// Builtins split at colon/whitespace. Skills accept whitespace; other extensions split at a literal space.
+			const name = c.source === "builtin" ? base : token;
+			if ((c.name === name || c.aliases?.includes(name)) && (c.source === "builtin" || c.source === "skill" || customDelimiter)) return trimmed;
+		}
+		if (base.includes("/")) return text; // absolute paths are prompts, not slash command names
+		const hint = base === "rewind" || base === "branch" ? " Use the workspace Rewind picker." : "";
+		throw new WorkspaceError(`/${token} is not an available omp RPC command; nothing was sent.${hint}`, "unsupported_command");
+	}
+
+	private assertRewindIdle(state?: SlimState | null): void {
+		const q = state?.queuedMessages;
+		if (this.inFlightCommands || this.admittedPrompts.size || this.agentActive || this.compacting || this.runningTools.size || this.pendingUi.size ||
+			state?.isStreaming || state?.isCompacting || state?.isSettled === false || state?.hasPendingAsyncWork || q?.steering.length || q?.followUp.length) {
+			throw new WorkspaceError("Rewind requires a settled session with no pending input", "session_busy");
+		}
+	}
+
+	private async runRewind(cmd: Extract<ClientCommand, { type: "rewind_targets" | "rewind" }>): Promise<RewindTargets | RewindResult> {
+		const client = this.requireClient();
+		const sourceSessionId = this.record.ompSessionId;
+		const stale = () => new WorkspaceError("The rewind selection is no longer current. Open Rewind again.", "stale_rewind");
+		if (cmd.type === "rewind" && cmd.sourceSessionId !== sourceSessionId) throw stale();
+		this.assertRewindIdle();
+		// Only a mutation reserves the process. A picker listing may go stale, but never blocks prompt/abort.
+		const switching = cmd.type === "rewind";
+		if (switching) this.rewinding = true;
+		try {
+			const tree = await client.request({ type: "get_entries" });
+			const entries = activeRewindEntries(tree);
+			const targets: RewindTargets["targets"] = [];
+			let selected: { role: string; content: unknown } | undefined;
+			for (const entry of entries) {
+				if (cmd.type === "rewind" && entry.id !== cmd.entryId) continue;
+				const customEntry = entry.type === "custom_message";
+				const m = customEntry ? entry : entry.message;
+				if (!isRecord(m)) continue;
+				// Native isUserTurnInitiator: get_branch_messages omits even directly invoked skill drafts.
+				const userCustom = (customEntry || m.role === "custom") && m.attribution === "user" && (m.customType === "skill-prompt" || m.customType === "collab-prompt");
+				// fork accepts only persisted message entries, not arbitrary custom/metadata records.
+				if (customEntry && !userCustom) continue;
+				const role = userCustom ? "user" : m.role;
+				if (typeof role !== "string") continue;
+				const content = m.content;
+				const label = userCustom && m.customType === "skill-prompt" && isRecord(m.details) && typeof m.details.prompt === "string"
+					? m.details.prompt : content ?? m.command;
+				if (cmd.type === "rewind") { selected = { role, content }; break; }
+				targets.push({ entryId: entry.id, role, preview: rewindPreview(label, role) });
+			}
+			const state = await this.readNativeState(client);
+			if ((!switching && this.rewinding) || this.record.ompSessionId !== sourceSessionId) throw stale();
+			this.applyState(state, { emit: true, allowReload: true });
+			if (state.sessionId !== sourceSessionId) throw stale();
+			this.assertRewindIdle(this.state);
+			if (cmd.type === "rewind_targets") return { sourceSessionId, targets };
+			if (!selected) throw stale();
+			const branch = selected.role === "user";
+			if (!branch && isRecord(tree) && tree.leafId === cmd.entryId) return { cancelled: false, sessionId: sourceSessionId, unchanged: true };
+			this.nativeRewindPending = true;
+			let data: unknown;
+			try {
+				data = await client.request({ type: branch ? "branch" : "fork", entryId: cmd.entryId }, { timeoutMs: null, onData: response => {
+					this.nativeRewindPending = false;
+					if (!isRecord(response) || response.cancelled !== true) this.invalidateNativeIdentity();
+					else if (this.closed) delete this.record.identityUnconfirmed; // a confirmed cancellation still owns the source
+				} });
+			} catch (err) {
+				if (err instanceof RpcError && err.code === "process_exited") throw new WorkspaceError("omp exited before acknowledging rewind; check saved sessions before retrying.", "rewind_unknown");
+				throw err;
+			} finally {
+				this.nativeRewindPending = false;
+			}
+			if (!isRecord(data) || typeof data.cancelled !== "boolean") {
+				this.emitEvent({ kind: "reset" });
+				throw new WorkspaceError("omp returned an unreadable rewind result; check saved sessions before retrying.", "rewind_unknown");
+			}
+			if (data.cancelled) return { cancelled: true };
+			// A native commit is irreversible. Preserve the draft even if identity discovery or paging fails.
+			const draft: { text?: string; images?: ImageContent[] } = {};
+			if (branch) {
+				if (typeof data.text === "string") draft.text = data.text;
+				// In omp 19.4.2 branch returns the editor text but omits attached images.
+				const content = data.images ?? selected.content;
+				if (Array.isArray(content)) {
+					const images = content.filter(imageBlock);
+					if (images.length) draft.images = images;
+				}
+			}
+			try {
+				this.applyState(await this.readNativeState(client), { emit: true, allowReload: false });
+				this.emitEvent({ kind: "reset" });
+				await this.loadHistory();
+				this.emitEvent({ kind: "history" });
+				void this.refreshSubagents();
+				this.lastError = undefined;
+				return { cancelled: false, sessionId: this.record.ompSessionId, ...draft };
+			} catch (err) {
+				const historyError = `Rewind committed, but the new history could not be loaded: ${errorMessage(err)}`;
+				this.lastError = historyError;
+				if (this.record.identityUnconfirmed) this.emitEvent({ kind: "reset" });
+				this.emitEvent({ kind: "notice", level: "warning", message: historyError });
+				this.hooks.notifyChanged();
+				return this.record.identityUnconfirmed ? { cancelled: false, historyError, ...draft }
+					: { cancelled: false, sessionId: this.record.ompSessionId, historyError, ...draft };
+			}
+		} finally {
+			if (switching) this.rewinding = false;
+		}
+	}
+
+	private async runCommand(cmd: Exclude<ClientCommand, { type: "rewind_targets" | "rewind" }>): Promise<unknown> {
 		const client = this.requireClient();
 		switch (cmd.type) {
+			case "reload_history": {
+				const state = await this.readNativeState(client);
+				this.applyState(state, { emit: true, allowReload: false });
+				await this.loadHistory();
+				this.lastError = undefined;
+				this.hooks.notifyChanged();
+				this.emitEvent({ kind: "history" });
+				void this.refreshSubagents();
+				return { sessionId: state.sessionId };
+			}
 			case "prompt": {
 				const trimmed = cmd.text.trim();
+				// /clear itself is TUI-only; sending that string as an RPC prompt can invoke the model instead.
+				if (trimmed === "/clear" && !cmd.images?.length) {
+					const result = await client.request({ type: "clear_context" });
+					await this.reloadHistory("history");
+					this.scheduleStateRefresh();
+					return result;
+				}
 				const queueMatch = /^\/queue\s+([\s\S]+)$/.exec(trimmed);
 				const payload: JsonRecord = { type: "prompt" };
 				if (queueMatch?.[1] !== undefined) {
-					payload.message = queueMatch[1];
+					payload.message = this.rpcPromptText(queueMatch[1]);
 					payload.streamingBehavior = "followUp";
 				} else {
-					payload.message = cmd.text;
+					payload.message = this.rpcPromptText(cmd.text);
 					const status = this.deriveStatus();
 					const busy = status === "running" || status === "waiting";
 					if (cmd.mode !== undefined || busy) payload.streamingBehavior = cmd.mode ?? "steer";
 				}
 				if (cmd.images !== undefined && cmd.images.length > 0) payload.images = cmd.images;
 				// Resolves on admission (the prompt response), not on turn end.
-				const data = await client.request(payload, { timeoutMs: null });
+				const data = await client.request(payload, { timeoutMs: null, onData: (response, requestId) => {
+					// A rejected ticket may emit prompt_result too. Retire only the matching admission.
+					if (!isRecord(response) || response.agentInvoked !== false) this.admittedPrompts.add(requestId);
+				} });
 				if (isRecord(data) && data.agentInvoked === false) {
-					// A locally completed slash command (e.g. /clear) can rewrite the
-					// visible history without changing the session id.
-					void this.reloadHistory();
+					// Local command completion need not coincide with the end of another live turn.
+					void this.reloadHistory("history");
 					this.scheduleStateRefresh();
 				}
 				return data;

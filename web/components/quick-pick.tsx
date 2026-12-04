@@ -1,6 +1,6 @@
 // Small list pickers for slash commands that open a UI in the omp TUI:
 // `/modelpreset` (switch preset) and `/effort` (thinking level).
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import type { PresetsResponse, SessionSnapshot } from "../../src/shared/protocol.ts";
 import { api } from "../lib/api.ts";
 import { app } from "../lib/store.ts";
@@ -11,29 +11,28 @@ interface Row {
 	detail?: string;
 }
 
-export function QuickPick({ kind, snapshot, onClose }: { kind: "preset" | "effort"; snapshot: SessionSnapshot; onClose: () => void }) {
-	const [rows, setRows] = useState<Row[] | null>(null);
+export function QuickPick({ kind, expectedSessionId, snapshot, onClose }: { kind: "preset" | "effort"; expectedSessionId: string | null; snapshot: SessionSnapshot; onClose: () => void }) {
+	const [presets, setPresets] = useState<Row[] | null>(null);
 	const [error, setError] = useState("");
+	const dialog = useRef<HTMLDivElement>(null);
+	useEffect(() => { dialog.current?.focus(); }, []);
 
-	const levelsKey = (snapshot.state?.thinkingLevels ?? []).join(",");
+	const rows = kind === "preset" ? presets : snapshot.state ? effortRows(snapshot) : null;
 	useEffect(() => {
+		if (kind !== "preset") return;
+		let active = true;
+		setPresets(null);
 		setError("");
-		if (kind !== "preset") {
-			const options = effortRows(snapshot);
-			// Levels arrive with get_state shortly after a dormant session wakes; show the spinner until then.
-			setRows(options.length > 0 ? options : null);
-			return;
-		}
-		setRows(null);
 		api.presets().then(
-			(p: PresetsResponse) => setRows(p.presets.map(x => ({ key: x.name, label: x.name, ...(x.defaultModel ? { detail: x.defaultModel } : {}) }))),
-			err => setError(err instanceof Error ? err.message : String(err)),
+			(p: PresetsResponse) => { if (active) setPresets(p.presets.map(x => ({ key: x.name, label: x.name, detail: x.defaultModel }))); },
+			err => { if (active) setError(err instanceof Error ? err.message : String(err)); },
 		);
-	}, [kind, levelsKey]);
+		return () => { active = false; };
+	}, [kind]);
 
 	useEffect(() => {
 		const onKey = (event: KeyboardEvent) => {
-			if (event.key === "Escape") onClose();
+			if (event.key === "Escape" && !event.isComposing) onClose();
 		};
 		window.addEventListener("keydown", onKey);
 		return () => window.removeEventListener("keydown", onKey);
@@ -42,19 +41,19 @@ export function QuickPick({ kind, snapshot, onClose }: { kind: "preset" | "effor
 	const pick = (row: Row) => {
 		if (kind === "preset") {
 			// omp owns preset semantics; drive it with its own slash command.
-			app.prompt(`/modelpreset switch ${row.key}`, []).catch(err => app.toast("error", err instanceof Error ? err.message : String(err)));
+			app.run({ type: "prompt", expectedSessionId: expectedSessionId ?? undefined, text: `/modelpreset switch ${row.key}` }, snapshot.summary.id);
 		} else {
-			app.run({ type: "set_thinking", level: row.key });
+			app.run({ type: "set_thinking", level: row.key }, snapshot.summary.id);
 		}
 		onClose();
 	};
 
 	return (
 		<div class="overlay" onClick={e => e.target === e.currentTarget && onClose()}>
-			<div class="dialog quick-pick" role="dialog" aria-label={kind === "preset" ? "Model preset" : "Thinking level"}>
-				<div class="dialog-title">{kind === "preset" ? "Switch model preset" : "Thinking level"}</div>
-				{error && <div class="form-error">{error}</div>}
-				{rows === null && !error && <div class="drawer-loading"><span class="spinner" /></div>}
+			<div ref={dialog} tabIndex={-1} class="dialog quick-pick" role="dialog" aria-modal="true" aria-label={kind === "preset" ? "Model preset" : "Thinking level"}>
+				<div class="picker-heading"><span class="dialog-title">{kind === "preset" ? "Switch model preset" : "Thinking level"}</span><button class="btn-ghost" type="button" onClick={onClose}>Close</button></div>
+				{kind === "preset" && error && <div class="form-error">{error}</div>}
+				{rows === null && !(kind === "preset" && error) && <div class="drawer-loading"><span class="spinner" /></div>}
 				{rows !== null && rows.length === 0 && <div class="empty-note">Nothing to pick.</div>}
 				{rows !== null && rows.length > 0 && (
 					<div class="resume-list">
@@ -72,7 +71,7 @@ export function QuickPick({ kind, snapshot, onClose }: { kind: "preset" | "effor
 }
 
 function effortRows(snapshot: SessionSnapshot): Row[] {
-	const current = snapshot.state?.thinkingLevel;
+	const current = snapshot.state?.configuredThinkingLevel ?? snapshot.state?.thinkingLevel;
 	const levels = snapshot.state?.thinkingLevels ?? [];
 	return levels.map(level => ({ key: level, label: level === current ? `${level} (current)` : level }));
 }

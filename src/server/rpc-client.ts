@@ -6,6 +6,7 @@ import type { OmpFrame, UiResponse } from "../shared/protocol.ts";
 
 export const DEFAULT_COMMAND_TIMEOUT_MS = 60_000;
 export const DEFAULT_MAX_REASSEMBLED_BYTES = 64 * 1024 * 1024;
+const MAX_PHYSICAL_BYTES = 1024 * 1024;
 
 export type LogFn = (level: "info" | "warn" | "error", msg: string) => void;
 
@@ -187,7 +188,7 @@ export class OmpRpcClient {
 
 	private seq = 0;
 	private maxInputBytes = DEFAULT_MAX_REASSEMBLED_BYTES;
-	private lineBuffer: Buffer = Buffer.alloc(0);
+	private maxPhysicalBytes = MAX_PHYSICAL_BYTES;
 	private readyResolve: ((info: RpcReadyInfo) => void) | null = null;
 	private closing = false;
 	private hasExited = false;
@@ -244,28 +245,28 @@ export class OmpRpcClient {
 		}
 		const { promise: readyPromise, resolve: readyResolve, reject: readyReject } = Promise.withResolvers<RpcReadyInfo>();
 		this.readyResolve = readyResolve;
-		setTimeout(() => readyReject(new RpcError("Timed out waiting for omp ready frame", "ready_timeout")), 30_000).unref?.();
+		const readyTimer = setTimeout(() => readyReject(new RpcError("Timed out waiting for omp ready frame", "ready_timeout")), 30_000);
+		readyTimer.unref();
 		void this.proc.exited.then(code => {
 			readyReject(new RpcError(`omp exited before ready (code ${code}): ${this.stderrTail.join("\n")}`, "spawn_failed"));
 		});
 		const stdoutDone = this.readStdout();
 		void this.readStderr();
 		void Promise.allSettled([stdoutDone, this.proc.exited]).then(() => this.finishExit());
-		const ready = await readyPromise;
+		const ready = await readyPromise.finally(() => clearTimeout(readyTimer));
 		if (typeof ready.maxReassembledFrameBytes === "number" && ready.maxReassembledFrameBytes > 0) {
 			this.assembler.setLimit(ready.maxReassembledFrameBytes, ready.maxFrameBytes);
 			this.maxInputBytes = Math.min(DEFAULT_MAX_REASSEMBLED_BYTES, ready.maxReassembledFrameBytes);
 		}
 		if (Array.isArray(ready.supportedProtocolVersions) && ready.supportedProtocolVersions.includes(2)) {
 			// An interactive session_start hook can take arbitrarily long to answer.
-			await this.request({ type: "negotiate_protocol", protocolVersion: 2 }, { timeoutMs: null });
-			this.protocolVersion = 2;
+			await this.request({ type: "negotiate_protocol", protocolVersion: 2 }, { timeoutMs: null, onData: () => { this.protocolVersion = 2; } });
 		}
 		return ready;
 	}
 
 	/** Sends a command and resolves with its response `data`; rejects on failure/timeout. */
-	request(command: JsonRecord, options?: { timeoutMs?: number | null; onData?: (data: unknown) => void }): Promise<unknown> {
+	request(command: JsonRecord, options?: { timeoutMs?: number | null; onData?: (data: unknown, requestId: string) => void }): Promise<unknown> {
 		if (this.hasExited || !this.proc) {
 			return Promise.reject(new RpcError("omp process is not running", "process_exited"));
 		}
@@ -283,7 +284,7 @@ export class OmpRpcClient {
 		// Snapshot installs must run at the wire boundary, before the next event in the same stdout read.
 		const onData = options?.onData;
 		this.pending.set(id, { resolve: onData ? data => {
-			try { onData(data); resolve(data); } catch (err) { reject(err); }
+			try { onData(data, id); resolve(data); } catch (err) { reject(err); }
 		} : resolve, reject, timer });
 		try {
 			this.writeFrame({ ...command, id });
@@ -328,7 +329,7 @@ export class OmpRpcClient {
 			} catch {
 				// already gone
 			}
-			await exitedWithin(5_000);
+			if (!await exitedWithin(5_000)) { proc.kill("SIGKILL"); await proc.exited; }
 		}
 	}
 
@@ -349,19 +350,29 @@ export class OmpRpcClient {
 	private async readStdout(): Promise<void> {
 		const proc = this.proc;
 		if (!proc) return;
+		let parts: Buffer[] = [], buffered = 0;
 		try {
 			for await (const chunk of proc.stdout) {
-				this.lineBuffer = this.lineBuffer.byteLength === 0 ? Buffer.from(chunk) : Buffer.concat([this.lineBuffer, Buffer.from(chunk)]);
-				let idx = this.lineBuffer.indexOf(0x0a);
-				while (idx >= 0) {
-					const line = this.lineBuffer.subarray(0, idx);
-					this.lineBuffer = this.lineBuffer.subarray(idx + 1);
-					this.processLine(line);
-					idx = this.lineBuffer.indexOf(0x0a);
+				const buf = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+				for (let pos = 0; pos < buf.length;) {
+					const end = buf.indexOf(10, pos);
+					const part = buf.subarray(pos, end < 0 ? buf.length : end);
+					buffered += part.length;
+					if (buffered >= this.maxPhysicalBytes) throw new RpcError("omp stdout frame exceeds physical limit");
+					if (end < 0) { parts.push(part); break; }
+					if (parts.length) {
+						parts.push(part);
+						this.processLine(Buffer.concat(parts, buffered));
+						parts = [];
+					} else this.processLine(part);
+					buffered = 0;
+					pos = end + 1;
 				}
 			}
+			if (buffered || this.assembler.pending) throw new RpcError("Incomplete RPC frame on stdout EOF");
 		} catch (err) {
-			this.log("warn", `omp stdout read failed: ${errorMessage(err)}`);
+			this.log("error", `omp stdout transport failed: ${errorMessage(err)}`);
+			proc.kill("SIGKILL"); // correlation is no longer possible; reject pending requests on exit
 		}
 	}
 
@@ -395,47 +406,32 @@ export class OmpRpcClient {
 		try {
 			frame = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
 		} catch {
-			this.assembler.reset();
+			this.assembler.interrupt();
 			this.log("warn", `Skipping unparseable omp stdout line (${bytes.byteLength} bytes)`);
 			return;
 		}
 		if (!isRecord(frame) || typeof frame.type !== "string") {
-			this.assembler.reset();
+			this.assembler.interrupt();
 			this.log("warn", "Skipping non-object omp frame");
 			return;
 		}
 		if (frame.type === "rpc_chunk") {
-			let text: string | null = null;
-			try {
-				text = this.assembler.push(frame);
-			} catch (err) {
-				this.log("error", `rpc_chunk reassembly failed: ${errorMessage(err)}`);
-				return;
-			}
+			if (this.protocolVersion !== 2) throw new RpcError("rpc_chunk before v2 negotiation");
+			const text = this.assembler.push(frame);
 			if (text === null) return;
-			let inner: unknown;
-			try {
-				inner = JSON.parse(text);
-			} catch {
-				this.log("error", "Reassembled rpc_chunk payload is not valid JSON");
-				return;
-			}
-			if (isRecord(inner) && typeof inner.type === "string") this.dispatch(inner as JsonRecord & { type: string });
+			const inner: unknown = JSON.parse(text);
+			if (!isRecord(inner) || typeof inner.type !== "string" || inner.type === "rpc_chunk") throw new RpcError("Invalid reassembled frame");
+			this.dispatch(inner as JsonRecord & { type: string });
 			return;
 		}
-		if (this.assembler.pending) {
-			try {
-				this.assembler.interrupt();
-			} catch (err) {
-				this.log("error", errorMessage(err));
-			}
-		}
+		this.assembler.interrupt();
 		this.dispatch(frame as JsonRecord & { type: string });
 	}
 
 	private dispatch(frame: JsonRecord & { type: string }): void {
 		switch (frame.type) {
 			case "ready": {
+				if (typeof frame.maxFrameBytes === "number" && frame.maxFrameBytes > 0) this.maxPhysicalBytes = Math.min(MAX_PHYSICAL_BYTES, frame.maxFrameBytes);
 				this.readyResolve?.(frame as unknown as RpcReadyInfo);
 				this.readyResolve = null;
 				return;

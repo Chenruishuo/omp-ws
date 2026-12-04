@@ -32,34 +32,28 @@ function parsePicker(data: unknown): PickerData {
 	};
 }
 
-export function ModelPicker({ onClose, initialQuery = "" }: { onClose: () => void; initialQuery?: string }) {
+export function ModelPicker({ onClose, sessionId, initialQuery = "" }: { onClose: () => void; sessionId: string; initialQuery?: string }) {
 	const [query, setQuery] = useState(initialQuery);
-	const [data, setData] = useState<PickerData>({ rows: [], recent: 0, total: 0 });
+	const [response, setResponse] = useState<{ query: string; data: PickerData } | null>(null);
+	const data = response?.query === query ? response.data : null;
 	const [selected, setSelected] = useState(0);
 	const [busy, setBusy] = useState(false);
-	const seq = useRef(0);
+	const [error, setError] = useState("");
+	const [retry, setRetry] = useState(0);
+	const dialog = useRef<HTMLDivElement>(null);
 
 	useEffect(() => {
-		const mySeq = ++seq.current;
-		let timer: ReturnType<typeof setTimeout>;
-		let attempts = 0;
-		const fetchRows = () => {
-			app
-				.cmd({ type: "model_picker", query, limit: 60 })
-				.then(result => {
-					if (seq.current === mySeq) {
-						setData(parsePicker(result));
-						setSelected(0);
-					}
-				})
-				.catch(() => {
-					// The omp child may still be starting (picker opened via /model right away).
-					if (seq.current === mySeq && attempts++ < 8) timer = setTimeout(fetchRows, 700);
-				});
-		};
-		timer = setTimeout(fetchRows, 120);
-		return () => clearTimeout(timer);
-	}, [query]);
+		let active = true;
+		setError("");
+		setResponse(null);
+		const timer = setTimeout(() => {
+			// The server waits for a starting child. Retry on reconnect or explicit user action, not on every permanent spawn error.
+			app.cmd({ type: "model_picker", query, limit: 60 }, sessionId).then(result => {
+				if (active) { setResponse({ query, data: parsePicker(result) }); setSelected(0); }
+			}, err => { if (active) setError(err instanceof Error ? err.message : String(err)); });
+		}, 120);
+		return () => { active = false; clearTimeout(timer); };
+	}, [query, sessionId, app.conn, retry]);
 
 	const pick = (row: PickerRow) => {
 		if (busy) return;
@@ -74,8 +68,8 @@ export function ModelPicker({ onClose, initialQuery = "" }: { onClose: () => voi
 				modelId: id,
 				...(typeof row.thinkingLevel === "string" ? { thinkingLevel: row.thinkingLevel } : {}),
 				...(typeof row.role === "string" ? { role: row.role } : {}),
-			})
-			.then(onClose)
+			}, sessionId)
+			.then(() => { if (dialog.current) onClose(); })
 			.catch(err => {
 				setBusy(false);
 				app.toast("error", err instanceof Error ? err.message : String(err));
@@ -83,19 +77,16 @@ export function ModelPicker({ onClose, initialQuery = "" }: { onClose: () => voi
 	};
 
 	const onKeyDown = (event: KeyboardEvent) => {
-		if (event.key === "ArrowDown") {
+		if (event.isComposing || event.keyCode === 229) return;
+		if (event.key === "ArrowDown" || event.key === "ArrowUp") {
 			event.preventDefault();
-			setSelected(i => Math.min(i + 1, data.rows.length - 1));
-		} else if (event.key === "ArrowUp") {
-			event.preventDefault();
-			setSelected(i => Math.max(i - 1, 0));
+			const next = Math.max(0, Math.min(selected + (event.key === "ArrowDown" ? 1 : -1), (data?.rows.length ?? 0) - 1));
+			setSelected(next);
+			dialog.current?.querySelector(".picker-rows")?.children[next]?.scrollIntoView({ block: "nearest" });
 		} else if (event.key === "Enter") {
 			event.preventDefault();
-			const row = data.rows[selected];
+			const row = data?.rows[selected];
 			if (row) pick(row);
-		} else if (event.key === "Escape") {
-			event.preventDefault();
-			onClose();
 		}
 	};
 
@@ -104,15 +95,17 @@ export function ModelPicker({ onClose, initialQuery = "" }: { onClose: () => voi
 			class="overlay"
 			onClick={e => e.target === e.currentTarget && onClose()}
 			onKeyDown={e => {
-				if (e.key === "Escape") {
+				if (e.key === "Escape" && !e.isComposing && e.keyCode !== 229) {
 					e.preventDefault();
 					onClose();
 				}
 			}}
 		>
-			<div class="dialog model-picker" role="dialog" aria-label="Pick a model">
+			<div ref={dialog} class="dialog model-picker" role="dialog" aria-modal="true" aria-label="Pick a model">
+				<div class="picker-heading"><span class="dialog-title">Choose a model</span><button type="button" class="btn-ghost" onClick={onClose}>Close</button></div>
 				<input
 					class="picker-search"
+					aria-label="Search models"
 					placeholder="Search models…  (provider/ filters, @ lists roles)"
 					value={query}
 					autoFocus
@@ -120,7 +113,7 @@ export function ModelPicker({ onClose, initialQuery = "" }: { onClose: () => voi
 					onKeyDown={onKeyDown}
 				/>
 				<div class="picker-rows">
-					{data.rows.map((row, i) => {
+					{data?.rows.map((row, i) => {
 						const label = typeof row.name === "string" && row.name ? row.name : `${String(row.provider ?? "?")}/${String(row.id ?? "?")}`;
 						return (
 							<button
@@ -144,10 +137,12 @@ export function ModelPicker({ onClose, initialQuery = "" }: { onClose: () => voi
 							</button>
 						);
 					})}
-					{data.rows.length === 0 && <div class="empty-note">No models match.</div>}
+					{error ? <div class="form-error">{error} <button class="btn-ghost" onClick={() => setRetry(n => n + 1)}>Retry</button></div>
+						: !data ? <div class="drawer-loading"><span class="spinner" /></div>
+						: !data.rows.length && <div class="empty-note">No models match.</div>}
 				</div>
 				<div class="picker-foot">
-					{data.total} models · ↑↓ navigate · Enter picks · Esc closes
+					{data ? `${data.total} models · ` : ""}↑↓ navigate · Enter picks · Esc closes
 				</div>
 			</div>
 		</div>

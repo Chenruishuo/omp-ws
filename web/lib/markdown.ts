@@ -5,7 +5,7 @@ import katex from "katex";
 import { Marked } from "marked";
 import type { TokenizerAndRendererExtension } from "marked";
 import { imageSrc } from "./links.ts";
-import { matchDisplayMath, matchInlineMath, nextMathStart } from "./math.ts";
+import { matchDisplayMath, matchInlineMath } from "./math.ts";
 
 export function escapeHtml(text: string): string {
 	return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -20,33 +20,36 @@ function renderTex(tex: string, raw: string, display: boolean): string {
 	}
 }
 
-const displayMath: TokenizerAndRendererExtension = {
-	name: "displayMath",
-	level: "inline",
-	start: (src: string) => nextMathStart(src),
-	tokenizer(src: string) {
-		const m = matchDisplayMath(src);
-		if (!m) return undefined;
-		return { type: "displayMath", raw: m.raw, text: m.tex };
-	},
-	renderer(token) {
-		return renderTex(String(token.text), String(token.raw), true);
-	},
-};
-
 const inlineMath: TokenizerAndRendererExtension = {
 	name: "inlineMath",
 	level: "inline",
-	start: (src: string) => nextMathStart(src),
+	start: (src: string) => src.search(/\$|\\[([]/),
 	tokenizer(src: string) {
-		const m = matchInlineMath(src);
-		if (!m) return undefined;
-		return { type: "inlineMath", raw: m.raw, text: m.tex };
+		const m = matchDisplayMath(src) ?? matchInlineMath(src);
+		if (m) return { type: "inlineMath", raw: m.raw, text: m.tex, display: m.display };
 	},
 	renderer(token) {
-		return renderTex(String(token.text), String(token.raw), false);
+		return renderTex(String(token.text), String(token.raw), token.display === true);
 	},
 };
+
+// Capture standalone display math before Markdown splits its body into lists, paragraphs, or headings.
+const blockMath: TokenizerAndRendererExtension = {
+	name: "blockMath",
+	level: "block",
+	start(src: string) {
+		const at = src.search(/\n(?:\\\[|\$\$)[ \t]*\n/);
+		return at < 0 ? undefined : at + 1;
+	},
+	tokenizer(src: string) {
+		if (!/^(?:\\\[|\$\$)[ \t]*\n/.test(src)) return;
+		const m = matchDisplayMath(src);
+		if (m && /^[ \t]*(?:\n|$)/.test(src.slice(m.raw.length))) return { type: "blockMath", raw: m.raw, text: m.tex };
+	},
+	renderer(token) { return renderTex(String(token.text), String(token.raw), true); },
+};
+
+export const mathExtensions = [blockMath, inlineMath];
 
 export function highlightCode(code: string, lang?: string): string {
 	const language = lang && hljs.getLanguage(lang) ? lang : undefined;
@@ -60,7 +63,7 @@ export function highlightCode(code: string, lang?: string): string {
 
 const marked = new Marked({ gfm: true, async: false });
 marked.use({
-	extensions: [displayMath, inlineMath],
+	extensions: mathExtensions,
 	renderer: {
 		code({ text, lang }) {
 			const language = (lang ?? "").split(/\s+/)[0] ?? "";

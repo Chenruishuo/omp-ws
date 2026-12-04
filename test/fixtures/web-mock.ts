@@ -2,11 +2,18 @@
 // replays a scripted session (streaming text, tool calls, a pending form, a
 // canvas) and fake /api/fs + /api/git. No omp, no network beyond localhost.
 //   bun test/fixtures/web-mock.ts [port]
+// OMP_WS_MOCK_REWIND=normal|empty|list-error|error|cancel|extension|hook|external-hook|committed|unidentified|disconnect.
+// OMP_WS_MOCK_REWIND_DELAY_MS delays replies for navigation/race tests. A fresh socket starts fresh.
 import { join } from "node:path";
 import type { ServerWebSocket } from "bun";
+import { messageText } from "../../src/shared/messages.ts";
 import type {
 	ClientFrame,
+	CreateSessionRequest,
 	DisplayMessage,
+	ImageContent,
+	RewindResult,
+	RewindTargets,
 	ServerFrame,
 	SessionSnapshot,
 	SessionSummary,
@@ -15,6 +22,9 @@ import type {
 
 const port = Number(process.argv[2] ?? 6010);
 const distDir = join(import.meta.dir, "..", "..", "dist", "web");
+const rewindCase = process.env.OMP_WS_MOCK_REWIND;
+const rewindDelay = Number(process.env.OMP_WS_MOCK_REWIND_DELAY_MS ?? 0);
+const sampleImage: ImageContent = { type: "image", mimeType: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIB6OfkmgAAAABJRU5ErkJggg==" };
 
 const now = Date.now();
 const CWD = "/home/user/demo-project";
@@ -213,11 +223,26 @@ function snapshot(): SessionSnapshot {
 		canvas: { version: 3, title: "latency dashboard", url: "/canvas/tok-demo/", updatedAt: now - 120_000 },
 		commands: [
 			{ name: "compact", description: "Summarize and shrink the conversation" },
-			{ name: "new", description: "Start a fresh session" },
 			{ name: "link", description: "Link this session to a Feishu chat" },
 			{ name: "model", description: "Switch model", input: { hint: "<provider/model>" } },
 			{ name: "security", description: "Run a security scan", input: { hint: "<plan|scan|status>" } },
 		],
+	};
+}
+
+const fixtureSessions: SessionSummary[] = rewindCase ? OTHER_SESSIONS.map(s => ({ ...s, status: "idle", error: undefined })) : [...OTHER_SESSIONS];
+const pastConversation = { id: "11111111-1111-4111-8111-111111111111", title: "Previous chart conversation", cwd: CWD, mtimeMs: now - 60_000 };
+const createdSessions = new Set<string>();
+
+function rewindSnapshot(session: SessionSummary): SessionSnapshot {
+	return {
+		summary: { ...session }, state: { sessionId: session.ompSessionId, isStreaming: false, isCompacting: false },
+		messages: rewindCase === "empty" || (createdSessions.has(session.id) && session.id !== pastConversation.id) ? [] : [
+			{ index: 0, message: { role: "user", content: [{ type: "text", text: "Inspect the attached chart" }, sampleImage] } },
+			{ index: 1, message: { role: "assistant", content: [{ type: "text", text: "The chart shows a peak." }] } },
+		],
+		hasMore: false, streaming: null, runningTools: [], pendingUi: [], subagents: [], canvas: null,
+		commands: rewindCase === "extension" ? [{ name: "rewind", source: "file", aliases: ["branch"] }] : [],
 	};
 }
 
@@ -229,7 +254,13 @@ const PICKER_ROWS = [
 	{ provider: "step", id: "step-5", name: "Step 5", roles: [{ role: "fast", label: "fast" }] },
 ];
 
-type WS = ServerWebSocket<{ scripted?: boolean }>;
+type SocketData = {
+	scripted?: boolean;
+	rewind?: Map<string, SessionSnapshot>;
+	hook?: { id: string; sessionId: string; resolve: (ok: boolean) => void };
+	reload?: Map<string, { messages: DisplayMessage[]; sessionId: string }>;
+};
+type WS = ServerWebSocket<SocketData>;
 
 function sendFrame(ws: WS, frame: ServerFrame): void {
 	ws.send(JSON.stringify(frame));
@@ -317,17 +348,30 @@ function json(data: unknown, status = 200): Response {
 	return new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json" } });
 }
 
-const server = Bun.serve<{ scripted?: boolean }, never>({
+const server = Bun.serve<SocketData, never>({
+	hostname: "127.0.0.1",
 	port,
 	async fetch(req, srv) {
 		const url = new URL(req.url);
 		const p = url.pathname;
 		if (p === "/ws") {
-			return srv.upgrade(req, { data: {} }) ? undefined : new Response("upgrade failed", { status: 400 });
+			const data: SocketData = rewindCase ? { rewind: new Map(fixtureSessions.map(s => [s.id, rewindSnapshot(s)])) } : {};
+			return srv.upgrade(req, { data }) ? undefined : new Response("upgrade failed", { status: 400 });
 		}
 		if (p === "/api/me") return json({ authenticated: true, passwordRequired: false });
 		if (p === "/api/health") return json({ ok: true, version: "mock" });
-		if (p === "/api/sessions") return json(OTHER_SESSIONS);
+		if (p === "/api/sessions") {
+			if (req.method !== "POST") return json(fixtureSessions);
+			const input = await req.json() as CreateSessionRequest;
+			const id = input.resumeSessionId ?? crypto.randomUUID();
+			if (input.resumeSessionId && id !== pastConversation.id) return json({ error: "No such fixture conversation" }, 404);
+			if (createdSessions.has(id)) return json({ error: "Session is already open" }, 409);
+			const session = { ...summary("idle"), id, ompSessionId: id, title: input.name || (input.resumeSessionId ? pastConversation.title : "New fixture session"), cwd: input.cwd };
+			fixtureSessions.push(session);
+			createdSessions.add(id);
+			return json(session, 201);
+		}
+		if (p === "/api/omp-sessions") return json([{ ...pastConversation, held: createdSessions.has(pastConversation.id) }]);
 		if (p === "/api/presets") {
 			return json({
 				presets: [
@@ -372,12 +416,7 @@ const server = Bun.serve<{ scripted?: boolean }, never>({
 		if (p === "/api/fs/raw") {
 			const path = url.searchParams.get("path") ?? "";
 			if (path.endsWith(".png")) {
-				// 1x1 amber PNG
-				const png = Buffer.from(
-					"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIB6OfkmgAAAABJRU5ErkJggg==",
-					"base64",
-				);
-				return new Response(png, { headers: { "Content-Type": "image/png" } });
+				return new Response(Buffer.from(sampleImage.data, "base64"), { headers: { "Content-Type": "image/png" } });
 			}
 			if (path.endsWith("chart.html") && url.searchParams.get("render") === "1") {
 				return new Response(CANVAS_HTML, { headers: { "Content-Type": "text/html", "Content-Security-Policy": "sandbox allow-scripts" } });
@@ -410,9 +449,9 @@ const server = Bun.serve<{ scripted?: boolean }, never>({
 	websocket: {
 		open(ws: WS) {
 			sendFrame(ws, { t: "hello", version: "mock-0.1", user: { authenticated: true, passwordRequired: false } });
-			sendFrame(ws, { t: "sessions", sessions: OTHER_SESSIONS });
+			sendFrame(ws, { t: "sessions", sessions: fixtureSessions });
 		},
-		message(ws: WS, raw) {
+		async message(ws: WS, raw) {
 			let frame: ClientFrame;
 			try {
 				frame = JSON.parse(String(raw)) as ClientFrame;
@@ -424,6 +463,15 @@ const server = Bun.serve<{ scripted?: boolean }, never>({
 				return;
 			}
 			if (frame.t === "subscribe") {
+				let fixture = ws.data.rewind?.get(frame.sessionId);
+				if (!fixture && createdSessions.has(frame.sessionId)) {
+					fixture = rewindSnapshot(fixtureSessions.find(s => s.id === frame.sessionId)!);
+					(ws.data.rewind ??= new Map()).set(frame.sessionId, fixture);
+				}
+				if (fixture) {
+					sendFrame(ws, { t: "snapshot", sessionId: frame.sessionId, snapshot: fixture });
+					return;
+				}
 				if (frame.sessionId === "sess-demo") {
 					const snap = snapshot();
 					if (!formPending) {
@@ -462,7 +510,75 @@ const server = Bun.serve<{ scripted?: boolean }, never>({
 			if (frame.t === "cmd") {
 				const { cmd, reqId } = frame;
 				const ok = (data?: unknown) => sendFrame(ws, { t: "cmd_result", reqId, ok: true, ...(data !== undefined ? { data } : {}) });
+				const fail = (error: string) => sendFrame(ws, { t: "cmd_result", reqId, ok: false, error });
+				const fixture = ws.data.rewind?.get(frame.sessionId);
 				switch (cmd.type) {
+					case "rewind_targets": {
+						if (rewindDelay) await sleep(rewindDelay);
+						if (!fixture || rewindCase === "list-error") return fail("Rewind targets unavailable in this fixture.");
+						ok({ sourceSessionId: fixture.summary.ompSessionId, targets: fixture.messages.toReversed().map(m => ({
+							entryId: `entry-${m.index}`, role: m.message.role, preview: messageText(m.message),
+						})) } satisfies RewindTargets);
+						return;
+					}
+					case "rewind": {
+						if (rewindDelay) await sleep(rewindDelay);
+						if (!fixture || rewindCase === "error" || fixture.summary.ompSessionId !== cmd.sourceSessionId) return fail("Rewind refused: stale conversation or target.");
+						if (rewindCase === "cancel") return ok({ cancelled: true } satisfies RewindResult);
+						const index = fixture.messages.findIndex(m => `entry-${m.index}` === cmd.entryId);
+						const target = fixture.messages[index]?.message;
+						if (!target) return fail("Target is no longer in the active transcript.");
+						if (target.role !== "user" && index === fixture.messages.length - 1) return ok({ cancelled: false, sessionId: cmd.sourceSessionId, unchanged: true } satisfies RewindResult);
+						if (rewindCase === "hook" || rewindCase === "external-hook") {
+							if (ws.data.hook) return fail("A rewind hook is already waiting.");
+							const { promise, resolve } = Promise.withResolvers<boolean>();
+							const id = crypto.randomUUID();
+							ws.data.hook = { id, sessionId: frame.sessionId, resolve };
+							fixture.pendingUi = [{ id, method: "confirm", title: "Allow this conversation rewind?" }];
+							sendFrame(ws, { t: "event", sessionId: frame.sessionId, event: { kind: "ui_pending", pendingUi: fixture.pendingUi } });
+							// Another client can answer the hook while this phone is displaying Board.
+							const timer = rewindCase === "external-hook" ? setTimeout(() => {
+								if (ws.data.hook?.id !== id) return;
+								delete ws.data.hook;
+								fixture.pendingUi = [];
+								sendFrame(ws, { t: "event", sessionId: frame.sessionId, event: { kind: "ui_pending", pendingUi: [] } });
+								resolve(true);
+							}, rewindDelay || 1500) : undefined;
+							const accepted = await promise;
+							clearTimeout(timer);
+							if (!accepted) return ok({ cancelled: true } satisfies RewindResult);
+						}
+						const user = target.role === "user";
+						const sessionId = crypto.randomUUID();
+						const messages = fixture.messages.slice(0, user ? index : index + 1);
+						const historyError = rewindCase === "committed" || rewindCase === "unidentified" ? "Fixture history read interrupted" : undefined;
+						if (historyError) (ws.data.reload ??= new Map()).set(frame.sessionId, { messages, sessionId });
+						fixture.messages = historyError ? [] : messages;
+						if (rewindCase !== "unidentified") {
+							fixture.state = { ...fixture.state!, sessionId };
+							fixture.summary = { ...fixture.summary, ompSessionId: sessionId };
+							sendFrame(ws, { t: "event", sessionId: frame.sessionId, event: { kind: "state", state: fixture.state } });
+							sendFrame(ws, { t: "event", sessionId: frame.sessionId, event: { kind: "summary", summary: fixture.summary } });
+						}
+						sendFrame(ws, { t: "event", sessionId: frame.sessionId, event: { kind: "reset" } });
+						if (rewindCase === "disconnect") { ws.close(1011, "fixture lost rewind reply"); return; }
+						const images = user && Array.isArray(target.content) ? target.content.filter((b): b is ImageContent => b.type === "image") : [];
+						const outcome = rewindCase === "unidentified" ? { historyError: historyError! } : { sessionId, historyError };
+						ok({ cancelled: false, ...outcome, ...(user ? { text: messageText(target), images } : {}) } satisfies RewindResult);
+						return;
+					}
+					case "reload_history": {
+						const reload = ws.data.reload?.get(frame.sessionId);
+						if (!fixture || !reload) return fail("No pending fixture history reload.");
+						ws.data.reload?.delete(frame.sessionId);
+						fixture.messages = reload.messages;
+						fixture.state = { ...fixture.state!, sessionId: reload.sessionId };
+						fixture.summary = { ...fixture.summary, ompSessionId: reload.sessionId };
+						sendFrame(ws, { t: "event", sessionId: frame.sessionId, event: { kind: "state", state: fixture.state } });
+						sendFrame(ws, { t: "event", sessionId: frame.sessionId, event: { kind: "summary", summary: fixture.summary } });
+						sendFrame(ws, { t: "event", sessionId: frame.sessionId, event: { kind: "history" } });
+						return ok();
+					}
 					case "model_picker":
 						ok({ rows: PICKER_ROWS.filter(r => !cmd.query || `${r.provider}/${r.id} ${r.name}`.includes(cmd.query)), recent: 2, total: PICKER_ROWS.length });
 						return;
@@ -475,6 +591,16 @@ const server = Bun.serve<{ scripted?: boolean }, never>({
 						return;
 					}
 					case "ui_response":
+						if (fixture) {
+							const hook = ws.data.hook;
+							if (!hook || hook.sessionId !== frame.sessionId || cmd.response.id !== hook.id) return fail("No such pending rewind hook.");
+							delete ws.data.hook;
+							fixture.pendingUi = [];
+							sendFrame(ws, { t: "event", sessionId: frame.sessionId, event: { kind: "ui_pending", pendingUi: [] } });
+							ok();
+							hook.resolve("confirmed" in cmd.response && cmd.response.confirmed);
+							return;
+						}
 						formPending = false;
 						ok();
 						sendEvent(ws, { kind: "ui_pending", pendingUi: [] });
@@ -482,7 +608,14 @@ const server = Bun.serve<{ scripted?: boolean }, never>({
 						sendEvent(ws, { kind: "notice", level: "info", message: "Form answered — deploy continues." });
 						return;
 					case "prompt": {
+						if (cmd.expectedSessionId !== (fixture?.summary.ompSessionId ?? frame.sessionId)) return fail("Expected the displayed native session ID; nothing was sent.");
 						ok();
+						if (fixture) {
+							const message: DisplayMessage = { index: fixture.messages.length, message: { role: "user", content: cmd.images?.length ? [{ type: "text", text: cmd.text }, ...cmd.images] : cmd.text } };
+							fixture.messages.push(message);
+							sendFrame(ws, { t: "event", sessionId: frame.sessionId, event: { kind: "message", message } });
+							return;
+						}
 						const idx = nextIndex++;
 						sendEvent(ws, { kind: "message", message: { index: idx, message: { role: "user", content: cmd.text, timestamp: Date.now() } } });
 						void streamTurn(ws, `Echo from the mock: **${cmd.text.slice(0, 80)}** — noted. Inline math check: $x^2 + y^2 = r^2$ and a price $12 stays text.`);
@@ -507,6 +640,7 @@ const server = Bun.serve<{ scripted?: boolean }, never>({
 				}
 			}
 		},
+		close(ws: WS) { ws.data.hook?.resolve(false); },
 	},
 });
 

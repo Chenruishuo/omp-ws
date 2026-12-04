@@ -152,7 +152,7 @@ describe("feishu bridge linking", () => {
 		// Restored link routes prompts without re-linking.
 		await s.transport.text("oc_live", "hi");
 		const kept = s.hub.sessions.get("s2")!;
-		expect(kept.commands[0]?.cmd).toEqual({ type: "prompt", text: "hi" });
+		expect(kept.commands[0]?.cmd).toMatchObject({ type: "prompt", text: "hi", expectedSessionId: "s2" });
 	});
 });
 
@@ -169,7 +169,7 @@ describe("feishu bridge messages", () => {
 		await linkChat(s, "oc_1");
 		await s.transport.message({ chatId: "oc_1", senderId: "ou_alice", content: JSON.stringify({ text: "run the tests" }) });
 		const call = s.session.commands.find((c) => c.cmd.type === "prompt");
-		expect(call?.cmd).toEqual({ type: "prompt", text: "run the tests" });
+		expect(call?.cmd).toMatchObject({ type: "prompt", text: "run the tests", expectedSessionId: "s1" });
 		expect(call?.origin).toEqual({ kind: "feishu", chatId: "oc_1", userId: "ou_alice" });
 	});
 
@@ -191,6 +191,13 @@ describe("feishu bridge messages", () => {
 	test("image messages are downloaded and sent as prompt images", async () => {
 		const s = await setup();
 		await linkChat(s, "oc_1");
+		// A native branch can change during download while the Feishu chat remains linked.
+		const download = s.transport.downloadImage.bind(s.transport);
+		s.transport.downloadImage = async (...args) => {
+			const image = await download(...args);
+			s.session.summaryData.ompSessionId = "new-branch";
+			return image;
+		};
 		await s.transport.message({
 			chatId: "oc_1",
 			messageId: "msg_img",
@@ -201,6 +208,7 @@ describe("feishu bridge messages", () => {
 		const call = s.session.commands.find((c) => c.cmd.type === "prompt");
 		expect(call?.cmd).toEqual({
 			type: "prompt",
+			expectedSessionId: "s1",
 			text: "",
 			images: [{ type: "image", mimeType: "image/png", data: "ZmFrZS1pbWFnZQ==" }],
 		});

@@ -1,112 +1,100 @@
 // Browse omp's own session store (~/.omp/agent/sessions) so past terminal
 // conversations can be resumed inside the workspace.
+import { createReadStream } from "node:fs";
 import { readdir, stat } from "node:fs/promises";
+import { createInterface } from "node:readline";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { isRecord } from "../shared/messages.ts";
 import type { OmpSessionInfo } from "../shared/protocol.ts";
 
-const SESSION_FILE = /_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+type Header = Pick<OmpSessionInfo, "id" | "cwd" | "title">;
+type Candidate = Header & { mtimeMs: number };
+type Leases = { held: string[]; unknown: string[] };
 
-/** The `type:"session"` header record of a transcript file. */
-interface SessionHeader {
-	cwd?: string;
-	title?: string;
-}
-
-export interface OmpSessionStoreOptions {
-	/** Session store root; default `~/.omp/agent/sessions`. */
-	root?: string;
-	/** Probes which ids a running omp holds; default shells out to `<omp> session lease`. */
-	probeLeases?: (ids: string[]) => Promise<Set<string>>;
-	ompPath?: string;
-}
-
-async function readHeader(file: string): Promise<SessionHeader | null> {
-	// The header is a `type:"session"` record within the first few lines
-	// (an auto-title record may precede it).
-	const handle = Bun.file(file);
-	const head = await handle.slice(0, 16 * 1024).text();
-	for (const line of head.split("\n").slice(0, 8)) {
-		if (!line.trim()) continue;
-		let record: unknown;
-		try {
-			record = JSON.parse(line);
-		} catch {
-			continue; // a cut-off final line of the window, or padding
-		}
-		if (!isRecord(record) || record.type !== "session") continue;
-		return {
-			...(typeof record.cwd === "string" ? { cwd: record.cwd } : {}),
-			...(typeof record.title === "string" && record.title ? { title: record.title } : {}),
-		};
-	}
-	return null;
-}
-
-async function defaultProbeLeases(ompPath: string, ids: string[]): Promise<Set<string>> {
-	if (ids.length === 0) return new Set();
+async function readHeader(file: string): Promise<Header | null> {
+	const stream = createReadStream(file, { encoding: "utf8", highWaterMark: 4096 });
+	const lines = createInterface({ input: stream, crlfDelay: Infinity });
+	let title = "";
 	try {
-		const proc = Bun.spawn([ompPath, "session", "lease", "--json", "--", ...ids], {
-			stdin: "ignore",
-			stdout: "pipe",
-			stderr: "ignore",
-		});
-		const text = await new Response(proc.stdout).text();
-		await proc.exited;
-		const parsed: unknown = JSON.parse(text);
-		if (isRecord(parsed) && Array.isArray(parsed.held)) {
-			return new Set(parsed.held.filter((id): id is string => typeof id === "string"));
+		for await (const line of lines) {
+			if (!line.trim()) continue;
+			const record: unknown = JSON.parse(line);
+			if (!isRecord(record)) return null;
+			if (record.type === "title") { title = typeof record.title === "string" ? record.title : ""; continue; }
+			if (record.type !== "session" || typeof record.id !== "string" || !UUID.test(record.id) || typeof record.cwd !== "string" || !record.cwd) return null;
+			return { id: record.id, cwd: record.cwd, title: title || (typeof record.title === "string" ? record.title : "") };
 		}
-	} catch {
-		// omp missing or incompatible: report nothing held; resume still fails safely later.
+		return null;
+	} finally {
+		lines.close();
+		stream.destroy();
 	}
-	return new Set();
 }
 
-/**
- * Session headers are immutable once written; cache them keyed by file + size
- * so repeat listings skip re-reading every transcript head (slow on NFS).
- */
-const headerCache = new Map<string, { size: number; header: SessionHeader | null }>();
+async function probeLeases(ompPath: string, ids: string[]): Promise<Leases> {
+	const proc = Bun.spawn([ompPath, "session", "lease", "--json", "--", ...ids], { stdin: "ignore", stdout: "pipe", stderr: "ignore", timeout: 10_000 });
+	const [text, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+	if (code !== 0) throw new Error("Session lease probe failed");
+	const parsed: unknown = JSON.parse(text);
+	if (!isRecord(parsed) || !Array.isArray(parsed.held) || !Array.isArray(parsed.unknown)) throw new Error("Invalid session lease response");
+	return { held: parsed.held, unknown: parsed.unknown };
+}
 
-/** Every omp session across every project directory, newest first. */
-export async function listOmpSessions(limit = Infinity, options: OmpSessionStoreOptions = {}): Promise<OmpSessionInfo[]> {
-	const root = options.root ?? join(homedir(), ".omp", "agent", "sessions");
-	const projects = await readdir(root, { withFileTypes: true }).catch(() => []);
-	const files: { file: string; id: string; mtimeMs: number; size: number }[] = [];
-	for (const project of projects) {
-		if (!project.isDirectory()) continue;
-		const dir = join(root, project.name);
-		const names = await readdir(dir).catch(() => []);
-		for (const name of names) {
-			const match = SESSION_FILE.exec(name);
-			if (!match) continue;
-			const file = join(dir, name);
-			const st = await stat(file).catch(() => null);
-			if (st) files.push({ file, id: match[1]!, mtimeMs: st.mtimeMs, size: st.size });
-		}
+/** The two dialog endpoints share the scan, not the volatile lease state. */
+export class OmpSessionStore {
+	private readonly cache = new Map<string, { ctimeMs: number; mtimeMs: number; size: number; header: Header }>();
+	private pending: Promise<Candidate[]> | undefined;
+
+	constructor(private readonly root = join(homedir(), ".omp", "agent", "sessions"), private readonly ompPath = "omp") {}
+
+	sessions(): Promise<Candidate[]> {
+		return this.pending ??= this.scan().finally(() => { this.pending = undefined; });
 	}
-	files.sort((a, b) => b.mtimeMs - a.mtimeMs);
 
-	const picked: OmpSessionInfo[] = [];
-	for (const candidate of files) {
-		const cached = headerCache.get(candidate.file);
-		const header = cached && cached.size === candidate.size ? cached.header : await readHeader(candidate.file);
-		if (!cached || cached.size !== candidate.size) headerCache.set(candidate.file, { size: candidate.size, header });
-		if (!header?.cwd) continue; // unreadable or headerless (foreign file)
-		picked.push({
-			id: candidate.id,
-			cwd: header.cwd,
-			title: header.title ?? "",
-			mtimeMs: candidate.mtimeMs,
-			held: false,
+	private async scan(): Promise<Candidate[]> {
+		const projects = await readdir(this.root, { withFileTypes: true }).catch((err: NodeJS.ErrnoException) => {
+			if (err.code === "ENOENT") return [];
+			throw err;
 		});
-		if (picked.length >= limit) break;
+		const seen = new Set<string>();
+		const newest = new Map<string, Candidate>();
+		for (const project of projects) {
+			if (!project.isDirectory()) continue;
+			const dir = join(this.root, project.name);
+			const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+			for (const entry of entries) {
+				if (!entry.name.endsWith(".jsonl") || (!entry.isFile() && !entry.isSymbolicLink())) continue;
+				const file = join(dir, entry.name);
+				const st = await stat(file).catch(() => null);
+				if (!st?.isFile()) continue;
+				const cached = this.cache.get(file);
+				const current = cached && st.ctimeMs === cached.ctimeMs && st.mtimeMs === cached.mtimeMs && st.size === cached.size;
+				const header = current ? cached.header : await readHeader(file).catch(() => null);
+				// --session-id resolves a generated filename first; a renamed standalone copy must not be offered as that id.
+				if (!header || !entry.name.endsWith(`_${header.id}.jsonl`)) continue;
+				seen.add(file);
+				if (!current) this.cache.set(file, { ctimeMs: st.ctimeMs, mtimeMs: st.mtimeMs, size: st.size, header });
+				const prior = newest.get(header.id);
+				if (!prior || prior.mtimeMs < st.mtimeMs) newest.set(header.id, { ...header, mtimeMs: st.mtimeMs });
+			}
+		}
+		for (const file of this.cache.keys()) if (!seen.has(file)) this.cache.delete(file);
+		return [...newest.values()].sort((a, b) => b.mtimeMs - a.mtimeMs);
 	}
 
-	const probe = options.probeLeases ?? (ids => defaultProbeLeases(options.ompPath ?? "omp", ids));
-	const held = await probe(picked.map(s => s.id));
-	for (const session of picked) session.held = held.has(session.id);
-	return picked;
+	async list(probe = (ids: string[]) => probeLeases(this.ompPath, ids)): Promise<OmpSessionInfo[]> {
+		const sessions = await this.sessions();
+		const result: OmpSessionInfo[] = [];
+		// Keep exec argv well below platform limits even for a long-lived store.
+		for (let i = 0; i < sessions.length; i += 256) {
+			const batch = sessions.slice(i, i + 256);
+			const ids = batch.map(s => s.id);
+			const leases = await probe(ids).catch(() => ({ held: [], unknown: ids }));
+			const held = new Set(leases.held), unknown = new Set(leases.unknown);
+			for (const s of batch) result.push({ ...s, held: unknown.has(s.id) ? null : held.has(s.id) });
+		}
+		return result;
+	}
 }

@@ -111,7 +111,7 @@ export function Sidebar() {
 				<span class="brand">
 					omp<span class="brand-accent">·</span>ws
 				</span>
-				<button class="btn-ghost new-session-btn" title="New session (n)" onClick={() => (app.newSessionOpen = true) && app.touch()}>
+				<button class="btn-ghost new-session-btn" title="New session (n)" onClick={() => app.setModal({ kind: "new-session" })}>
 					+ new
 				</button>
 			</div>

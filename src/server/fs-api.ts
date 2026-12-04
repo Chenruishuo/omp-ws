@@ -146,7 +146,8 @@ export async function handleFsRaw(rawPath: string | null, render: boolean, downl
 	if (download) {
 		// Attachment: original bytes and type; the browser saves instead of rendering.
 		headers["Content-Type"] = guessed;
-		headers["Content-Disposition"] = `attachment; filename*=UTF-8''${encodeURIComponent(basename(path))}`;
+		const name = encodeURIComponent(basename(path)).replace(/['()*]/g, ch => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`);
+		headers["Content-Disposition"] = `attachment; filename*=UTF-8''${name}`;
 		return new Response(file, { headers });
 	}
 	const isMarkup = /^(text\/html|image\/svg|application\/xhtml)/.test(guessed);

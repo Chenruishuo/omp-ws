@@ -1,5 +1,5 @@
-// New-session dialog: cwd (recent datalist), preset, model, thinking, resume.
-import { useEffect, useState } from "preact/hooks";
+// New-session dialog: cwd suggestions, launch overrides, and past conversations.
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { CreateSessionRequest, OmpSessionInfo, PresetsResponse } from "../../src/shared/protocol.ts";
 import { api } from "../lib/api.ts";
 import { app } from "../lib/store.ts";
@@ -13,7 +13,9 @@ function ago(mtimeMs: number): string {
 	return `${Math.round(mins / (60 * 24))}d ago`;
 }
 
-export function NewSessionDialog() {
+export function NewSessionDialog({ resumeOnly }: { resumeOnly: boolean }) {
+	const initialInput = useRef<HTMLInputElement>(null);
+	useLayoutEffect(() => { initialInput.current?.focus(); }, [resumeOnly]);
 	const [presets, setPresets] = useState<PresetsResponse | null>(null);
 	const [cwd, setCwd] = useState("");
 	const [preset, setPreset] = useState("");
@@ -21,6 +23,7 @@ export function NewSessionDialog() {
 	const [thinking, setThinking] = useState("");
 	const [resume, setResume] = useState("");
 	const [past, setPast] = useState<OmpSessionInfo[]>([]);
+	const [listingStatus, setListingStatus] = useState("Loading past conversations…");
 	const [filter, setFilter] = useState("");
 	const [cwdOpen, setCwdOpen] = useState(false);
 	const [name, setName] = useState("");
@@ -28,20 +31,20 @@ export function NewSessionDialog() {
 	const [error, setError] = useState("");
 
 	useEffect(() => {
-		void api.ompSessions().then(setPast, () => {});
+		void api.ompSessions().then(sessions => {
+			setPast(sessions);
+			setListingStatus(sessions.length ? "" : "No past conversations available.");
+		}, err => setListingStatus(`Could not list past conversations: ${err instanceof Error ? err.message : String(err)}`));
 		void api.presets().then(
 			p => {
 				setPresets(p);
 				setCwd(prev => prev || p.recentCwds[0] || p.home);
 			},
-			() => setPresets({ presets: [], recentCwds: [], home: "~" }),
+			() => { setPresets({ presets: [], recentCwds: [], home: "~" }); setError("Could not load presets or recent directories."); },
 		);
 	}, []);
 
-	const close = () => {
-		app.newSessionOpen = false;
-		app.touch();
-	};
+	const close = () => app.setModal(null);
 
 	const create = async () => {
 		if (busy) return;
@@ -74,20 +77,27 @@ export function NewSessionDialog() {
 	const recentDirs = [...new Set([...(presets?.recentCwds ?? []), ...(presets?.home ? [presets.home] : [])])];
 
 	return (
-		<div class="overlay" onClick={e => e.target === e.currentTarget && close()}>
-			<div class="dialog" role="dialog" aria-label="New session">
-				<div class="dialog-title">New session</div>
+		<div class="overlay" onClick={e => !busy && e.target === e.currentTarget && close()} onKeyDown={e => {
+			if (!busy && e.key === "Escape" && !e.isComposing) {
+				e.stopPropagation();
+				if (cwdOpen) setCwdOpen(false); else close();
+			}
+		}}>
+			<div class="dialog new-session-dialog" role="dialog" aria-modal="true" aria-label={resumeOnly ? "Resume session" : "New session"}>
+				<div class="dialog-title">{resumeOnly ? "Resume a past conversation" : "New session"}</div>
+				<div class="session-fields">
 				<div class="field">
-					<span>Working directory</span>
+					<label for="new-session-cwd">Working directory</label>
 					<div class="cwd-wrap">
 						<input
+							id="new-session-cwd"
 							value={cwd}
-							autoFocus
+							ref={resumeOnly ? undefined : initialInput}
 							onInput={e => setCwd((e.target as HTMLInputElement).value)}
 							placeholder={presets?.home ?? "~"}
 						/>
 						{recentDirs.length > 0 && (
-							<button type="button" class="cwd-toggle" aria-label="Recent directories" onClick={() => setCwdOpen(o => !o)}>
+							<button type="button" class="cwd-toggle" aria-label="Recent directories" aria-expanded={cwdOpen} onClick={() => setCwdOpen(o => !o)}>
 								▾
 							</button>
 						)}
@@ -146,23 +156,27 @@ export function NewSessionDialog() {
 					<span>Session name (optional)</span>
 					<input value={name} onInput={e => setName((e.target as HTMLInputElement).value)} placeholder="auto" />
 				</label>
-				{past.length > 0 && (
+				{listingStatus && <div class="empty-note" role="status">{listingStatus}</div>}
+				{(resumeOnly || past.length > 0) && (
 					<div class="field">
 						<span>Resume a past conversation ({past.length})</span>
 						<input
 							class="resume-filter"
+							aria-label="Search past conversations"
+							ref={resumeOnly ? initialInput : undefined}
 							value={filter}
 							onInput={e => setFilter((e.target as HTMLInputElement).value)}
 							placeholder="search title / directory / id"
 						/>
 						<div class="resume-list">
+							{!shown.length && !listingStatus && <div class="empty-note">No matching conversations.</div>}
 							{shown.map(s => (
 								<button
 									key={s.id}
 									type="button"
 									class={`resume-item${resume.trim() === s.id ? " selected" : ""}`}
-									disabled={s.held}
-									title={s.held ? "A running omp process holds this session" : s.id}
+									disabled={s.held !== false}
+									title={s.held === null ? "Could not verify session ownership" : s.held ? "A running omp process holds this session" : s.id}
 									onClick={() => {
 										if (resume.trim() === s.id) {
 											setResume("");
@@ -175,7 +189,7 @@ export function NewSessionDialog() {
 									<span class="resume-title">{s.title || s.id.slice(0, 8)}</span>
 									<span class="resume-meta">
 										{s.cwd} · {ago(s.mtimeMs)}
-										{s.held ? " · in use" : ""}
+										{s.held === null ? " · ownership unknown" : s.held ? " · in use" : ""}
 									</span>
 								</button>
 							))}
@@ -183,16 +197,17 @@ export function NewSessionDialog() {
 					</div>
 				)}
 				<label class="field">
-					<span>Resume omp session id (optional)</span>
+					<span>Resume omp session id{resumeOnly ? "" : " (optional)"}</span>
 					<input value={resume} onInput={e => setResume((e.target as HTMLInputElement).value)} placeholder="existing session UUID" />
 				</label>
 				{error && <div class="form-error">{error}</div>}
+				</div>
 				<div class="dialog-actions">
-					<button class="btn-ghost" onClick={close}>
+					<button class="btn-ghost" disabled={busy} onClick={close}>
 						Cancel
 					</button>
-					<button class="btn-primary" disabled={busy} onClick={() => void create()}>
-						{busy ? "Creating…" : "Create"}
+					<button class="btn-primary" disabled={busy || (!cwd.trim() && !presets) || (resumeOnly && !resume.trim())} onClick={() => void create()}>
+						{busy ? "Opening…" : resumeOnly || resume.trim() ? "Resume" : "Create"}
 					</button>
 				</div>
 			</div>

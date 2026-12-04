@@ -22,7 +22,8 @@ export class ApiError extends Error {
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
 	const res = await fetch(path, {
 		method,
-		...(body !== undefined ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {}),
+		...(method === "GET" ? {} : { headers: { "Content-Type": "application/json" } }),
+		...(body === undefined ? {} : { body: JSON.stringify(body) }),
 	});
 	if (!res.ok) {
 		let message = `${res.status} ${res.statusText}`;

@@ -59,15 +59,11 @@ function SubagentTranscript({ sessionId, subagentId, cwd }: { sessionId: string;
 	);
 }
 
-export function SubagentsDrawer({ snapshot }: { snapshot: SessionSnapshot }) {
-	const selectedId = app.subagentDrawer || snapshot.subagents[0]?.id || "";
+export function SubagentsDrawer({ snapshot, selectedId = snapshot.subagents[0]?.id }: { snapshot: SessionSnapshot; selectedId?: string }) {
 	const selected = snapshot.subagents.find(s => s.id === selectedId);
 	const [steer, setSteer] = useState("");
 
-	const close = () => {
-		app.subagentDrawer = null;
-		app.touch();
-	};
+	const close = () => app.setModal(null);
 
 	const sendSteer = () => {
 		const message = steer.trim();
@@ -90,7 +86,7 @@ export function SubagentsDrawer({ snapshot }: { snapshot: SessionSnapshot }) {
 						<button
 							key={info.id}
 							class={`drawer-tab ${info.id === selectedId ? "active" : ""} sa-${info.status}`}
-							onClick={() => ((app.subagentDrawer = info.id), app.touch())}
+							onClick={() => app.setModal({ kind: "agents", selected: info.id })}
 						>
 							<span class={`dot sa-dot-${info.status}`} />
 							{subagentLabel(info)}

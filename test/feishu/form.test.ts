@@ -177,6 +177,7 @@ describe("pending UI through the bridge", () => {
 		const s = await linkedSetup();
 		s.session.emit({ kind: "message", message: { index: 0, message: { role: "user", content: "work", attribution: "user" } } });
 		await settle();
+		s.session.emit({ kind: "history" }); // another client's local command refreshed the transcript, not the turn
 		const reply = await s.transport.cardAction({ chatId: "oc_1", messageId: s.transport.sentCards[0]!.messageId, value: { a: "abort" } });
 		expect(reply?.toast?.content).toContain("Abort");
 		expect(s.session.commands.some((c) => c.cmd.type === "abort")).toBe(true);

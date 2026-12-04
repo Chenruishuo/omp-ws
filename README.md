@@ -2,7 +2,7 @@
 
 A self-hosted **browser workspace for [omp](https://github.com/can1357/oh-my-pi)** (oh-my-pi), with an optional **Feishu (Lark) bridge** so you can talk to your agent from your phone.
 
-omp-ws never reimplements the agent. Every session is one `omp --mode rpc-ui` child process driven over omp's JSONL RPC protocol, so **your entire existing omp setup applies unchanged**: `models.yml` providers, model presets and roles, skills, `AGENTS.md`/`RULES.md`, custom agents, MCP servers, hooks, bash guards, slash commands, session history.
+Each workspace session drives an official `omp --mode rpc-ui` child process over JSONL. It uses omp's configured providers, skills, hooks, guards and session storage. The browser is an RPC client, **not a terminal emulator**: it forwards prompts and implements its own controls for interactive commands.
 
 Inspired by [pycodex](https://github.com/Randomizez/pycodex)'s browser workspace, rebuilt natively for omp.
 
@@ -10,6 +10,7 @@ Inspired by [pycodex](https://github.com/Randomizez/pycodex)'s browser workspace
 
 - **Multi-session workspace** — session sidebar with status/unread dots, create sessions in any directory with any model preset, rename, close, deep links (`#<session-id>`), phone layout.
 - **Full chat surface** — streaming Markdown (KaTeX math, highlighted code), collapsed thinking blocks, compact tool-call rows with live spinners, steer or queue input while the agent runs (Enter = steer, Alt+Enter = queue, Esc = take queued input back), abort, queue chips, image paste, slash-command completion, model picker and thinking-level switch per session, context % and compaction.
+- **Transcript rewind** — use **Rewind**, `/rewind` or `/branch` to choose a message and continue in a new omp session. Choosing a user request returns it to the editor without sending; choosing a reply keeps that reply. The original conversation and files on disk are not rolled back.
 - **Interactive dialogs** — omp's `ask` forms, confirms, selects and inputs (including hook approval dialogs such as dangerous-bash confirmation) render in the browser; first answer wins across browser tabs and Feishu.
 - **Live HTML Canvas** — the agent gets a `canvas_show` tool: dashboards, charts and reports render in a sandboxed pane next to the chat; `path` mode live-reloads the canvas whenever the file changes.
 - **File / Git viewers** — browse the session's directory, view files with syntax highlighting and line anchors, rendered Markdown, images, git status and diffs. Links like `[app.py:42](/abs/path/app.py:42)` or `[changes](diff:HEAD:src/app.py)` in agent replies open the viewer at the right place. Select text in a viewer → **Insert into chat**.
@@ -52,10 +53,12 @@ Run it any way you like, e.g. `bun src/server/main.ts --listen 127.0.0.1:6007`, 
 Listening on a non-loopback address **requires a password** (refused otherwise). Even on loopback, omp-ws enforces Host and Origin checks against DNS-rebinding and cross-site requests. The recommended remote setup is an SSH tunnel:
 
 ```bash
-ssh -L 6007:127.0.0.1:6007 your-box   # then open http://127.0.0.1:6007 locally
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:6007:127.0.0.1:6007 your-usual-ssh-host
 ```
 
-Anyone who can reach the workspace controls an agent with a shell on the host — treat the password accordingly and prefer the tunnel.
+Keep the tunnel running, then open <http://127.0.0.1:6007> on the **same device**. On a phone, configure a local forward with the same addresses in your SSH client. Use your usual VPN, gateway and SSH account; the workspace's private IP does not need to accept browser traffic.
+
+The password authenticates access; plain HTTP does not encrypt the password, cookie, files, or chat. Use the tunnel or a trusted HTTPS reverse proxy on a shared network. An authenticated user controls an agent with a shell on the host.
 
 ## Feishu bridge
 
@@ -103,6 +106,8 @@ Deliberately not included (yet): multi-machine router / peer profiles, remote-te
 
 ## Known limitations (v0.1)
 
+- Interactive terminal keys, full-screen `/tree`, and custom TUI widgets are not mirrored. Use the native CLI for terminal-only workflows; don't open the same session in two writers. RPC-supported commands and supported extension dialogs still go through omp.
+- Rewind lists messages on the active path of an idle conversation. It does not stop a running turn, undo shell/file changes, or browse abandoned sibling branches. omp 19.4.2's `get_entries` RPC is unpaged; a session tree larger than its 64 MiB response limit cannot be listed by this picker.
 - Feishu event dedupe is in-memory (last 500 message ids): a bridge restart inside Feishu's redelivery window can turn one message into two prompts.
 - The subagent drawer loads a transcript when opened; it does not tail it live while open.
 - Session snapshots cap at 200 messages but not at a byte budget; a transcript of huge messages makes the first paint heavy.

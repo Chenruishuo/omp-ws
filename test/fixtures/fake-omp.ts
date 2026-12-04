@@ -38,6 +38,10 @@ let msgSeq = 0;
 let streaming = false;
 let sessionName: string | undefined;
 let turnChain: Promise<void> = Promise.resolve();
+let failNextRead: unknown;
+let stateReads = 0;
+let releaseEntries: (() => void) | undefined;
+let heldTicket: unknown;
 
 const messages: Json[] = [];
 const historyCount = Number(process.env.FAKE_HISTORY_COUNT ?? 0);
@@ -157,7 +161,9 @@ async function runTurn(cmd: Json, text: string): Promise<void> {
 	streaming = true;
 	out({ type: "agent_start" });
 	out({ type: "turn_start" });
-	commitMessage({ role: "user", content: [{ type: "text", text }], attribution: "user", timestamp: Date.now() });
+	const skill = text.startsWith("/skill:review");
+	const content = [{ type: "text", text: skill ? "Expanded skill instructions" : text }, ...(Array.isArray(cmd.images) ? cmd.images : [])];
+	commitMessage({ ...(skill ? { role: "custom", customType: "skill-prompt", details: { prompt: text } } : { role: "user" }), content, attribution: "user", timestamp: Date.now() });
 
 	if (text.startsWith("TOOL")) {
 		const toolCallId = `tc${msgSeq + 1}`;
@@ -214,6 +220,11 @@ async function runTurn(cmd: Json, text: string): Promise<void> {
 // -- command dispatch -------------------------------------------------------------
 
 function handleCommand(cmd: Json): void {
+	if (failNextRead && cmd.type === failNextRead) {
+		failNextRead = undefined;
+		respondError(cmd, "Injected read failure after native commit");
+		return;
+	}
 	switch (cmd.type) {
 		case "negotiate_protocol":
 			protocolV2 = true;
@@ -233,15 +244,65 @@ function handleCommand(cmd: Json): void {
 			respond(cmd, { toolNames: tools.map(t => (t as Json).name) });
 			return;
 		}
+		case "clear_context": {
+			const droppedCount = messages.length;
+			messages.length = 0;
+			respond(cmd, { droppedCount });
+			return;
+		}
 		case "get_state":
+			if (++stateReads === 2 && process.env.FAKE_EXTERNAL_SWITCH) sessionId = crypto.randomUUID();
 			respond(cmd, stateData());
 			return;
 		case "get_available_commands":
-			respond(cmd, { commands: [{ name: "model", source: "builtin", description: "Switch model" }] });
+			respond(cmd, { commands: [
+				{ name: "model", aliases: ["models"], source: "builtin", description: "Switch model" },
+				{ name: "branch:custom", source: "extension" }, { name: "skill:review", source: "skill" },
+				...(process.env.FAKE_REGISTERED_REWIND ? [{ name: "rewind", source: "extension" }] : []),
+			] });
 			return;
 		case "get_subagents":
 			respond(cmd, { subagents: [] });
 			return;
+		case "get_entries": {
+			const entries: Json[] = [];
+			let leafId: string | null = null;
+			for (let i = 0; i < messages.length; i++) {
+				const id = `e${i + 1}`;
+				const message = messages[i]!;
+				entries.push(message.role === "custom" ? { ...message, type: "custom_message", id, parentId: leafId } : { type: "message", id, parentId: leafId, message });
+				leafId = id;
+			}
+			entries.push({ type: "message", id: "sibling", parentId: null, message: { role: "assistant", content: "inactive" } });
+			if (process.env.FAKE_ENTRIES_GATE) {
+				releaseEntries = () => respond(cmd, { entries, leafId });
+				out({ type: "fake_entries_waiting" });
+			} else respond(cmd, { entries, leafId });
+			return;
+		}
+		case "branch":
+		case "fork": {
+			const index = messages.findIndex((_, i) => `e${i + 1}` === cmd.entryId);
+			const selected = messages[index];
+			if (!selected || (cmd.type === "branch" && selected.role !== "user" && selected.role !== "custom") || (cmd.type === "fork" && selected.role === "custom")) {
+				respondError(cmd, "Invalid target"); return;
+			}
+			const finish = (answer?: Json) => {
+				if (answer && !answer.confirmed) { respond(cmd, { cancelled: true }); return; }
+				messages.length = index + (cmd.type === "fork" ? 1 : 0);
+				sessionId = crypto.randomUUID();
+				if (process.env.FAKE_REWIND_DISCONNECT) process.exit(3);
+				failNextRead = process.env.FAKE_AFTER_REWIND_FAIL;
+				const text = (selected.details as Json | undefined)?.prompt ?? (Array.isArray(selected.content) ? selected.content.filter(b => b.type === "text").map(b => b.text).join("") : selected.content);
+				respond(cmd, cmd.type === "branch" ? { cancelled: false, text } : { cancelled: false });
+			};
+			if (process.env.FAKE_REWIND_CONFIRM) {
+				const id = `ui_${++uiSeq}`;
+				pendingUiWaits.set(id, finish);
+				out({ type: "extension_ui_request", id, method: "confirm", title: "Rewind?", message: "Allow the transition?" });
+			} else finish();
+			return;
+		}
 		case "get_messages_page": {
 			if (process.env.FAKE_PAGE_FAIL === "busy") {
 				respondError(cmd, "Session is busy", "session_busy");
@@ -275,6 +336,12 @@ function handleCommand(cmd: Json): void {
 			respond(cmd, { summary: "compacted" });
 			return;
 		case "abort":
+			if (heldTicket) { out({ type: "prompt_result", id: heldTicket, agentInvoked: false, status: "aborted" }); heldTicket = undefined; }
+			releaseEntries?.();
+			releaseEntries = undefined;
+			if (ECHO_COMMANDS) out({ type: "fake_received", command: cmd });
+			respond(cmd, {});
+			return;
 		case "steer":
 		case "follow_up":
 			if (ECHO_COMMANDS) out({ type: "fake_received", command: cmd });
@@ -292,6 +359,11 @@ function handleCommand(cmd: Json): void {
 			if (text === "NEVER") return; // never answered: timeout tests
 			if (ECHO_COMMANDS) out({ type: "fake_received", command: cmd });
 			respond(cmd, {});
+			if (text === "HOLD_TICKET") {
+				heldTicket = cmd.id;
+				out({ type: "prompt_result", id: "other-rejected-ticket", agentInvoked: false, status: "failed" });
+				return;
+			}
 			turnChain = turnChain.then(() => runTurn(cmd, text));
 			return;
 		}

@@ -39,16 +39,15 @@ The wire contract is code: `src/shared/protocol.ts` (browser/server/Feishu types
 
 - A session is created with a fresh lowercase UUID `id`; omp is spawned as
   `omp --mode rpc-ui --session-id <id> --cwd <cwd> [--preset P] [--model M] [--thinking L] --append-system-prompt <workspace prompt>`.
-  Resuming an existing omp session passes `--session-id <resumeSessionId>` (it opens
-  that session); its `id` is that session id.
+  Resuming an existing omp session passes `--session-id <resumeSessionId>` (open-or-create). A workspace `id` is a stable URL; it initially uses the native session ID when available, but can differ when the original is reopened after a rewind. Launch overrides apply on first start, not on subsequent respawns.
+  If an explicitly resumed conversation still has an accessible recorded directory, that is the workspace cwd; otherwise the launch cwd is used.
 - Startup sequence after `ready`: `negotiate_protocol {2}` →
   `set_event_filter {events:null, messageUpdates:"delta"}` → `set_ask_dialog {enabled:true}` →
   `set_subagent_subscription {level:"progress"}` → `set_host_tools [canvas_show]` →
   `get_state` → `get_available_commands` → `get_subagents` → load history with
   `get_messages_page` (cursor loop; on `session_busy` or `stale_cursor` fall back to `get_messages`).
-- `ompSessionId` tracks `get_state.sessionId`; it changes when the user runs `/new`,
-  `/fork`, `/resume` etc. inside omp. On such a change, history is reloaded and a
-  `{kind:"reset"}` event is emitted.
+- A bare `/clear` uses RPC `clear_context`, not an agent prompt. Same-session history refreshes notify the browser without ending an unrelated Feishu turn.
+- `ompSessionId` tracks the child’s current native file. Rewind uses `branch` for a user request (return text/images to the initiating editor) and `fork` for another message. Both switch the child to a new file without changing the workspace URL. The original remains independently resumable. `/tree` navigation within the same file is a different operation.
 - Processes are spawned **lazily**: sessions restored from `state.json` start as
   `dormant` and spawn on first `snapshot()` / `command()`. A process that exits
   unexpectedly turns the session `exited`; the next snapshot/command respawns it
@@ -83,7 +82,7 @@ applies the following deltas itself. Snapshots carry the last 200 messages;
 
 1. `/link`, `/unlink` (and any `hub.registerCommand` name) are intercepted.
 2. `/queue <text>` → follow-up of `<text>`.
-3. Idle → omp `prompt`. Running → omp `prompt` with `streamingBehavior` = `mode ?? "steer"`.
+3. Supported text commands and regular messages use omp `prompt`. Running: `streamingBehavior` = `mode ?? "steer"`. Terminal-only selectors need explicit browser/RPC behavior; sending their spelling as a prompt is not a substitute.
 4. The command resolves on the omp `prompt` response (admission), not on turn end.
 
 ## Canvas (host tool)
@@ -124,8 +123,8 @@ Appended with `--append-system-prompt` (keep it short; user config stays primary
 
 ## REST routes
 
-All JSON. State-changing routes require `Content-Type: application/json` and pass
-the Origin check below.
+REST request bodies are limited to 64 KiB. State-changing routes require
+`Content-Type: application/json` and pass the Origin check below. Successful API responses are not cacheable.
 
 | Method + path | Body / query | Result |
 | --- | --- | --- |
@@ -136,10 +135,11 @@ the Origin check below.
 | `GET /api/sessions` | – | `SessionSummary[]` |
 | `POST /api/sessions` | `CreateSessionRequest` | `SessionSummary` (409 if `resumeSessionId` already registered) |
 | `DELETE /api/sessions/:id` | – | `{ ok: true }` |
-| `GET /api/presets` | – | `PresetsResponse` (from `~/.omp/agent/config.yml`; `recentCwds` from the registry) |
+| `GET /api/presets` | – | `PresetsResponse` (from `~/.omp/agent/config.yml`; `recentCwds` from the workspace and terminal session store) |
+| `GET /api/omp-sessions` | – | Unregistered conversations, newest first; `held` is true for a held lease and null when ownership is unknown. |
 | `GET /api/fs/list?path=` | dir path (`~` expanded) | `DirListing` (sorted: dirs first, then name) |
 | `GET /api/fs/read?path=` | file path | `FileContent` (text ≤ 2 MiB inline, else `truncated`; images → `kind:"image"`) |
-| `GET /api/fs/raw?path=` | file path | raw bytes with guessed `Content-Type`, `X-Content-Type-Options: nosniff`; HTML/SVG served as `text/plain` unless `?render=1`, which adds the canvas sandbox CSP |
+| `GET /api/fs/raw?path=` | file path | Original bytes with `nosniff` and sandbox CSP; HTML/SVG are text unless `render=1`. `download=1` takes precedence and sends an attachment with the original filename. |
 | `GET /api/git/status?cwd=` | – | `GitStatus` (404 outside a repo) |
 | `GET /api/git/diff?cwd=&rev=&path=` | `rev` optional (`HEAD` = worktree vs HEAD; `<sha>` = that commit's patch; `a..b` = range), `path` optional | `GitDiff` (≤ 4 MiB) |
 | `GET /canvas/<token>/[asset]` | – | canvas document / asset (token auth, sandbox CSP) |

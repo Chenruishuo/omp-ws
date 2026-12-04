@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hub } from "../../src/server/hub.ts";
@@ -47,6 +47,41 @@ describe("Hub", () => {
 		await expect(hub.create({ cwd, resumeSessionId: "22222222-2222-4222-8222-222222222222" })).rejects.toMatchObject({ code: "conflict" });
 		expect(hub.list()).toHaveLength(1);
 		expect(hub.publicUrl()).toBe("https://ws.example.test");
+	});
+
+	test("a pasted session id adopts its recorded project instead of the dialog's default directory", async () => {
+		const dir = tempDir("omp-ws-adopt-");
+		const cwd = tempDir("omp-ws-project-");
+		const bucket = join(dir, "no-omp-store", "project");
+		mkdirSync(bucket, { recursive: true });
+		const id = crypto.randomUUID();
+		await Bun.write(join(bucket, `2000-01-01T00-00-00Z_${id}.jsonl`), JSON.stringify({ type: "session", id, cwd }) + "\n");
+		const hub = await makeHub(dir);
+		expect((await hub.create({ cwd: dir, resumeSessionId: id })).summary().cwd).toBe(cwd);
+	});
+
+	test("resuming a rewound source never replaces the child at its stable workspace URL", async () => {
+		const dir = tempDir("omp-ws-rewind-adopt-");
+		const bucket = join(dir, "no-omp-store", "project");
+		mkdirSync(bucket, { recursive: true });
+		const sourceSessionId = crypto.randomUUID();
+		await Bun.write(join(bucket, `2000-01-01T00-00-00Z_${sourceSessionId}.jsonl`), JSON.stringify({ type: "session", id: sourceSessionId, cwd: dir }) + "\n");
+		const hub = await makeHub(dir);
+		const child = await hub.create({ cwd: dir, resumeSessionId: sourceSessionId });
+		const { promise: settled, resolve } = Promise.withResolvers<void>();
+		const unsubscribe = child.subscribe(e => { if (e.kind === "omp" && e.frame.type === "session_settled") resolve(); });
+		await child.command({ type: "prompt", text: "SAY source" });
+		await settled;
+		unsubscribe();
+		await child.command({ type: "rewind", sourceSessionId, entryId: "e1" });
+		const childId = child.summary().ompSessionId;
+		expect(childId).not.toBe(sourceSessionId);
+		expect((await hub.resumableSessions()).map(s => s.id)).toContain(sourceSessionId);
+		const original = await hub.create({ cwd: dir, resumeSessionId: sourceSessionId });
+		expect(original.id).not.toBe(child.id);
+		expect(original.summary().ompSessionId).toBe(sourceSessionId);
+		expect(hub.get(child.id)?.summary().ompSessionId).toBe(childId);
+		await expect(hub.create({ cwd: dir, resumeSessionId: sourceSessionId })).rejects.toMatchObject({ code: "conflict" });
 	});
 
 	test("persists state.json and restores sessions as dormant; lazy respawn works", async () => {

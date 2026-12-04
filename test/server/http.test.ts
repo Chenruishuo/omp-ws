@@ -28,7 +28,7 @@ interface Stack {
 
 async function makeStack(password?: string): Promise<Stack> {
 	const stateDir = tempDir("omp-ws-http-");
-	const hub = await Hub.load({ stateDir, ompPath: FAKE_OMP, log: () => {} });
+	const hub = await Hub.load({ stateDir, ompPath: FAKE_OMP, sessionStoreRoot: join(stateDir, "sessions"), log: () => {} });
 	const auth = new Auth({ ...(password !== undefined ? { password } : {}), listenHost: "127.0.0.1" });
 	const http = startHttpServer({ hub, auth, hostname: "127.0.0.1", port: 0, version: "test", distDir: join(stateDir, "no-dist"), log: () => {} });
 	cleanups.push(async () => {
@@ -207,7 +207,10 @@ describe("http server", () => {
 		expect(missing.ok).toBe(false);
 		ws.ws.close();
 
-		const deleted = await fetch(`${s.base}/api/sessions/${summary.id}`, { method: "DELETE" });
+		const url = `${s.base}/api/sessions/${summary.id}`;
+		expect((await fetch(url, { method: "DELETE" })).status).toBe(415);
+		expect(s.hub.get(summary.id)).toBeDefined();
+		const deleted = await fetch(url, { method: "DELETE", headers: { "Content-Type": "application/json" } });
 		expect(deleted.status).toBe(200);
 	});
 
@@ -230,6 +233,14 @@ describe("http server", () => {
 
 		const raw = await fetch(`${s.base}/api/fs/raw?path=${encodeURIComponent(join(dir, "hello.py"))}`);
 		expect(raw.headers.get("X-Content-Type-Options")).toBe("nosniff");
+		const filename = "报告 (1)'*.html";
+		const attached = join(dir, filename);
+		await Bun.write(attached, "<b>hello</b>");
+		const download = await fetch(`${s.base}/api/fs/raw?render=1&download=1&path=${encodeURIComponent(attached)}`);
+		expect(download.headers.get("Content-Disposition")).toBe("attachment; filename*=UTF-8''%E6%8A%A5%E5%91%8A%20%281%29%27%2A.html");
+		expect(download.headers.get("Content-Security-Policy")).toContain("sandbox");
+		expect(download.headers.get("Cache-Control")).toContain("no-store");
+		expect(await download.text()).toBe("<b>hello</b>");
 	});
 
 	test("password mode: login flow, cookies, rate limit, WS auth", async () => {
@@ -237,6 +248,7 @@ describe("http server", () => {
 		const me: unknown = await (await fetch(`${s.base}/api/me`)).json();
 		expect(me).toEqual({ authenticated: false, passwordRequired: true });
 		expect((await fetch(`${s.base}/api/sessions`)).status).toBe(401);
+		expect((await fetch(`${s.base}/api/omp-sessions`)).status).toBe(401);
 
 		const wrong = await fetch(`${s.base}/api/login`, {
 			method: "POST",
@@ -284,7 +296,7 @@ describe("http server", () => {
 		expect(limited.status).toBe(429);
 
 		// Logout clears the cookie token.
-		const logout = await fetch(`${s.base}/api/logout`, { method: "POST", headers: { cookie } });
+		const logout = await fetch(`${s.base}/api/logout`, { method: "POST", headers: { cookie, "Content-Type": "application/json" } });
 		expect(logout.status).toBe(200);
 		expect((await fetch(`${s.base}/api/sessions`, { headers: { cookie } })).status).toBe(401);
 	});

@@ -6,7 +6,7 @@ import { CanvasManager } from "../../src/server/canvas.ts";
 import { WorkspaceError, type WorkspaceCommandHandler } from "../../src/server/hub-types.ts";
 import { WorkspaceSession, type SessionRecord } from "../../src/server/session.ts";
 import { isRecord } from "../../src/shared/messages.ts";
-import type { SessionEvent } from "../../src/shared/protocol.ts";
+import type { RewindResult, RewindTargets, SessionEvent } from "../../src/shared/protocol.ts";
 
 const FAKE_OMP = new URL("../fixtures/fake-omp.ts", import.meta.url).pathname;
 
@@ -159,6 +159,156 @@ describe("WorkspaceSession", () => {
 		await h.waitForEvent(e => e.kind === "message" && JSON.stringify(e.message).includes(full));
 	});
 
+	test("/clear clears existing history in place without admitting a model turn", async () => {
+		const h = makeHarness({ env: { FAKE_HISTORY_COUNT: "3" } });
+		const before = await h.session.snapshot();
+		expect(await h.session.command({ type: "prompt", text: "/clear" })).toMatchObject({ droppedCount: 3 });
+		const after = await h.session.snapshot();
+		expect(after.messages).toEqual([]);
+		expect(after.summary.ompSessionId).toBe(before.summary.ompSessionId);
+		expect(h.events.some(e => e.kind === "history")).toBe(true);
+	});
+
+	test("rewind lists the active path, branches before a user request and restores its image without resending", async () => {
+		const h = makeHarness({ env: { FAKE_HISTORY_COUNT: "2", FAKE_ECHO_COMMANDS: "1" } });
+		const image = { type: "image" as const, mimeType: "image/png", data: "aGVsbG8=" };
+		await h.session.command({ type: "prompt", text: "edit me", images: [image] });
+		await h.waitForEvent(e => e.kind === "omp" && e.frame.type === "session_settled");
+		const { sourceSessionId, targets } = await h.session.command({ type: "rewind_targets" }) as RewindTargets;
+		expect(targets.map(t => [t.entryId, t.role])).toEqual([["e4", "assistant"], ["e3", "user"], ["e2", "assistant"], ["e1", "user"]]);
+		expect(targets[1]?.preview).toContain("edit me");
+		expect(JSON.stringify(targets)).not.toContain(image.data);
+		await expect(h.session.command({ type: "rewind", sourceSessionId, entryId: "sibling" })).rejects.toMatchObject({ code: "stale_rewind" });
+		const result = await h.session.command({ type: "rewind", sourceSessionId, entryId: "e3" }) as RewindResult;
+		const after = h.session.currentSnapshot();
+		expect(after.summary.ompSessionId).not.toBe(sourceSessionId);
+		expect(result).toEqual({ cancelled: false, sessionId: after.summary.ompSessionId, text: "edit me", images: [image] });
+		expect(after.state?.sessionId).toBe(after.summary.ompSessionId);
+		expect(after.messages).toHaveLength(2);
+		expect(h.events.filter(e => isFakeReceived(e, "edit me"))).toHaveLength(1);
+		// Native branch preserves IDs. e2 still exists, but a picker from the original tab must not target it.
+		await expect(h.session.command({ type: "rewind", sourceSessionId, entryId: "e2" })).rejects.toMatchObject({ code: "stale_rewind" });
+	});
+
+	test("a branch hook may cancel; another tab cannot switch or send input during its decision", async () => {
+		const h = makeHarness({ env: { FAKE_HISTORY_COUNT: "4", FAKE_REWIND_CONFIRM: "1" } });
+		const before = await h.session.snapshot();
+		const selection = { type: "rewind" as const, sourceSessionId: before.summary.ompSessionId, entryId: "e2" };
+		const pending = h.session.command(selection);
+		await h.waitForEvent(e => e.kind === "ui_pending" && e.pendingUi.some(r => r.id === "ui_1"));
+		await expect(h.session.command(selection)).rejects.toMatchObject({ code: "session_busy" });
+		await expect(h.session.command({ type: "prompt", text: "late prompt" })).rejects.toMatchObject({ code: "session_busy" });
+		await h.session.command({ type: "ui_response", response: { id: "ui_1", confirmed: false } });
+		expect(await pending).toEqual({ cancelled: true });
+		expect(h.session.currentSnapshot().summary.ompSessionId).toBe(selection.sourceSessionId);
+		expect(h.session.currentSnapshot().messages).toEqual(before.messages);
+		const accepted = h.session.command(selection);
+		await h.waitForEvent(e => e.kind === "ui_pending" && e.pendingUi.some(r => r.id === "ui_2"));
+		await h.session.command({ type: "ui_response", response: { id: "ui_2", confirmed: true } });
+		expect(await accepted).toEqual({ cancelled: false, sessionId: h.session.summary().ompSessionId });
+		expect(h.session.currentSnapshot().messages).toEqual(before.messages.slice(0, 2));
+	});
+
+	test("selecting the current non-user leaf leaves its original native file open", async () => {
+		const h = makeHarness({ env: { FAKE_HISTORY_COUNT: "2" } });
+		const before = await h.session.snapshot();
+		const sourceSessionId = before.summary.ompSessionId;
+		expect(await h.session.command({ type: "rewind", sourceSessionId, entryId: "e2" })).toEqual({ cancelled: false, sessionId: sourceSessionId, unchanged: true });
+		expect(h.session.currentSnapshot().messages).toEqual(before.messages);
+		expect(h.events.some(e => e.kind === "reset")).toBe(false);
+	});
+
+	test("loss of the native acknowledgement cannot silently reopen the source as the child", async () => {
+		const h = makeHarness({ env: { FAKE_HISTORY_COUNT: "2", FAKE_REWIND_DISCONNECT: "1" } });
+		const sourceSessionId = (await h.session.snapshot()).summary.ompSessionId;
+		await expect(h.session.command({ type: "rewind", entryId: "e1", sourceSessionId })).rejects.toMatchObject({ code: "rewind_unknown" });
+		expect(h.session.currentSnapshot().messages).toEqual([]);
+		await expect(h.session.snapshot()).rejects.toMatchObject({ code: "stale_session" });
+	});
+
+	test.each(["get_state", "get_messages_page"])("post-commit %s failure preserves the draft and retry loads only the child", async failure => {
+		const h = makeHarness({ env: { FAKE_HISTORY_COUNT: "4", FAKE_AFTER_REWIND_FAIL: failure } });
+		const before = await h.session.snapshot();
+		const sourceSessionId = before.summary.ompSessionId;
+		const result = await h.session.command({ type: "rewind", sourceSessionId, entryId: "e3" }) as RewindResult;
+		if (result.cancelled) throw new Error("commit incorrectly reported as cancelled");
+		expect(result.historyError).toContain("Rewind committed");
+		expect(result.text).toBe("history user 2");
+		expect(result.sessionId).not.toBe(sourceSessionId);
+		expect(result.sessionId === undefined).toBe(failure === "get_state");
+		expect(h.session.currentSnapshot().messages).toEqual([]);
+		expect(h.events.some(e => e.kind === "reset")).toBe(true);
+		await expect(h.session.command({ type: "prompt", expectedSessionId: sourceSessionId, text: "old tab draft" })).rejects.toMatchObject({ code: "stale_session" });
+		await h.session.command({ type: "reload_history" });
+		const recovered = h.session.currentSnapshot();
+		expect(recovered.messages).toEqual(before.messages.slice(0, 2));
+		expect(recovered.summary.ompSessionId).not.toBe(sourceSessionId);
+		expect(recovered.summary.error).toBeUndefined();
+		expect(h.events.some(e => e.kind === "history")).toBe(true);
+	});
+
+	test("native identity is checked before both workspace slash handlers and prompt admission", async () => {
+		let linked = false;
+		const h = makeHarness({ env: { FAKE_EXTERNAL_SWITCH: "1", FAKE_ECHO_COMMANDS: "1" }, commands: { link: async () => { linked = true; return "linked"; } } });
+		const expectedSessionId = (await h.session.snapshot()).summary.ompSessionId;
+		await expect(h.session.command({ type: "prompt", expectedSessionId, text: "/link" })).rejects.toMatchObject({ code: "stale_session" });
+		await expect(h.session.command({ type: "prompt", expectedSessionId, text: "stale draft" })).rejects.toMatchObject({ code: "stale_session" });
+		expect(linked).toBe(false);
+		expect(h.events.some(e => isFakeReceived(e, "stale draft"))).toBe(false);
+		await h.session.command({ type: "prompt", expectedSessionId: h.session.summary().ompSessionId, text: "intended draft" });
+		expect(h.events.some(e => isFakeReceived(e, "intended draft"))).toBe(true);
+	});
+
+	test("a pending picker read never reserves the session against input or abort", async () => {
+		const h = makeHarness({ env: { FAKE_ENTRIES_GATE: "1", FAKE_ECHO_COMMANDS: "1" } });
+		await h.session.snapshot();
+		const listing = h.session.command({ type: "rewind_targets" });
+		await h.waitForEvent(e => e.kind === "omp" && e.frame.type === "fake_entries_waiting");
+		await h.session.command({ type: "prompt", text: "HOLD_TICKET" });
+		await h.session.command({ type: "abort" });
+		expect(await listing).toMatchObject({ targets: [] });
+		expect(h.events.some(e => isFakeReceived(e, "HOLD_TICKET"))).toBe(true);
+	});
+
+	test("a different ticket's failed prompt_result cannot unlock an admitted command", async () => {
+		const h = makeHarness({ env: { FAKE_HISTORY_COUNT: "2" } });
+		await h.session.command({ type: "prompt", text: "HOLD_TICKET" });
+		await h.waitForEvent(e => e.kind === "omp" && e.frame.type === "prompt_result" && e.frame.status === "failed");
+		await expect(h.session.command({ type: "rewind", sourceSessionId: h.session.record.ompSessionId, entryId: "e1" })).rejects.toMatchObject({ code: "session_busy" });
+		await h.session.command({ type: "abort" });
+		expect(await h.session.command({ type: "rewind_targets" })).toMatchObject({ sourceSessionId: h.session.id });
+	});
+
+	test("a user-invoked skill rewinds to its original slash draft instead of forking the expanded instructions", async () => {
+		const h = makeHarness();
+		const prompt = "/skill:review this file";
+		await h.session.command({ type: "prompt", text: prompt });
+		await h.waitForEvent(e => e.kind === "omp" && e.frame.type === "session_settled");
+		const { sourceSessionId, targets } = await h.session.command({ type: "rewind_targets" }) as RewindTargets;
+		const request = targets.find(t => t.role === "user" && t.preview === prompt);
+		expect(request).toBeDefined();
+		expect(await h.session.command({ type: "rewind", sourceSessionId, entryId: request!.entryId })).toMatchObject({ text: prompt, cancelled: false });
+		expect(h.session.currentSnapshot().messages).toEqual([]);
+	});
+
+	test("unadvertised CLI-only slash input cannot escape through RPC prompts or the follow-up queue", async () => {
+		const h = makeHarness({ env: { FAKE_ECHO_COMMANDS: "1" } });
+		for (const text of ["/rewind", "/branch", "/tree", "/new", "/resume", "/delete", "/fork", "/queue /rewind", " /branch:/tmp/x", "/branch:custom-extra", "/branch:custom\narg"]) {
+			await expect(h.session.command({ type: "prompt", text })).rejects.toMatchObject({ code: "unsupported_command" });
+		}
+		expect(h.events.some(e => e.kind === "omp" && e.frame.type === "fake_received")).toBe(false);
+		for (const text of ["/models:fake", "/branch:custom arg", "/skill:review\ninput", "/tmp/sample.ts is failing"]) {
+			await h.session.command({ type: "prompt", text });
+			expect(h.events.some(e => isFakeReceived(e, text))).toBe(true);
+		}
+	});
+
+	test("a registered extension named rewind remains callable", async () => {
+		const h = makeHarness({ env: { FAKE_ECHO_COMMANDS: "1", FAKE_REGISTERED_REWIND: "1" } });
+		await h.session.command({ type: "prompt", text: "/rewind extension-argument" });
+		expect(h.events.some(e => isFakeReceived(e, "/rewind extension-argument"))).toBe(true);
+	});
+
 	test("prompt while running steers; /queue sends a follow-up", async () => {
 		const h = makeHarness({ env: { FAKE_DELAY_MS: "40", FAKE_ECHO_COMMANDS: "1" } });
 		await h.session.snapshot();
@@ -193,6 +343,7 @@ describe("WorkspaceSession", () => {
 		const request = pendingEvent.pendingUi[0]!;
 		expect(request.method).toBe("confirm");
 		expect(h.session.summary().status).toBe("waiting");
+		await expect(h.session.command({ type: "rewind", sourceSessionId: h.session.record.ompSessionId, entryId: "e1" })).rejects.toMatchObject({ code: "session_busy" });
 
 		await h.session.command({ type: "ui_response", response: { id: request.id, confirmed: true } });
 		await expect(h.session.command({ type: "ui_response", response: { id: request.id, confirmed: false } })).rejects.toMatchObject({

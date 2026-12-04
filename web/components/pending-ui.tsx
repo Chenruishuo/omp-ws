@@ -327,7 +327,7 @@ function FormCard({ req }: { req: UiRequest & { method: "form" } }) {
 	};
 
 	return (
-		<div class="ui-card">
+		<div class="ui-card ui-form-card">
 			<form
 				ref={ref}
 				class="ui-form"

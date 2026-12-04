@@ -176,7 +176,7 @@ export type SessionStatus =
 	| "error"; // failed to start (see `error`)
 
 export interface SessionSummary {
-	/** Stable workspace key. Equals the omp session id the session was created with. */
+	/** Stable workspace URL key; re-adopting a rewind source can require a distinct ID. */
 	id: string;
 	/** Current omp session id (changes after /new, /fork, switch inside omp). */
 	ompSessionId: string;
@@ -245,14 +245,26 @@ export interface SessionSnapshot {
 // Commands (browser -> server via WS `cmd`, Feishu bridge -> SessionHandle.command)
 // ---------------------------------------------------------------------------
 
+/** Durable native entry IDs on one session's active path, newest first. */
+export interface RewindTargets {
+	sourceSessionId: string;
+	targets: { entryId: string; role: string; preview: string }[];
+}
+
+/** A native commit is not undone by a history refresh failure. Never bind an unidentified draft to a session. */
+export type RewindResult = { cancelled: true } | ({ cancelled: false; text?: string; images?: ImageContent[] } & (
+	| { sessionId: string; unchanged?: true; historyError?: string }
+	| { sessionId?: undefined; unchanged?: undefined; historyError: string }
+));
+
 export type ClientCommand =
 	/**
 	 * Send user input. Idle: starts a turn. Running: queued as steer by default
 	 * (`mode: "followUp"` queues for after the turn). Text `"/queue <x>"` is sent as
-	 * a followUp of `<x>`. Other `/...` text goes to omp (its slash commands work over
-	 * RPC) unless a workspace command (`/link`, `/unlink`) intercepts it.
+	 * a followUp of `<x>`. Workspace commands intercept locally; slash commands
+	 * must otherwise be supported by this runtime's RPC command catalog.
 	 */
-	| { type: "prompt"; text: string; images?: ImageContent[]; mode?: "steer" | "followUp" }
+	| { type: "prompt"; text: string; expectedSessionId?: string; images?: ImageContent[]; mode?: "steer" | "followUp" }
 	| { type: "abort" }
 	/** Esc: withdraw queued input and abort. Result: `{ steering: {text}[], followUp: {text}[] }`. */
 	| { type: "abort_and_restore_queue" }
@@ -264,6 +276,10 @@ export type ClientCommand =
 	/** Result: omp `get_model_picker` data `{ rows, recent, total }`. */
 	| { type: "model_picker"; query?: string; limit?: number }
 	| { type: "compact"; instructions?: string }
+	| { type: "rewind_targets" }
+	| { type: "rewind"; sourceSessionId: string; entryId: string }
+	/** Re-read the current native identity and transcript; does not perform a session transition. */
+	| { type: "reload_history" }
 	| { type: "rename"; name: string }
 	/** Result: `{ messages: DisplayMessage[], hasMore: boolean }` — messages with index < `before`, newest last. */
 	| { type: "older_messages"; before: number; limit?: number }
@@ -296,6 +312,8 @@ export type SessionEvent =
 	| { kind: "summary"; summary: SessionSummary }
 	/** omp process exited / restarted; clients should resubscribe for a fresh snapshot. */
 	| { kind: "reset" }
+	/** Transcript reloaded within the same session. Does not end a turn or cancel pending UI. */
+	| { kind: "history" }
 	/** Human-readable workspace notice (e.g. `/link` instructions, spawn errors). */
 	| { kind: "notice"; level: "info" | "warning" | "error"; message: string };
 
@@ -338,8 +356,8 @@ export interface OmpSessionInfo {
 	cwd: string;
 	title: string;
 	mtimeMs: number;
-	/** A running omp process holds this session's lease; resuming would fail. */
-	held: boolean;
+	/** True when another process owns the session; null when ownership could not be checked. */
+	held: boolean | null;
 }
 
 export interface DirEntry {
@@ -379,4 +397,5 @@ export interface GitDiff {
 }
 
 export const WS_PATH = "/ws";
+export const MAX_WS_COMMAND_BYTES = 64 * 1024 * 1024;
 export const PROTOCOL_VERSION = "1";

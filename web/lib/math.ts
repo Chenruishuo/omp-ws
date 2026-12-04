@@ -10,25 +10,25 @@ export interface MathMatch {
 	raw: string;
 	/** TeX between the delimiters. */
 	tex: string;
-	/** True for `$$…$$`. */
+	/** True for display delimiters. */
 	display: boolean;
 }
 
-/** Index of the next possible math opener (`$`, `\(`, `\[`) in `src` from `index`. */
-export function nextMathStart(src: string, index = 0): number {
-	let next = -1;
-	for (const delim of ["$", "\\(", "\\["]) {
-		const at = src.indexOf(delim, index);
-		if (at >= 0 && (next < 0 || at < next)) next = at;
+/** An even backslash run before a delimiter leaves it active; an odd one escapes it. */
+function closingDelimiter(src: string, delimiter: string): number {
+	for (let at = src.indexOf(delimiter, 2); at !== -1; at = src.indexOf(delimiter, at + 1)) {
+		let start = at;
+		while (start > 0 && src[start - 1] === "\\") start--;
+		if ((at - start) % 2 === 0) return at;
 	}
-	return next;
+	return -1;
 }
 
 /** Matches display math `$$…$$` or `\[…\]` at the start of `src`. */
 export function matchDisplayMath(src: string): MathMatch | null {
 	const open = src.startsWith("$$") ? "$$" : src.startsWith("\\[") ? "\\[" : null;
 	if (open === null) return null;
-	const end = src.indexOf(open === "$$" ? "$$" : "\\]", 2);
+	const end = closingDelimiter(src, open === "$$" ? "$$" : "\\]");
 	if (end < 0) return null;
 	const tex = src.slice(2, end);
 	if (!tex.trim()) return null;
@@ -50,7 +50,7 @@ function texLooksLikeMath(tex: string): boolean {
 export function matchInlineMath(src: string): MathMatch | null {
 	if (src.startsWith("\\(")) {
 		// Explicit delimiters: always math; just keep it within one paragraph.
-		const end = src.indexOf("\\)", 2);
+		const end = closingDelimiter(src, "\\)");
 		if (end < 0) return null;
 		const tex = src.slice(2, end);
 		if (!tex.trim() || tex.includes("\n\n")) return null;

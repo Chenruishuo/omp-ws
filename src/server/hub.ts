@@ -5,12 +5,12 @@ import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import YAML from "yaml";
 import { isRecord } from "../shared/messages.ts";
-import type { CreateSessionRequest, PresetsResponse, SessionSummary } from "../shared/protocol.ts";
+import type { CreateSessionRequest, OmpSessionInfo, PresetsResponse, SessionSummary } from "../shared/protocol.ts";
 import { WorkspaceError, type CommandOrigin, type SessionHandle, type SessionHub, type Unsubscribe, type WorkspaceCommandHandler } from "./hub-types.ts";
 import { CanvasManager } from "./canvas.ts";
 import type { LogFn } from "./rpc-client.ts";
 import { WorkspaceSession, type SessionRecord } from "./session.ts";
-import { listOmpSessions } from "./omp-sessions.ts";
+import { OmpSessionStore } from "./omp-sessions.ts";
 
 const PERSIST_DEBOUNCE_MS = 500;
 const SESSIONS_CHANGED_DEBOUNCE_MS = 100;
@@ -60,6 +60,7 @@ function parseSessionRecord(value: unknown): SessionRecord | null {
 	if (typeof value.thinkingLevel === "string") record.thinkingLevel = value.thinkingLevel;
 	if (typeof value.name === "string") record.name = value.name;
 	if (value.launchPending === true) record.launchPending = true;
+	if (value.identityUnconfirmed === true) record.identityUnconfirmed = true;
 	if (typeof value.lastAssistantAt === "number") record.lastAssistantAt = value.lastAssistantAt;
 	if (isRecord(value.canvas) && typeof value.canvas.version === "number") {
 		record.canvas = {
@@ -78,7 +79,7 @@ export class Hub implements SessionHub {
 	private readonly ompPath: string;
 	private readonly publicBaseUrl: string | undefined;
 	private readonly configPath: string;
-	private readonly sessionStoreRoot: string | undefined;
+	private readonly sessionStore: OmpSessionStore;
 	private readonly log: LogFn;
 
 	private readonly sessions = new Map<string, WorkspaceSession>();
@@ -96,7 +97,7 @@ export class Hub implements SessionHub {
 		this.ompPath = options.ompPath ?? "omp";
 		this.publicBaseUrl = options.publicUrl;
 		this.configPath = options.configPath ?? join(homedir(), ".omp", "agent", "config.yml");
-		this.sessionStoreRoot = options.sessionStoreRoot;
+		this.sessionStore = new OmpSessionStore(options.sessionStoreRoot, this.ompPath);
 		this.log = options.log ?? (() => {});
 		this.canvas = new CanvasManager(this.stateDir);
 	}
@@ -132,30 +133,37 @@ export class Hub implements SessionHub {
 	}
 
 	async create(request: CreateSessionRequest): Promise<SessionHandle> {
-		const cwd = expandHome(request.cwd.trim());
+		let cwd = expandHome(request.cwd.trim());
 		if (!cwd.startsWith("/")) throw new WorkspaceError("cwd must be an absolute path", "bad_request");
+		if (request.resumeSessionId && SESSION_ID.test(request.resumeSessionId)) {
+			// omp adopts an existing project's recorded cwd even for an id pasted from another project.
+			const stored = (await this.sessionStore.sessions()).find(s => s.id === request.resumeSessionId);
+			if (stored && stored.cwd !== cwd && (await stat(stored.cwd).catch(() => null))?.isDirectory()) cwd = stored.cwd;
+		}
 		const st = await stat(cwd).catch(() => null);
 		if (!st?.isDirectory()) throw new WorkspaceError(`Not a directory: ${cwd}`, "bad_request");
-		const id = request.resumeSessionId ?? randomUUID();
-		if (!SESSION_ID.test(id)) throw new WorkspaceError("Session ID must be a lowercase UUID", "bad_request");
-		if (this.sessions.has(id) || [...this.sessions.values()].some(s => s.record.ompSessionId === id)) {
-			throw new WorkspaceError(`Session ${id} is already registered`, "conflict");
+		const ompSessionId = request.resumeSessionId ?? randomUUID();
+		if (!SESSION_ID.test(ompSessionId)) throw new WorkspaceError("Session ID must be a lowercase UUID", "bad_request");
+		if ([...this.sessions.values()].some(s => !s.record.identityUnconfirmed && s.record.ompSessionId === ompSessionId)) {
+			throw new WorkspaceError(`Session ${ompSessionId} is already registered`, "conflict");
 		}
+		// A workspace URL survives a rewind; its old native ID can now be adopted independently.
+		const id = this.sessions.has(ompSessionId) ? randomUUID() : ompSessionId;
 		const now = Date.now();
 		const record: SessionRecord = {
 			id,
-			ompSessionId: id,
+			ompSessionId,
 			cwd,
 			createdAt: now,
 			lastActivityAt: now,
 			canvasToken: canvasTokenNew(),
+			launchPending: true,
 		};
-		if (request.resumeSessionId === undefined) record.launchPending = true;
 		if (request.preset !== undefined) record.preset = request.preset;
 		if (request.model !== undefined) record.model = request.model;
 		if (request.thinkingLevel !== undefined) record.thinkingLevel = request.thinkingLevel;
 		if (request.name !== undefined && request.name !== "") record.name = request.name;
-		const session = this.buildSession(record, request.resumeSessionId === undefined);
+		const session = this.buildSession(record, true);
 		this.sessions.set(id, session);
 		this.notifyChanged();
 		return session;
@@ -233,22 +241,26 @@ export class Hub implements SessionHub {
 		return response;
 	}
 
+	async resumableSessions(): Promise<OmpSessionInfo[]> {
+		const past = await this.sessionStore.list();
+		const adopted = new Set([...this.sessions.values()].filter(s => !s.record.identityUnconfirmed).map(s => s.record.ompSessionId));
+		return past.filter(s => !adopted.has(s.id));
+	}
+
 	/** Workspace sessions' cwds first, then recent terminal omp sessions' cwds. */
 	async recentCwds(): Promise<string[]> {
 		const seen = new Set<string>();
-		const cwds: string[] = [];
+		// An already full registry list doesn't need the terminal store at all.
 		const ordered = [...this.sessions.values()].sort((a, b) => b.record.lastActivityAt - a.record.lastActivityAt);
-		const fromStore = await listOmpSessions(undefined, {
-			...(this.sessionStoreRoot !== undefined ? { root: this.sessionStoreRoot } : {}),
-			probeLeases: () => Promise.resolve(new Set()),
-		}).catch(() => []);
-		for (const cwd of [...ordered.map(s => s.record.cwd), ...fromStore.map(s => s.cwd)]) {
-			if (seen.has(cwd)) continue;
-			seen.add(cwd);
-			cwds.push(cwd);
-			if (cwds.length >= RECENT_CWDS_LIMIT) break;
+		for (const { record } of ordered) {
+			seen.add(record.cwd);
+			if (seen.size === RECENT_CWDS_LIMIT) return [...seen];
 		}
-		return cwds;
+		for (const session of await this.sessionStore.sessions().catch(() => [])) {
+			seen.add(session.cwd);
+			if (seen.size === RECENT_CWDS_LIMIT) break;
+		}
+		return [...seen];
 	}
 
 	// -- lifecycle --------------------------------------------------------------

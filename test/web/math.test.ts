@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { matchDisplayMath, matchInlineMath } from "../../web/lib/math.ts";
+import { Marked } from "marked";
+import { mathExtensions } from "../../web/lib/markdown.ts";
 
 describe("matchInlineMath", () => {
 	test("accepts plain math", () => {
@@ -90,6 +92,21 @@ describe("backslash delimiters", () => {
 	test("matches \\(…\\) inline", () => {
 		const m = matchInlineMath("\\(E = mc^2\\) rest");
 		expect(m).toEqual({ raw: "\\(E = mc^2\\)", tex: "E = mc^2", display: false });
+	});
+
+	test("escaped closers stay inside the formula", () => {
+		expect(matchInlineMath(String.raw`\(a\\)b\)`)?.tex).toBe(String.raw`a\\)b`);
+		expect(matchDisplayMath(String.raw`\[a\\]b\]`)?.tex).toBe(String.raw`a\\]b`);
+	});
+
+	test("marked renders prose and multiline TeX without interpreting code as math", () => {
+		const marked = new Marked({ extensions: mathExtensions });
+		const source = ["`\\(literal\\)` and \\(x_i\\)", "\\[", "a", "", "+ b", "\\]", "```tex", "\\[x\\]", "```"].join("\n");
+		const html = marked.parse(source, { async: false });
+		expect(html.match(/class="katex"/g)).toHaveLength(2);
+		expect(html).toContain('class="katex-display"');
+		expect(html).toContain("<code>\\(literal\\)</code>");
+		expect(html).toContain("\\[x\\]");
 	});
 
 	test("\\(…\\) accepts CJK-adjacent text and spaces (explicit delimiters)", () => {

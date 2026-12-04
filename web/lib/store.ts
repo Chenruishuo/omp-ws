@@ -13,14 +13,23 @@ import type {
 	SessionSummary,
 	UiRequest,
 } from "../../src/shared/protocol.ts";
-import { WS_PATH } from "../../src/shared/protocol.ts";
+import { MAX_WS_COMMAND_BYTES, WS_PATH } from "../../src/shared/protocol.ts";
 import { applyAssistantDelta, isRecord } from "../../src/shared/messages.ts";
 import type { AssistantDeltaEvent } from "../../src/shared/protocol.ts";
 import { api } from "./api.ts";
+import { RewindPicker, RewindOutcomeUnknown } from "./rewind.ts";
 
 export type ConnState = "boot" | "login" | "connecting" | "open" | "closed";
 
 export type BoardTab = "canvas" | "files" | "git" | "viewer";
+
+type Modal = { kind: "model"; query: string } | { kind: "preset"; expectedSessionId: string | null } | { kind: "effort" } | RewindPicker | { kind: "agents"; selected?: string } | { kind: "new-session"; resumeOnly?: boolean };
+
+interface ComposerDraft {
+	text: string;
+	images: ImageContent[];
+	focusRequested: boolean;
+}
 
 export type ViewerTarget =
 	| { type: "file"; path: string; line?: number; endLine?: number }
@@ -63,6 +72,8 @@ function loadSeen(): Record<string, number> {
 interface PendingCmd {
 	resolve: (data: unknown) => void;
 	reject: (err: Error) => void;
+	timer?: number;
+	type: ClientCommand["type"];
 }
 
 export class App {
@@ -75,24 +86,19 @@ export class App {
 	sessions: SessionSummary[] = [];
 	currentId: string | null = null;
 	snapshot: SessionSnapshot | null = null;
-	snapshotFor: string | null = null;
+	/** Native owner of the last installed transcript, never overwritten by a state/summary event. */
+	transcriptSessionId: string | null = null;
 
 	boards: Record<string, BoardState> = {};
 	toasts: Toast[] = [];
-	/** Text blocks waiting to be appended to the composer ("Insert into chat"). */
-	pendingInserts: string[] = [];
-	insertSeq = 0;
+	/** Unsent input belongs to the workspace tab, including while its composer is unmounted. */
+	private drafts = new Map<string, ComposerDraft>();
 
 	sidebarCollapsed = localStorage.getItem(SIDEBAR_KEY) === "1";
 	mobilePane: "chat" | "board" = "chat";
 	splitPx = Number(localStorage.getItem(SPLIT_KEY)) || 0;
 
-	newSessionOpen = false;
-	subagentDrawer: string | null = null;
-	/** Model picker modal: null = closed; a string opens it with that initial query. */
-	modelPickerQuery: string | null = null;
-	/** Small list pickers opened by slash commands (`/modelpreset`, `/effort`). */
-	quickPick: "preset" | "effort" | null = null;
+	modal: Modal | null = null;
 	phoneSidebar = false;
 
 	private ws: WebSocket | null = null;
@@ -200,7 +206,8 @@ export class App {
 				this.pingTimer = null;
 			}
 			for (const [reqId, p] of Object.entries(this.pending)) {
-				p.reject(new Error("connection lost"));
+				clearTimeout(p.timer);
+				p.reject(p.type === "rewind" ? new RewindOutcomeUnknown("Connection lost after sending Rewind. Its outcome is unknown. Inspect the conversation after reconnecting before starting another rewind.") : new Error("connection lost"));
 				delete this.pending[reqId];
 			}
 			this.conn = "closed";
@@ -216,6 +223,9 @@ export class App {
 						this.passwordRequired = true;
 						this.conn = "login";
 						this.snapshot = null;
+						this.modal = null;
+						this.transcriptSessionId = null;
+						this.drafts.clear();
 						this.sessions = [];
 						this.touch();
 						return;
@@ -233,19 +243,26 @@ export class App {
 
 	// -- commands -------------------------------------------------------------
 
-	cmd(cmd: ClientCommand, sessionId = this.currentId): Promise<unknown> {
-		if (!sessionId) return Promise.reject(new Error("no session selected"));
-		if (this.ws?.readyState !== WebSocket.OPEN) return Promise.reject(new Error("not connected"));
+	async cmd(cmd: ClientCommand, sessionId = this.currentId): Promise<unknown> {
+		if (!sessionId) throw new Error("no session selected");
+		if (this.ws?.readyState !== WebSocket.OPEN) throw new Error("not connected");
+		if (cmd.type === "prompt" && !this.isDisplayedSession(sessionId, cmd.expectedSessionId)) {
+			throw new Error("The displayed conversation changed or is refreshing. Nothing was sent; review the transcript before sending.");
+		}
 		const reqId = Math.random().toString(36).slice(2) + Date.now().toString(36);
+		const frame = JSON.stringify({ t: "cmd", reqId, sessionId, cmd } satisfies ClientFrame);
+		// UTF-8 costs at most three bytes per UTF-16 code unit. Ordinary commands need no second encoding.
+		if (frame.length > MAX_WS_COMMAND_BYTES || (frame.length * 3 > MAX_WS_COMMAND_BYTES && new Blob([frame]).size > MAX_WS_COMMAND_BYTES)) {
+			throw new Error("Command exceeds the 64 MiB WebSocket limit; reduce attachment size.");
+		}
 		const { promise, resolve, reject } = Promise.withResolvers<unknown>();
-		this.pending[reqId] = { resolve, reject };
-		this.send({ t: "cmd", reqId, sessionId, cmd });
-		setTimeout(() => {
-			if (this.pending[reqId]) {
-				delete this.pending[reqId];
-				reject(new Error(`command ${cmd.type} timed out`));
-			}
+		this.ws.send(frame);
+		// Native before_branch hooks can legitimately wait for a human indefinitely.
+		const timer = cmd.type === "rewind" ? undefined : window.setTimeout(() => {
+			delete this.pending[reqId];
+			reject(new Error(`command ${cmd.type} timed out`));
 		}, 600_000);
+		this.pending[reqId] = { resolve, reject, timer, type: cmd.type };
 		return promise;
 	}
 
@@ -254,8 +271,9 @@ export class App {
 		this.cmd(cmd, sessionId).catch(err => this.toast("error", err instanceof Error ? err.message : String(err)));
 	}
 
-	prompt(text: string, images?: ImageContent[], mode?: "steer" | "followUp"): Promise<unknown> {
-		return this.cmd({ type: "prompt", text, ...(images?.length ? { images } : {}), ...(mode ? { mode } : {}) });
+	isDisplayedSession(workspaceId: string, nativeId: string | null | undefined): boolean {
+		return !!nativeId && this.currentId === workspaceId && this.transcriptSessionId === nativeId && this.snapshot?.summary.ompSessionId === nativeId
+			&& (!this.snapshot.state?.sessionId || this.snapshot.state.sessionId === nativeId);
 	}
 
 	// -- frames ---------------------------------------------------------------
@@ -273,11 +291,13 @@ export class App {
 				break;
 			case "sessions": {
 				this.sessions = frame.sessions;
+				for (const id of this.drafts.keys()) if (!frame.sessions.some(s => s.id === id)) this.drafts.delete(id);
 				const current = frame.sessions.find(s => s.id === this.currentId);
 				if (current && this.snapshot) this.snapshot.summary = current;
 				if (this.currentId && !current) {
 					this.send({ t: "unsubscribe", sessionId: this.currentId });
-					this.currentId = this.snapshot = this.snapshotFor = null;
+					this.currentId = this.snapshot = this.transcriptSessionId = null;
+					if (this.modal?.kind !== "new-session") this.modal = null;
 				}
 				for (const s of frame.sessions) this.checkFinished(s);
 				if (!this.currentId) {
@@ -291,7 +311,7 @@ export class App {
 			case "snapshot":
 				if (frame.sessionId === this.currentId) {
 					this.snapshot = frame.snapshot;
-					this.snapshotFor = frame.sessionId;
+					this.transcriptSessionId = frame.snapshot.summary.ompSessionId;
 					this.markSeen(frame.sessionId);
 				}
 				break;
@@ -301,8 +321,10 @@ export class App {
 			case "cmd_result": {
 				const pending = this.pending[frame.reqId];
 				if (pending) {
+					clearTimeout(pending.timer);
 					delete this.pending[frame.reqId];
 					if (frame.ok) pending.resolve(frame.data);
+					else if (pending.type === "rewind" && frame.code === "rewind_unknown") pending.reject(new RewindOutcomeUnknown(`Rewind outcome is unknown: ${frame.error}. Inspect the current conversation before starting another rewind.`));
 					else pending.reject(new Error(frame.error));
 				}
 				break;
@@ -357,7 +379,9 @@ export class App {
 			case "summary":
 				if (snap) snap.summary = event.summary;
 				break;
+			case "history":
 			case "reset":
+				this.transcriptSessionId = null;
 				this.send({ t: "subscribe", sessionId });
 				break;
 			case "notice":
@@ -452,8 +476,8 @@ export class App {
 		if (this.currentId) this.send({ t: "unsubscribe", sessionId: this.currentId });
 		this.currentId = id;
 		this.snapshot = null;
-		this.snapshotFor = null;
-		this.subagentDrawer = null;
+		this.transcriptSessionId = null;
+		if (this.modal?.kind !== "new-session") this.modal = null;
 		this.mobilePane = "chat";
 		this.phoneSidebar = false;
 		location.hash = `#/${id}`;
@@ -498,17 +522,43 @@ export class App {
 		this.touch();
 	}
 
-	insertIntoComposer(text: string): void {
-		this.pendingInserts = [...this.pendingInserts, text];
-		this.insertSeq++;
-		this.mobilePane = "chat";
+	openRewind(): void {
+		if (!this.currentId || this.modal?.kind === "rewind") return;
+		if (this.snapshot?.pendingUi.length) {
+			this.toast("warning", "Answer the pending omp request before starting a rewind.");
+			return;
+		}
+		const picker = new RewindPicker(this, this.currentId);
+		this.setModal(picker);
+		void picker.load();
+	}
+
+	setModal(modal: Modal | null): void {
+		if (modal && this.modal?.kind === "rewind" && this.modal.view.phase === "applying") {
+			this.toast("warning", "Answer the pending rewind request or close Rewind before opening another picker.");
+			return;
+		}
+		this.modal = modal;
+		if (modal) this.phoneSidebar = false;
 		this.touch();
 	}
 
-	takeInserts(): string[] {
-		const out = this.pendingInserts;
-		this.pendingInserts = [];
-		return out;
+	draftFor(id: string): ComposerDraft {
+		let draft = this.drafts.get(id);
+		if (!draft) {
+			draft = { text: "", images: [], focusRequested: false };
+			this.drafts.set(id, draft);
+		}
+		return draft;
+	}
+
+	insertIntoComposer(text: string): void {
+		if (!this.currentId) return;
+		const draft = this.draftFor(this.currentId);
+		draft.text = `${draft.text ? `${draft.text}\n` : ""}${text}\n`;
+		draft.focusRequested = true;
+		this.mobilePane = "chat";
+		this.touch();
 	}
 
 	// -- unread / notifications ------------------------------------------------
