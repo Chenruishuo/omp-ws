@@ -2,7 +2,7 @@
 // replays a scripted session (streaming text, tool calls, a pending form, a
 // canvas) and fake /api/fs + /api/git. No omp, no network beyond localhost.
 //   bun test/fixtures/web-mock.ts [port]
-// OMP_WS_MOCK_EDIT=normal|empty|error|cancel|extension|hook|external-hook|committed|unidentified|disconnect.
+// OMP_WS_MOCK_EDIT=normal|empty|error|cancel|extension|hook|external-hook|committed|disconnect.
 // OMP_WS_MOCK_EDIT_DELAY_MS delays replies for navigation/race tests. A fresh socket starts fresh.
 import { join } from "node:path";
 import type { ServerWebSocket } from "bun";
@@ -106,6 +106,7 @@ function summary(status: SessionSummary["status"], pendingUi = 0): SessionSummar
 	return {
 		id: "sess-demo",
 		ompSessionId: "sess-demo",
+		historyToken: "initial-history",
 		title: "fix ranking hot path",
 		cwd: CWD,
 		status,
@@ -256,7 +257,7 @@ type SocketData = {
 	scripted?: boolean;
 	sessions?: Map<string, SessionSnapshot>;
 	hook?: { id: string; sessionId: string; resolve: (ok: boolean) => void };
-	reload?: Map<string, { messages: DisplayMessage[]; sessionId: string }>;
+	reload?: Map<string, DisplayMessage[]>;
 };
 type WS = ServerWebSocket<SocketData>;
 
@@ -513,20 +514,20 @@ const server = Bun.serve<SocketData, never>({
 				switch (cmd.type) {
 					case "edit_message": {
 						const source = fixture?.messages.find(m => m.index === cmd.index && m.editKey === cmd.editKey);
-						if (fixture?.summary.ompSessionId !== cmd.sourceSessionId || source?.message.role !== "user") return fail("This message is no longer available.");
+						if (!fixture || fixture.summary.ompSessionId !== cmd.sourceSessionId || fixture.summary.historyToken !== cmd.sourceHistoryToken || source?.message.role !== "user") return fail("This message is no longer available.");
 						const content = source.message.content;
 						return ok({ entryId: `entry-${source.index}`, text: messageText(source.message), images: Array.isArray(content) ? content.filter(b => b.type === "image") : [] });
 					}
 					case "resend_message": {
 						if (editDelay) await sleep(editDelay);
-						if (!fixture || editCase === "error" || fixture.summary.ompSessionId !== cmd.sourceSessionId) return fail("Edit refused: stale conversation or target.");
+						if (!fixture || editCase === "error" || fixture.summary.ompSessionId !== cmd.sourceSessionId || fixture.summary.historyToken !== cmd.sourceHistoryToken) return fail("Edit refused: stale conversation or path.");
 						if (editCase === "cancel") return ok({ status: "cancelled" });
 						const index = fixture.messages.findIndex(m => `entry-${m.index}` === cmd.entryId);
 						const target = fixture.messages[index]?.message;
 						if (!target) return fail("Target is no longer in the active transcript.");
 						if (target.role !== "user" || !fixture.messages[index]?.editKey) return fail("Not an editable user message.");
 						if (editCase === "hook" || editCase === "external-hook") {
-							if (ws.data.hook) return fail("A branch hook is already waiting.");
+							if (ws.data.hook) return fail("A tree hook is already waiting.");
 							const { promise, resolve } = Promise.withResolvers<boolean>();
 							const id = crypto.randomUUID();
 							ws.data.hook = { id, sessionId: frame.sessionId, resolve };
@@ -544,23 +545,18 @@ const server = Bun.serve<SocketData, never>({
 							clearTimeout(timer);
 							if (!accepted) return ok({ status: "cancelled" });
 						}
-						const sessionId = crypto.randomUUID();
 						const messages = fixture.messages.slice(0, index);
 						const images = Array.isArray(target.content) ? target.content.filter((b): b is ImageContent => b.type === "image") : [];
-						const historyError = editCase === "committed" || editCase === "unidentified" ? "Fixture history read interrupted" : undefined;
-						if (historyError) (ws.data.reload ??= new Map()).set(frame.sessionId, { messages, sessionId });
+						const historyError = editCase === "committed" ? "Fixture history read interrupted" : undefined;
+						if (historyError) (ws.data.reload ??= new Map()).set(frame.sessionId, messages);
 						if (!historyError) {
 							messages.push({ index, editKey: crypto.randomUUID(), message: { role: "user", content: [{ type: "text", text: cmd.text }, ...images] } });
 							messages.push({ index: index + 1, message: { role: "assistant", content: [{ type: "text", text: `Reply to: ${cmd.text}` }] } });
 						}
 						fixture.messages = historyError ? [] : messages;
 						if (historyError) fixture.summary.historyRecovery = "reload";
-						if (editCase !== "unidentified") {
-							fixture.state = { ...fixture.state!, sessionId };
-							fixture.summary = { ...fixture.summary, ompSessionId: sessionId };
-							sendFrame(ws, { t: "event", sessionId: frame.sessionId, event: { kind: "state", state: fixture.state } });
-							sendFrame(ws, { t: "event", sessionId: frame.sessionId, event: { kind: "summary", summary: fixture.summary } });
-						}
+						fixture.summary.historyToken = crypto.randomUUID();
+						sendFrame(ws, { t: "event", sessionId: frame.sessionId, event: { kind: "summary", summary: fixture.summary } });
 						sendFrame(ws, { t: "event", sessionId: frame.sessionId, event: { kind: "reset" } });
 						if (editCase === "disconnect") { ws.close(1011, "fixture lost edit reply"); return; }
 						return ok(historyError ? { status: "not_sent", reason: historyError } : { status: "sent" });
@@ -569,11 +565,8 @@ const server = Bun.serve<SocketData, never>({
 						const reload = ws.data.reload?.get(frame.sessionId);
 						if (!fixture || !reload) return fail("No pending fixture history reload.");
 						ws.data.reload?.delete(frame.sessionId);
-						fixture.messages = reload.messages;
-						fixture.state = { ...fixture.state!, sessionId: reload.sessionId };
-						fixture.summary = { ...fixture.summary, ompSessionId: reload.sessionId };
+						fixture.messages = reload;
 						delete fixture.summary.historyRecovery;
-						sendFrame(ws, { t: "event", sessionId: frame.sessionId, event: { kind: "state", state: fixture.state } });
 						sendFrame(ws, { t: "event", sessionId: frame.sessionId, event: { kind: "summary", summary: fixture.summary } });
 						sendFrame(ws, { t: "event", sessionId: frame.sessionId, event: { kind: "history" } });
 						return ok();
@@ -592,7 +585,7 @@ const server = Bun.serve<SocketData, never>({
 					case "ui_response":
 						if (fixture) {
 							const hook = ws.data.hook;
-							if (!hook || hook.sessionId !== frame.sessionId || cmd.response.id !== hook.id) return fail("No such pending branch hook.");
+							if (!hook || hook.sessionId !== frame.sessionId || cmd.response.id !== hook.id) return fail("No such pending tree hook.");
 							delete ws.data.hook;
 							fixture.pendingUi = [];
 							sendFrame(ws, { t: "event", sessionId: frame.sessionId, event: { kind: "ui_pending", pendingUi: [] } });
@@ -607,7 +600,7 @@ const server = Bun.serve<SocketData, never>({
 						sendEvent(ws, { kind: "notice", level: "info", message: "Form answered — deploy continues." });
 						return;
 					case "prompt": {
-						if (cmd.expectedSessionId !== (fixture?.summary.ompSessionId ?? frame.sessionId)) return fail("Expected the displayed native session ID; nothing was sent.");
+						if (cmd.expectedSessionId !== (fixture?.summary.ompSessionId ?? frame.sessionId) || cmd.expectedHistoryToken !== (fixture?.summary.historyToken ?? "initial-history")) return fail("Expected the displayed native session and history path; nothing was sent.");
 						ok();
 						if (fixture) {
 							const message: DisplayMessage = { index: fixture.messages.length, editKey: crypto.randomUUID(), message: { role: "user", content: cmd.images?.length ? [{ type: "text", text: cmd.text }, ...cmd.images] : cmd.text } };

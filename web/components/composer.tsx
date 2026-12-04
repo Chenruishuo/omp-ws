@@ -1,7 +1,7 @@
 // Composer: autosize, Enter/Shift+Enter, steer vs queue, Esc abort+restore,
 // image paste/drag, slash completion, queue chips.
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
-import type { ImageContent, SessionSnapshot, SlashCommandInfo } from "../../src/shared/protocol.ts";
+import type { ClientCommand, ImageContent, SessionSnapshot, SlashCommandInfo } from "../../src/shared/protocol.ts";
 import { isRecord } from "../../src/shared/messages.ts";
 import { useApp } from "../lib/hooks.ts";
 import { app } from "../lib/store.ts";
@@ -48,7 +48,7 @@ function readImageFile(file: File): Promise<ImageContent | null> {
 export function Composer({ snapshot }: { snapshot: SessionSnapshot }) {
 	const state = useApp();
 	const draft = state.draftFor(snapshot.summary.id);
-	const expectedSessionId = state.transcriptSessionId;
+	const history = state.historyOf(snapshot);
 	const { text, images } = draft;
 	const [, redraw] = useState(0);
 	const [queueMode, setQueueMode] = useState(false);
@@ -100,7 +100,7 @@ export function Composer({ snapshot }: { snapshot: SessionSnapshot }) {
 	};
 
 	/** Slash commands that open a picker in the omp TUI get the workspace's picker instead. */
-	const interceptUiCommand = (body: string): "consume" | "keep" | false => {
+	const interceptUiCommand = (body: string, expectedSessionId: string, expectedHistoryToken: string): "consume" | "keep" | false => {
 		const match = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(body);
 		if (!match) return false;
 		const name = match[1]!.toLowerCase();
@@ -121,7 +121,7 @@ export function Composer({ snapshot }: { snapshot: SessionSnapshot }) {
 			return "consume";
 		}
 		if (name === "modelpreset" && (rest === "" || rest === "switch")) {
-			app.setModal({ kind: "preset", expectedSessionId });
+			app.setModal({ kind: "preset", expectedSessionId, expectedHistoryToken });
 			return "consume";
 		}
 		if ((name === "effort" || name === "thinking") && rest === "") {
@@ -132,30 +132,36 @@ export function Composer({ snapshot }: { snapshot: SessionSnapshot }) {
 	};
 
 	const send = (modeOverride?: "steer" | "followUp") => {
-		if (snapshot.summary.id !== app.currentId) return;
+		if (snapshot.summary.id !== app.currentId || text !== draft.text || images !== draft.images) return;
 		const body = text.trim();
 		if (!body && images.length === 0) return;
-		const action = interceptUiCommand(body);
-		if (action) {
-			if (action === "consume") editDraft({ text: "" });
+		if (!history || app.historyOf(snapshot) !== history) {
+			app.toast("warning", "Wait for the current conversation to load. Nothing was sent.");
 			return;
 		}
-		if (!expectedSessionId || !app.isDisplayedSession(snapshot.summary.id, expectedSessionId)) {
-			app.toast("warning", "Wait for the current conversation to load. Nothing was sent.");
+		const { sessionId: expectedSessionId, token: expectedHistoryToken } = history;
+		const action = interceptUiCommand(body, expectedSessionId, expectedHistoryToken);
+		if (action) {
+			if (action === "consume") editDraft({ text: "" });
 			return;
 		}
 		app.ensureNotificationPermission();
 		const mode = running ? (modeOverride ?? (queueMode ? "followUp" : "steer")) : undefined;
 		editDraft({ text: "", images: [] });
-		app.cmd({ type: "prompt", expectedSessionId, text: body, ...(images.length ? { images } : {}), ...(mode ? { mode } : {}) }, snapshot.summary.id).catch(err => {
+		app.cmd({ type: "prompt", expectedSessionId, expectedHistoryToken, text: body, ...(images.length ? { images } : {}), ...(mode ? { mode } : {}) }, history.workspaceId).catch(err => {
 			app.toast("error", err instanceof Error ? err.message : String(err));
-			editDraft({ text: [body, draft.text].filter(Boolean).join("\n"), ...(images.length ? { images: [...images, ...draft.images] } : {}) });
+			editDraft({ text: [text, draft.text].filter(Boolean).join("\n"), ...(images.length ? { images: [...images, ...draft.images] } : {}) });
 		});
 	};
 
+	const changeQueue = (cmd: Extract<ClientCommand, { type: "remove_queued" | "promote_queued" }>) => {
+		if (history && app.historyOf(snapshot) === history) app.run(cmd, history.workspaceId);
+	};
+
 	const abortRestore = () => {
+		if (!history || app.historyOf(snapshot) !== history) return;
 		app
-			.cmd({ type: "abort_and_restore_queue" })
+			.cmd({ type: "abort_and_restore_queue" }, history.workspaceId)
 			.then(data => {
 				if (!isRecord(data)) return;
 				const restored = data as RestoredQueue;
@@ -240,7 +246,7 @@ export function Composer({ snapshot }: { snapshot: SessionSnapshot }) {
 					{queue.steering.map((entry, i) => (
 						<span key={`s${i}`} class="chip chip-steer" title="steering">
 							<span class="chip-text">{entry}</span>
-							<button title="Remove" onClick={() => app.run({ type: "remove_queued", text: entry, queue: "steering" })}>
+							<button title="Remove" disabled={!history} onClick={() => changeQueue({ type: "remove_queued", text: entry, queue: "steering" })}>
 								×
 							</button>
 						</span>
@@ -248,10 +254,10 @@ export function Composer({ snapshot }: { snapshot: SessionSnapshot }) {
 					{queue.followUp.map((entry, i) => (
 						<span key={`f${i}`} class="chip chip-queue" title="follow-up">
 							<span class="chip-text">{entry}</span>
-							<button title="Send now (promote)" onClick={() => app.run({ type: "promote_queued", text: entry })}>
+							<button title="Send now (promote)" disabled={!history} onClick={() => changeQueue({ type: "promote_queued", text: entry })}>
 								↑
 							</button>
-							<button title="Remove" onClick={() => app.run({ type: "remove_queued", text: entry, queue: "followUp" })}>
+							<button title="Remove" disabled={!history} onClick={() => changeQueue({ type: "remove_queued", text: entry, queue: "followUp" })}>
 								×
 							</button>
 						</span>
@@ -301,7 +307,7 @@ export function Composer({ snapshot }: { snapshot: SessionSnapshot }) {
 						</button>
 					)}
 					{running ? (
-						<button class="btn-stop" title="Abort (Esc restores queued input)" onClick={() => app.run({ type: "abort" })}>
+						<button class="btn-stop" title="Abort (Esc restores queued input)" onClick={() => app.currentId === snapshot.summary.id && app.run({ type: "abort" }, snapshot.summary.id)}>
 							■ stop
 						</button>
 					) : (

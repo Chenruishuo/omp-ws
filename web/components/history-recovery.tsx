@@ -5,12 +5,12 @@ import { app } from "../lib/store.ts";
 // A reload may outlive its editor or chat pane; those mounts must not dispatch it twice.
 const pending = new Set<string>();
 
-/** Read-only recovery after an edit; neither action repeats the branch or send. */
+/** Read-only recovery; never navigate or submit the edit again. */
 export function HistoryRecovery({ id, mode }: { id: string; mode: NonNullable<SessionSummary["historyRecovery"]> }) {
 	const [result, setResult] = useState<"done" | { error: string } | null>(null);
 	if (mode === "resume") {
 		return <div class="history-recovery">
-			<span role="status">The live session is unavailable. Choose the saved conversation to resume in a separate workspace session.</span>
+			<span role="status">An older version lost track of this workspace’s native session. Choose the saved conversation to recover it.</span>
 			<button type="button" class="btn-ghost" onClick={() => app.setModal({ kind: "new-session", resumeOnly: true })}>Resume session…</button>
 		</div>;
 	}
@@ -30,7 +30,7 @@ export function HistoryRecovery({ id, mode }: { id: string; mode: NonNullable<Se
 		}
 	};
 	return <div class="history-recovery">
-		<span role="status">Reload the conversation history to check the edit. This does not send a message.</span>
+		<span role="status">Inspect the active path in this same conversation. Reloading history does not navigate or send a message.</span>
 		<button type="button" class="btn-ghost reload-history" disabled={pending.has(id) || app.conn !== "open"} onClick={() => void reload()}>
 			{pending.has(id) ? "Reloading history…" : "Reload history"}
 		</button>

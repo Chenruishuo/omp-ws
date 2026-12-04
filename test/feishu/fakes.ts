@@ -10,6 +10,7 @@ export function makeSummary(id: string, overrides: Partial<SessionSummary> = {})
 	return {
 		id,
 		ompSessionId: id,
+		historyToken: `${id}-initial`,
 		title: `session ${id}`,
 		cwd: "/tmp",
 		status: "idle",

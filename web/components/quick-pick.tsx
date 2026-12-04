@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { PresetsResponse, SessionSnapshot } from "../../src/shared/protocol.ts";
 import { api } from "../lib/api.ts";
-import { app } from "../lib/store.ts";
+import { app, type QuickChoice } from "../lib/store.ts";
 
 interface Row {
 	key: string;
@@ -11,7 +11,8 @@ interface Row {
 	detail?: string;
 }
 
-export function QuickPick({ kind, expectedSessionId, snapshot, onClose }: { kind: "preset" | "effort"; expectedSessionId: string | null; snapshot: SessionSnapshot; onClose: () => void }) {
+export function QuickPick({ choice, snapshot, onClose }: { choice: QuickChoice; snapshot: SessionSnapshot; onClose: () => void }) {
+	const { kind } = choice;
 	const [presets, setPresets] = useState<Row[] | null>(null);
 	const [error, setError] = useState("");
 	const dialog = useRef<HTMLDivElement>(null);
@@ -39,9 +40,10 @@ export function QuickPick({ kind, expectedSessionId, snapshot, onClose }: { kind
 	}, [onClose]);
 
 	const pick = (row: Row) => {
+		if (app.modal !== choice) return;
 		if (kind === "preset") {
 			// omp owns preset semantics; drive it with its own slash command.
-			app.run({ type: "prompt", expectedSessionId: expectedSessionId ?? undefined, text: `/modelpreset switch ${row.key}` }, snapshot.summary.id);
+			app.run({ type: "prompt", expectedSessionId: choice.expectedSessionId, expectedHistoryToken: choice.expectedHistoryToken, text: `/modelpreset switch ${row.key}` }, snapshot.summary.id);
 		} else {
 			app.run({ type: "set_thinking", level: row.key }, snapshot.summary.id);
 		}

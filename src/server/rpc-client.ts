@@ -276,7 +276,7 @@ export class OmpRpcClient {
 		return ready;
 	}
 
-	/** Serialize and size-check without writing, e.g. before an irreversible native branch. */
+	/** Serialize and size-check without writing, e.g. before moving the native leaf for an edit. */
 	prepareRequest(command: JsonRecord): PreparedRequest {
 		const id = `c${++this.seq}`;
 		return { id, type: String(command.type), line: this.encodeFrame({ ...command, id }) };

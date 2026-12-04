@@ -20,7 +20,11 @@
 // get_messages_page with session_busy), FAKE_ECHO_COMMANDS=1 (emit a
 // fake_received frame for prompt/steer/follow_up/abort commands).
 
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
 type Json = Record<string, unknown>;
+type Entry = Json & { id: string; parentId: string | null };
 
 const argv = process.argv.slice(2);
 let sessionId = "fake-session";
@@ -43,10 +47,13 @@ let stateReads = 0;
 let treeReads = 0;
 let releaseEntries: (() => void) | undefined;
 let heldTicket: unknown;
-let hookContext: Json[] | undefined;
+let delayHistory = false;
+let releaseHistory: (() => void) | undefined;
 
-const messages: Json[] = process.env.FAKE_HISTORY_JSON ? JSON.parse(process.env.FAKE_HISTORY_JSON) : [];
-const beforeClear: Json[] = [];
+let messages: Json[] = process.env.FAKE_HISTORY_JSON ? JSON.parse(process.env.FAKE_HISTORY_JSON) : [];
+const entries = new Map<string, Entry>();
+let leafId: string | null = null;
+const treeFile = process.env.FAKE_PERSIST_TREE ? join(process.cwd(), `${sessionId}.fake-tree.json`) : undefined;
 const historyCount = Number(process.env.FAKE_HISTORY_COUNT ?? 0);
 for (let i = 0; i < historyCount; i++) {
 	const even = i % 2 === 0;
@@ -57,17 +64,57 @@ for (let i = 0; i < historyCount; i++) {
 	);
 }
 
-function durableHistory(): Json[] {
-	const entries = [...beforeClear];
-	for (const message of messages) {
-		const id = `e${entries.length + 1}`;
-		const parentId = entries.at(-1)?.id ?? null;
-		if (message.role === "custom") {
-			const { role: _, ...custom } = message;
-			entries.push({ ...custom, type: "custom_message", id, parentId, timestamp: new Date(Number(message.timestamp)).toISOString() });
-		} else entries.push({ type: "message", id, parentId, message });
+function appendEntry(fields: Json): string {
+	const id = `e${entries.size + 1}`;
+	entries.set(id, { ...fields, id, parentId: leafId });
+	leafId = id;
+	return id;
+}
+
+function saveMessage(message: Json): string {
+	if (message.role !== "custom") return appendEntry({ type: "message", message });
+	const { role: _, ...custom } = message;
+	return appendEntry({ ...custom, type: "custom_message", timestamp: new Date(Number(message.timestamp)).toISOString() });
+}
+
+function branchMessages(): Json[] {
+	const result: Json[] = [];
+	let compaction: Entry | undefined;
+	for (let id: string | null = leafId; id !== null;) {
+		const entry: Entry = entries.get(id)!;
+		if (entry.type === "reset_boundary") break;
+		if (entry.type === "compaction" && !compaction) compaction = entry;
+		if (entry.type === "message") {
+			const message = entry.message as Json;
+			if (!(message.role === "assistant" && message.stopReason === "error" && Array.isArray(message.content) && !message.content.length)) result.push(message);
+		}
+		if (entry.type === "custom_message") {
+			const { type: _, id: _id, parentId: _parentId, ...custom } = entry;
+			result.push({ ...custom, role: "custom", timestamp: Date.parse(String(entry.timestamp)) });
+		}
+		if (entry.id === compaction?.firstKeptEntryId) break;
+		id = entry.parentId;
 	}
-	return entries;
+	if (compaction) result.push({ role: "compactionSummary", summary: compaction.summary });
+	return result.reverse();
+}
+
+function persistTree(): void {
+	if (treeFile) writeFileSync(treeFile, JSON.stringify({ sessionId, entries: [...entries.values()], leafId }));
+}
+
+if (treeFile && existsSync(treeFile)) {
+	const saved = JSON.parse(readFileSync(treeFile, "utf8")) as { entries: Entry[]; leafId: string | null };
+	for (const entry of saved.entries) entries.set(entry.id, entry);
+	leafId = saved.leafId;
+	messages = branchMessages();
+} else {
+	for (const message of messages) saveMessage(message);
+	if (process.env.FAKE_FIRST_KEPT) {
+		appendEntry({ type: "compaction", firstKeptEntryId: process.env.FAKE_FIRST_KEPT, summary: "Earlier conversation" });
+		messages = branchMessages();
+	}
+	persistTree();
 }
 
 const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
@@ -114,7 +161,7 @@ function stateData(): Json {
 		isSettled: !streaming,
 		hasPendingAsyncWork: false,
 		sessionId,
-		sessionFile: `/tmp/fake-omp/${sessionId}.jsonl`,
+		sessionFile: treeFile ?? `/tmp/fake-omp/${sessionId}.jsonl`,
 		...(sessionName !== undefined ? { sessionName } : {}),
 		messageCount: messages.length,
 		queuedMessages: { steering: [], followUp: [] },
@@ -138,7 +185,9 @@ let hostSeq = 0;
 function commitMessage(message: Json): void {
 	const messageId = `m${++msgSeq}`;
 	out({ type: "message_start", message, messageId });
-	out({ type: "message_end", message, messageId, ...(process.env.FAKE_LIVE_ENTRY_ID ? { entryId: `e${beforeClear.length + messages.length + 1}` } : {}) });
+	const entryId = saveMessage(message);
+	persistTree();
+	out({ type: "message_end", message, messageId, ...(process.env.FAKE_LIVE_ENTRY_ID ? { entryId } : {}) });
 	messages.push(message);
 }
 
@@ -168,6 +217,8 @@ async function streamAssistantText(text: string): Promise<string> {
 		assistantMessageEvent: { type: "text_end", contentIndex: 0, content: text, block: { type: "text", text } },
 	});
 	const full: Json = { role: "assistant", content: [{ type: "text", text }], stopReason: "stop", timestamp: Date.now() };
+	saveMessage(full);
+	persistTree();
 	out({ type: "message_end", message: full, messageId });
 	messages.push(full);
 	return messageId;
@@ -262,8 +313,8 @@ function handleCommand(cmd: Json): void {
 		}
 		case "clear_context": {
 			const droppedCount = messages.length;
-			const entries = durableHistory();
-			beforeClear.push(...entries.slice(beforeClear.length), { type: "reset_boundary", id: `r${entries.length + 1}`, parentId: entries.at(-1)?.id ?? null });
+			appendEntry({ type: "reset_boundary" });
+			persistTree();
 			messages.length = 0;
 			respond(cmd, { droppedCount });
 			return;
@@ -276,6 +327,7 @@ function handleCommand(cmd: Json): void {
 			respond(cmd, { commands: [
 				{ name: "model", aliases: ["models"], source: "builtin", description: "Switch model" },
 				{ name: "branch:custom", source: "extension" }, { name: "skill:review", source: "skill" },
+				{ name: "local-tree", source: "extension" },
 				...(process.env.FAKE_REGISTERED_REWIND ? [{ name: "rewind", aliases: ["branch"], source: "extension" }] : []),
 			] });
 			return;
@@ -283,42 +335,61 @@ function handleCommand(cmd: Json): void {
 			respond(cmd, { subagents: [] });
 			return;
 		case "get_entries": {
-			const entries = durableHistory();
-			let leafId = entries.at(-1)?.id ?? null;
-			entries.push({ type: "message", id: "sibling", parentId: null, message: { role: "assistant", content: "inactive" } });
-			if (++treeReads > 1 && process.env.FAKE_MOVE_LEAF) {
-				if (process.env.FAKE_MOVE_LEAF === "reset") entries.push({ type: "reset_boundary", id: "reset", parentId: leafId });
-				leafId = process.env.FAKE_MOVE_LEAF;
+			if (++treeReads === 2 && process.env.FAKE_MOVE_LEAF) {
+				if (process.env.FAKE_MOVE_LEAF === "reset") appendEntry({ type: "reset_boundary" });
+				else {
+					leafId = process.env.FAKE_MOVE_LEAF === "shared" ? "e1" : null;
+					saveMessage({ role: "assistant", content: "another path" });
+				}
+				messages = branchMessages();
 			}
+			const data = { entries: [...entries.values()], leafId };
 			if (process.env.FAKE_ENTRIES_GATE) {
-				releaseEntries = () => respond(cmd, { entries, leafId });
+				releaseEntries = () => respond(cmd, data);
 				out({ type: "fake_entries_waiting" });
-			} else respond(cmd, { entries, leafId });
+			} else respond(cmd, data);
 			return;
 		}
-		case "branch": {
-			const index = messages.findIndex((_, i) => `e${beforeClear.length + i + 1}` === cmd.entryId);
-			const selected = messages[index];
+		case "navigate_tree": {
+			if (cmd.summarize !== false) { respondError(cmd, "Edit must select No summary"); return; }
+			const target = entries.get(String(cmd.entryId));
+			if (!target) { respondError(cmd, "Entry not found", "entry_not_found"); return; }
+			if (process.env.FAKE_TREE_BUSY) { respondError(cmd, "Native maintenance running", "session_busy"); return; }
+			if (target.id === leafId && target.type === "custom_message") { respond(cmd, { cancelled: false }); return; }
+			const selected: Json = target.type === "custom_message" ? { ...target, role: "custom" } : target.message as Json;
 			if (!selected || (selected.role !== "user" && selected.role !== "custom")) {
 				respondError(cmd, "Invalid target"); return;
 			}
 			const finish = (answer?: Json) => {
 				if (answer && !answer.confirmed) { respond(cmd, { cancelled: true }); return; }
-				if (process.env.FAKE_BRANCH_CONTEXT === "unchanged") hookContext = [...messages];
-				if (process.env.FAKE_BRANCH_CONTEXT === "retained_suffix") hookContext = [...messages.slice(0, index), ...messages.slice(index + 1)];
-				if (process.env.FAKE_BRANCH_CONTEXT === "new_notice") hookContext = [...messages.slice(0, index), { role: "custom", content: "Independent branch notice", timestamp: Date.now() }];
-				messages.length = index;
-				sessionId = crypto.randomUUID();
-				if (process.env.FAKE_BRANCH_DISCONNECT) process.exit(3);
-				if (process.env.FAKE_AFTER_BRANCH_FAIL === "branch") { respondError(cmd, "Post-switch branch hook failed"); return; }
-				failNextRead = process.env.FAKE_AFTER_BRANCH_FAIL;
-				const text = (selected.details as Json | undefined)?.prompt ?? (Array.isArray(selected.content) ? selected.content.filter(b => b.type === "text").map(b => b.text).join("") : selected.content);
-				respond(cmd, { cancelled: false, text });
+				const old = messages;
+				leafId = target.parentId;
+				messages = branchMessages();
+				switch (process.env.FAKE_TREE_CONTEXT) {
+					case "abandoned_summary": messages = old.slice(0, 1); break;
+					case "unchanged": messages = old; break;
+					case "retained_suffix": messages.push(...old.slice(messages.length + 1)); break;
+					case "missing_prefix": messages.shift(); break;
+					case "wrong_leaf": leafId = target.id; break; // correct live prefix, wrong durable location
+					case "new_notice": {
+						const notice = { role: "custom", content: "Independent tree notice", timestamp: Date.now() };
+						saveMessage(notice);
+						messages.push(notice);
+						persistTree();
+						break;
+					}
+				}
+				// A bare native leaf move is in memory until a new entry is appended.
+				if (process.env.FAKE_TREE_DISCONNECT) process.exit(3);
+				if (process.env.FAKE_AFTER_TREE_FAIL === "navigate_tree") { respondError(cmd, "Post-move tree hook failed"); return; }
+				failNextRead = process.env.FAKE_AFTER_TREE_FAIL;
+				const editorText = (selected.details as Json | undefined)?.prompt ?? (Array.isArray(selected.content) ? selected.content.filter(b => b.type === "text").map(b => b.text).join("") : selected.content);
+				respond(cmd, { cancelled: false, editorText });
 			};
-			if (process.env.FAKE_BRANCH_CONFIRM) {
+			if (process.env.FAKE_TREE_CONFIRM) {
 				const id = `ui_${++uiSeq}`;
 				pendingUiWaits.set(id, finish);
-				out({ type: "extension_ui_request", id, method: "confirm", title: "Branch?", message: "Allow the transition?" });
+				out({ type: "extension_ui_request", id, method: "confirm", title: "Navigate tree?", message: "Allow the transition?" });
 			} else finish();
 			return;
 		}
@@ -329,15 +400,18 @@ function handleCommand(cmd: Json): void {
 			}
 			const limit = typeof cmd.limit === "number" ? cmd.limit : 100;
 			const offset = typeof cmd.cursor === "string" ? Number(cmd.cursor) : 0;
-			const live = hookContext ?? messages;
-			const page = live.slice(offset, offset + limit);
-			const data: Json = { messages: page, totalMessages: live.length };
-			if (offset + limit < live.length) data.nextCursor = String(offset + limit);
-			respond(cmd, data);
+			const page = messages.slice(offset, offset + limit);
+			const data: Json = { messages: page, totalMessages: messages.length };
+			if (offset + limit < messages.length) data.nextCursor = String(offset + limit);
+			if (delayHistory) {
+				delayHistory = false;
+				releaseHistory = () => respond(cmd, data);
+				out({ type: "fake_history_waiting" });
+			} else respond(cmd, data);
 			return;
 		}
 		case "get_messages":
-			respond(cmd, { messages: hookContext ?? messages });
+			respond(cmd, { messages });
 			return;
 		case "set_session_name":
 			sessionName = typeof cmd.name === "string" ? cmd.name : sessionName;
@@ -359,6 +433,8 @@ function handleCommand(cmd: Json): void {
 			if (heldTicket) { out({ type: "prompt_result", id: heldTicket, agentInvoked: false, status: "aborted" }); heldTicket = undefined; }
 			releaseEntries?.();
 			releaseEntries = undefined;
+			releaseHistory?.();
+			releaseHistory = undefined;
 			if (ECHO_COMMANDS) out({ type: "fake_received", command: cmd });
 			respond(cmd, {});
 			return;
@@ -378,6 +454,35 @@ function handleCommand(cmd: Json): void {
 			if (text === "CRASH") process.exit(3);
 			if (text === "NEVER") return; // never answered: timeout tests
 			if (ECHO_COMMANDS) out({ type: "fake_received", sessionId, command: cmd });
+			if (text === "LOSE_ADMISSION") {
+				commitMessage({ role: "user", content: text, timestamp: Date.now() });
+				process.exit(3);
+			}
+			if (text === "DELAY_HISTORY_RELOAD") {
+				delayHistory = true;
+				respond(cmd, { agentInvoked: false });
+				return;
+			}
+			if (text === "/local-tree") {
+				respond(cmd, {});
+				leafId = null;
+				messages = [];
+				delayHistory = true;
+				pendingUiWaits.set("local-command", () => out({ type: "prompt_result", id: cmd.id, agentInvoked: false, status: "completed" }));
+				out({ type: "extension_ui_request", id: "local-command", method: "confirm", title: "Local hook" });
+				return;
+			}
+			if (text === "/local-tree reject") { respondError(cmd, "Native command refused"); return; }
+			if (text === "/local-tree forward") {
+				leafId = [...entries.keys()].at(-1) ?? null;
+				messages = branchMessages();
+				respond(cmd, { agentInvoked: false });
+				return;
+			}
+			if (/^\/(models?:|branch:custom |rewind |branch )/.test(text)) {
+				respond(cmd, { agentInvoked: false });
+				return;
+			}
 			if (text === "GATE_INPUT") {
 				pendingUiWaits.set("admission", () => {
 					respond(cmd, {});

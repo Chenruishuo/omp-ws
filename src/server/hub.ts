@@ -61,7 +61,7 @@ function parseSessionRecord(value: unknown): SessionRecord | null {
 	if (typeof value.name === "string") record.name = value.name;
 	if (value.launchPending === true) record.launchPending = true;
 	if (value.identityUnconfirmed === true) record.identityUnconfirmed = true;
-	if (value.branchHistoryPending === true) record.branchHistoryPending = true;
+	if (value.historyPending === true || value.branchHistoryPending === true) record.historyPending = true;
 	if (typeof value.lastAssistantAt === "number") record.lastAssistantAt = value.lastAssistantAt;
 	if (isRecord(value.canvas) && typeof value.canvas.version === "number") {
 		record.canvas = {
@@ -148,7 +148,7 @@ export class Hub implements SessionHub {
 		if ([...this.sessions.values()].some(s => !s.record.identityUnconfirmed && s.record.ompSessionId === ompSessionId)) {
 			throw new WorkspaceError(`Session ${ompSessionId} is already registered`, "conflict");
 		}
-		// A workspace URL follows the new native branch; its source can now be adopted independently.
+		// Legacy registrations and native session switches can leave an unrelated workspace at this URL.
 		const id = this.sessions.has(ompSessionId) ? randomUUID() : ompSessionId;
 		const now = Date.now();
 		const record: SessionRecord = {

@@ -18,12 +18,14 @@ import { applyAssistantDelta, isRecord } from "../../src/shared/messages.ts";
 import type { AssistantDeltaEvent } from "../../src/shared/protocol.ts";
 import { api } from "./api.ts";
 import { EditOutcomeUnknown, MessageEdit } from "./message-edit.ts";
+import { DisplayedHistory } from "./displayed-history.ts";
 
 export type ConnState = "boot" | "login" | "connecting" | "open" | "closed";
 
 export type BoardTab = "canvas" | "files" | "git" | "viewer";
 
-type Modal = { kind: "model"; query: string } | { kind: "preset"; expectedSessionId: string | null } | { kind: "effort" } | { kind: "agents"; selected?: string } | { kind: "new-session"; resumeOnly?: boolean };
+export type QuickChoice = { kind: "preset"; expectedSessionId: string; expectedHistoryToken: string } | { kind: "effort" };
+type Modal = QuickChoice | { kind: "model"; query: string } | { kind: "agents"; selected?: string } | { kind: "new-session"; resumeOnly?: boolean };
 
 interface ComposerDraft {
 	text: string;
@@ -86,8 +88,7 @@ export class App {
 	sessions: SessionSummary[] = [];
 	currentId: string | null = null;
 	snapshot: SessionSnapshot | null = null;
-	/** Native owner of the last installed transcript, never overwritten by a state/summary event. */
-	transcriptSessionId: string | null = null;
+	private transcript: DisplayedHistory | null = null;
 
 	boards: Record<string, BoardState> = {};
 	toasts: Toast[] = [];
@@ -184,13 +185,13 @@ export class App {
 		ws.onopen = () => {
 			this.attempts = 0;
 			this.conn = "open";
-			if (this.currentId) this.send({ t: "subscribe", sessionId: this.currentId });
+			if (this.currentId) this.subscribeTranscript(this.currentId);
 			clearInterval(this.pingTimer ?? undefined);
 			this.pingTimer = setInterval(() => this.send({ t: "ping" }), 30_000);
 			this.touch();
 		};
 		ws.onmessage = event => {
-			if (typeof event.data !== "string") return;
+			if (this.ws !== ws || typeof event.data !== "string") return;
 			let frame: unknown;
 			try {
 				frame = JSON.parse(event.data);
@@ -202,6 +203,7 @@ export class App {
 		ws.onclose = () => {
 			if (this.ws !== ws) return;
 			this.ws = null;
+			this.transcript = null;
 			if (this.pingTimer) {
 				clearInterval(this.pingTimer);
 				this.pingTimer = null;
@@ -225,7 +227,6 @@ export class App {
 						this.conn = "login";
 						this.snapshot = null;
 						this.modal = null;
-						this.transcriptSessionId = null;
 						this.drafts.clear();
 						this.messageEdits.clear();
 						this.sessions = [];
@@ -248,7 +249,7 @@ export class App {
 	async cmd(cmd: ClientCommand, sessionId = this.currentId): Promise<unknown> {
 		if (!sessionId) throw new Error("no session selected");
 		if (this.ws?.readyState !== WebSocket.OPEN) throw new Error("not connected");
-		if (cmd.type === "prompt" && !this.isDisplayedSession(sessionId, cmd.expectedSessionId)) {
+		if (cmd.type === "prompt" && !this.isDisplayedSession(sessionId, cmd.expectedSessionId, cmd.expectedHistoryToken)) {
 			throw new Error("The displayed conversation changed or is refreshing. Nothing was sent; review the transcript before sending.");
 		}
 		const reqId = Math.random().toString(36).slice(2) + Date.now().toString(36);
@@ -259,7 +260,7 @@ export class App {
 		}
 		const { promise, resolve, reject } = Promise.withResolvers<unknown>();
 		this.ws.send(frame);
-		// Native before_branch hooks can legitimately wait for a human indefinitely.
+		// Native session_before_tree hooks can legitimately wait for a human indefinitely.
 		const timer = cmd.type === "resend_message" ? undefined : window.setTimeout(() => {
 			delete this.pending[reqId];
 			reject(new Error(`command ${cmd.type} timed out`));
@@ -273,9 +274,14 @@ export class App {
 		this.cmd(cmd, sessionId).catch(err => this.toast("error", err instanceof Error ? err.message : String(err)));
 	}
 
-	isDisplayedSession(workspaceId: string, nativeId: string | null | undefined): boolean {
-		return !!nativeId && this.currentId === workspaceId && this.transcriptSessionId === nativeId && this.snapshot?.summary.ompSessionId === nativeId
-			&& (!this.snapshot.state?.sessionId || this.snapshot.state.sessionId === nativeId);
+	historyOf(snapshot: SessionSnapshot | null): DisplayedHistory | null {
+		const history = this.transcript;
+		return history && history.workspaceId === this.currentId && history.owns(snapshot) ? history : null;
+	}
+
+	isDisplayedSession(workspaceId: string, nativeId: string | undefined, token: string | undefined): boolean {
+		const history = this.historyOf(this.snapshot);
+		return !!history && workspaceId === history.workspaceId && nativeId === history.sessionId && token === history.token;
 	}
 
 	async reloadHistory(sessionId: string): Promise<void> {
@@ -285,7 +291,7 @@ export class App {
 	}
 
 	private subscribeTranscript(sessionId: string): void {
-		this.transcriptSessionId = null;
+		this.transcript = null;
 		this.send({ t: "subscribe", sessionId });
 		this.touch();
 	}
@@ -311,7 +317,7 @@ export class App {
 				if (current && this.snapshot) this.snapshot.summary = current;
 				if (this.currentId && !current) {
 					this.send({ t: "unsubscribe", sessionId: this.currentId });
-					this.currentId = this.snapshot = this.transcriptSessionId = null;
+					this.currentId = this.snapshot = this.transcript = null;
 					if (this.modal?.kind !== "new-session") this.modal = null;
 				}
 				for (const s of frame.sessions) this.checkFinished(s);
@@ -326,7 +332,7 @@ export class App {
 			case "snapshot":
 				if (frame.sessionId === this.currentId) {
 					this.snapshot = frame.snapshot;
-					this.transcriptSessionId = frame.snapshot.summary.ompSessionId;
+					this.transcript = new DisplayedHistory(frame.snapshot);
 					this.markSeen(frame.sessionId);
 				}
 				break;
@@ -365,7 +371,7 @@ export class App {
 				if (snap) this.applyOmpFrame(snap, event.frame);
 				break;
 			case "message":
-				if (snap) this.appendMessage(snap, event.message);
+				if (snap && this.historyOf(snap)) this.appendMessage(snap, event.message);
 				if (!document.hidden) this.markSeen(sessionId);
 				break;
 			case "state":
@@ -405,6 +411,7 @@ export class App {
 	}
 
 	private applyOmpFrame(snap: SessionSnapshot, frame: { type: string; [k: string]: unknown }): void {
+		if ((frame.type.startsWith("message_") || frame.type.startsWith("tool_execution_")) && !this.historyOf(snap)) return;
 		switch (frame.type) {
 			case "command_output":
 				if (typeof frame.text === "string") this.toast("info", frame.text);
@@ -535,9 +542,10 @@ export class App {
 		this.touch();
 	}
 
-	openMessageEdit(workspaceId: string, sourceSessionId: string | null, row: DisplayMessage): void {
-		if (!row.editKey || !sourceSessionId || this.messageEdits.has(workspaceId)) return;
-		const edit = new MessageEdit(this, workspaceId, sourceSessionId, row.index, row.editKey);
+	openMessageEdit(history: DisplayedHistory, row: DisplayMessage): void {
+		const { workspaceId, sessionId, token } = history;
+		if (!row.editKey || this.historyOf(history.snapshot) !== history || this.messageEdits.has(workspaceId)) return;
+		const edit = new MessageEdit(this, workspaceId, sessionId, token, row.index, row.editKey);
 		if (!edit.atSource) return;
 		this.messageEdits.set(workspaceId, edit);
 		this.touch();

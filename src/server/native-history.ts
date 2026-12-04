@@ -47,33 +47,28 @@ function matches(row: DisplayMessage, entry: Entry): boolean {
 function sameContextItem(a: DisplayMessage, b: DisplayMessage): boolean {
 	if (a.editKey?.startsWith("entry:") && b.editKey?.startsWith("entry:")) return a.editKey === b.editKey;
 	const x = a.message, y = b.message;
-	return x.role === y.role && x.timestamp === y.timestamp && x.customType === y.customType && x.toolCallId === y.toolCallId &&
+	return x.role === y.role && x.timestamp === y.timestamp && x.attribution === y.attribution && x.customType === y.customType && x.toolCallId === y.toolCallId &&
+		x.synthetic === y.synthetic && x.excludeFromContext === y.excludeFromContext && skillPromptText(x) === skillPromptText(y) &&
 		(x.content === undefined ? isDeepStrictEqual(x, y) : isDeepStrictEqual(x.content, y.content));
 }
 
-/** Native session_before_branch can skip live conversation restore while still committing the correct file.
- * Allow independent hook-added messages; never dispatch our prompt into the discarded turn or its old tail. */
-export function assertRestoredContext(source: DisplayMessage[], cut: number, child: DisplayMessage[]): void {
-	let first = 0;
-	while (first < child.length && first < cut && sameContextItem(child[first]!, source[first]!)) first++;
-	if (first === child.length) return; // Normal native restore: only the original prefix remains.
-	const byTimestamp = new Map<unknown, DisplayMessage[]>();
-	for (let i = first; i < child.length; i++) {
-		const row = child[i]!;
-		const bucket = byTimestamp.get(row.message.timestamp);
-		if (bucket) bucket.push(row); else byTimestamp.set(row.message.timestamp, [row]);
-	}
-	for (let i = cut; i < source.length; i++) {
-		const old = source[i]!;
-		if (byTimestamp.get(old.message.timestamp)?.some(row => sameContextItem(old, row))) {
-			throw new WorkspaceError("A native branch hook kept the old conversation context. Reopen the saved branch before sending.");
-		}
-	}
+export function isTranscriptPrefix(source: DisplayMessage[], current: DisplayMessage[], count = source.length): boolean {
+	if (current.length < count) return false;
+	for (let i = 0; i < count; i++) if (!sameContextItem(source[i]!, current[i]!)) return false;
+	return true;
+}
+
+function represents(row: DisplayMessage | undefined, e: Entry): boolean {
+	if (!row) return false;
+	if (e.type === "branch_summary") return row.message.role === "branchSummary" && row.message.summary === e.summary;
+	const message = e.type === "message" ? e.message : e.type === "custom_message"
+		? { ...e, role: "custom", timestamp: typeof e.timestamp === "string" ? Date.parse(e.timestamp) : e.timestamp } : undefined;
+	return isRecord(message) && typeof message.role === "string" && sameContextItem(row, { index: row.index, message: slimMessage(message as AgentMessage) });
 }
 
 /** Native append-history includes abandoned siblings, bookkeeping, and ancestors before /clear. */
 export class NativeHistory {
-	private readonly leafId: string | null;
+	readonly leafId: string | null;
 	private readonly byId = new Map<string, Entry>();
 
 	constructor(tree: unknown) {
@@ -87,15 +82,76 @@ export class NativeHistory {
 		}
 	}
 
-	private *active(): Generator<Entry> {
-		let id: unknown = this.leafId;
+	private *path(from = this.leafId): Generator<Entry> {
+		let id: unknown = from;
 		for (let n = 0; id !== null; n++) {
 			const e = typeof id === "string" ? this.byId.get(id) : undefined;
 			if (!e || n >= this.byId.size) throw new RpcError("Broken native history path");
-			if (e.type === "reset_boundary") return;
-			if (e.type === "message" || e.type === "custom_message") yield e;
+			yield e;
 			id = e.parentId;
 		}
+	}
+
+	/** New appends are fine; a different path (even one sharing the selected user) is not. */
+	continuesFrom(leaf: string | null): boolean {
+		for (const e of this.path()) {
+			if (e.id === leaf) return true;
+			if (e.type === "reset_boundary") return false;
+		}
+		return leaf === null;
+	}
+
+	/** Check both the durable parent (allowing new hook entries) and the actual model conversation. */
+	assertNavigationFrom(before: NativeHistory, selected: string, source: DisplayMessage[], cut: number, rows: DisplayMessage[]): void {
+		const parent = before.byId.get(selected)?.parentId;
+		if (parent !== null && typeof parent !== "string") throw staleSelection();
+		let prefix = rows.length, reached = parent === null;
+		for (const e of this.path()) {
+			if (e.id === parent) { reached = true; break; }
+			if (before.byId.has(e.id) || e.type === "reset_boundary") throw staleSelection();
+			if (represents(rows[prefix - 1], e)) prefix--;
+		}
+		if (!reached) throw staleSelection();
+		// A compaction appended AFTER this target used to project a summary in place of its earlier ancestors.
+		let crossedCompaction = false;
+		for (const e of before.path()) {
+			if (e.id === selected) break;
+			if (e.type === "compaction") { crossedCompaction = true; break; }
+		}
+		if (crossedCompaction || prefix !== cut || !isTranscriptPrefix(source, rows, cut)) {
+			this.assertAncestorContext(parent, rows, prefix);
+			if (!crossedCompaction) {
+				// Rebuild can sanitize failed/incomplete work even without compaction. It must still retain
+				// the user's earlier requests and completed text replies; a truncated hook context is not a restore.
+				let next = 0;
+				for (let i = 0; i < cut; i++) {
+					const old = source[i]!, m = old.message;
+					if (!old.editKey && !(m.role === "assistant" && (m.stopReason === "stop" || m.stopReason === "length") &&
+						Array.isArray(m.content) && m.content.some(block => block.type === "text" && block.text))) continue;
+					while (next < prefix && !sameContextItem(old, rows[next]!)) next++;
+					if (next === prefix) throw staleSelection();
+					next++;
+				}
+			}
+		}
+		// A hook may add an independent entry, but must not re-inject one of the abandoned messages.
+		for (let i = prefix; i < rows.length; i++) for (let j = cut; j < source.length; j++) {
+			if (sameContextItem(rows[i]!, source[j]!)) throw staleSelection();
+		}
+	}
+
+	private assertAncestorContext(parent: string | null, rows: DisplayMessage[], count: number): void {
+		let compaction: Entry | undefined;
+		for (const e of this.path(parent)) {
+			if (e.type === "reset_boundary") break;
+			// The native context projection can omit raw entries (e.g. a failed assistant or incomplete tool batch).
+			// Prove every returned live row belongs to the retained path, in order; do not reimplement those filters.
+			if (represents(rows[count - 1], e)) count--;
+			else if (e.type === "compaction" && !compaction) compaction = e;
+			if (e.id === compaction?.firstKeptEntryId) break;
+		}
+		if (compaction && rows[count - 1]?.message.role === "compactionSummary" && rows[count - 1]?.message.summary === compaction.summary) count--;
+		if (count !== 0) throw staleSelection();
 	}
 
 	/** Resolve only on an explicit edit. Without an ID, require one exact match even across abandoned siblings. */
@@ -116,7 +172,8 @@ export class NativeHistory {
 				if (other !== row && other.editKey && matches(other, match)) throw staleSelection();
 			}
 		}
-		if (match) for (const e of this.active()) {
+		if (match) for (const e of this.path()) {
+			if (e.type === "reset_boundary") break;
 			if (e !== match) continue;
 			const m = (e.type === "custom_message" ? e : e.message) as JsonRecord;
 			let text = typeof m.content === "string" ? m.content : "";

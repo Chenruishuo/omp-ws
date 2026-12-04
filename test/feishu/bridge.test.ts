@@ -152,7 +152,7 @@ describe("feishu bridge linking", () => {
 		// Restored link routes prompts without re-linking.
 		await s.transport.text("oc_live", "hi");
 		const kept = s.hub.sessions.get("s2")!;
-		expect(kept.commands[0]?.cmd).toMatchObject({ type: "prompt", text: "hi", expectedSessionId: "s2" });
+		expect(kept.commands[0]?.cmd).toMatchObject({ type: "prompt", text: "hi", expectedSessionId: "s2", expectedHistoryToken: "s2-initial" });
 	});
 });
 
@@ -169,7 +169,7 @@ describe("feishu bridge messages", () => {
 		await linkChat(s, "oc_1");
 		await s.transport.message({ chatId: "oc_1", senderId: "ou_alice", content: JSON.stringify({ text: "run the tests" }) });
 		const call = s.session.commands.find((c) => c.cmd.type === "prompt");
-		expect(call?.cmd).toMatchObject({ type: "prompt", text: "run the tests", expectedSessionId: "s1" });
+		expect(call?.cmd).toMatchObject({ type: "prompt", text: "run the tests", expectedSessionId: "s1", expectedHistoryToken: "s1-initial" });
 		expect(call?.origin).toEqual({ kind: "feishu", chatId: "oc_1", userId: "ou_alice" });
 	});
 
@@ -188,14 +188,14 @@ describe("feishu bridge messages", () => {
 		expect(s.session.commands.filter((c) => c.cmd.type === "prompt")).toHaveLength(0);
 	});
 
-	test("image messages are downloaded and sent as prompt images", async () => {
+	test("an image prompt keeps the original history token when the same session moves during download", async () => {
 		const s = await setup();
 		await linkChat(s, "oc_1");
-		// A native branch can change during download while the Feishu chat remains linked.
+		// The native session ID deliberately stays the same across an inline edit.
 		const download = s.transport.downloadImage.bind(s.transport);
 		s.transport.downloadImage = async (...args) => {
 			const image = await download(...args);
-			s.session.summaryData.ompSessionId = "new-branch";
+			s.session.summaryData.historyToken = "edited-path";
 			return image;
 		};
 		await s.transport.message({
@@ -209,6 +209,7 @@ describe("feishu bridge messages", () => {
 		expect(call?.cmd).toEqual({
 			type: "prompt",
 			expectedSessionId: "s1",
+			expectedHistoryToken: "s1-initial",
 			text: "",
 			images: [{ type: "image", mimeType: "image/png", data: "ZmFrZS1pbWFnZQ==" }],
 		});

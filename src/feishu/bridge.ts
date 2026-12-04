@@ -341,8 +341,8 @@ export class FeishuBridge {
 			return;
 		}
 
-		// A browser may rewind this stable workspace while an image is still downloading.
-		const expectedSessionId = session.summary().ompSessionId;
+		// Moving the leaf during download changes the intended conversation context, not its ID.
+		const { ompSessionId: expectedSessionId, historyToken: expectedHistoryToken } = session.summary();
 		const images: ImageContent[] = [];
 		let encodedBytes = 0;
 		for (const key of imageKeys) {
@@ -366,7 +366,7 @@ export class FeishuBridge {
 		}
 		try {
 			if (this.linkStore.byChat(msg.chatId) !== link || this.streams.get(msg.chatId)?.session !== session) return;
-			const result = await session.command({ type: "prompt", text: trimmed, expectedSessionId, ...(images.length ? { images } : {}) }, origin);
+			const result = await session.command({ type: "prompt", text: trimmed, expectedSessionId, expectedHistoryToken, ...(images.length ? { images } : {}) }, origin);
 			if (isRecord(result) && typeof result.notice === "string") await this.sendTextSafe(msg.chatId, result.notice);
 		} catch (err) {
 			await this.sendTextSafe(msg.chatId, `⚠ ${errorMessage(err)}`);

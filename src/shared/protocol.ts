@@ -176,11 +176,13 @@ export type SessionStatus =
 	| "error"; // failed to start (see `error`)
 
 export interface SessionSummary {
-	/** Stable workspace URL key; re-adopting a branch's source can require a distinct ID. */
+	/** Stable workspace URL key. */
 	id: string;
 	/** Current omp session id (changes after /new, /fork, switch inside omp). */
 	ompSessionId: string;
-	/** Reload the child read-only, or resume a saved session if its native identity was lost with the process. */
+	/** Identifies this view of the native conversation; stable across ordinary appends. */
+	historyToken: string;
+	/** Reload in place, or resume separately only for legacy records with a lost native ID. */
 	historyRecovery?: "reload" | "resume";
 	title: string;
 	cwd: string;
@@ -264,7 +266,7 @@ export type ClientCommand =
 	 * a followUp of `<x>`. Workspace commands intercept locally; slash commands
 	 * must otherwise be supported by this runtime's RPC command catalog.
 	 */
-	| { type: "prompt"; text: string; expectedSessionId?: string; images?: ImageContent[]; mode?: "steer" | "followUp" }
+	| { type: "prompt"; text: string; expectedSessionId?: string; expectedHistoryToken?: string; images?: ImageContent[]; mode?: "steer" | "followUp" }
 	| { type: "abort" }
 	/** Esc: withdraw queued input and abort. Result: `{ steering: {text}[], followUp: {text}[] }`. */
 	| { type: "abort_and_restore_queue" }
@@ -277,9 +279,9 @@ export type ClientCommand =
 	| { type: "model_picker"; query?: string; limit?: number }
 	| { type: "compact"; instructions?: string }
 	/** Read-only: resolves the displayed row to one durable active entry and returns MessageEditSource. */
-	| { type: "edit_message"; sourceSessionId: string; index: number; editKey: string }
-	/** Branch before the opened entry, then submit once with its original images. Returns ResendResult. */
-	| { type: "resend_message"; sourceSessionId: string; entryId: string; text: string }
+	| { type: "edit_message"; sourceSessionId: string; sourceHistoryToken: string; index: number; editKey: string }
+	/** Navigate the same file's tree before the open entry, then submit once with its original images. */
+	| { type: "resend_message"; sourceSessionId: string; sourceHistoryToken: string; entryId: string; text: string }
 	/** Re-read the current native identity and transcript; does not perform a session transition. */
 	| { type: "reload_history" }
 	| { type: "rename"; name: string }
@@ -312,7 +314,7 @@ export type SessionEvent =
 	| { kind: "canvas"; canvas: CanvasInfo }
 	| { kind: "ui_pending"; pendingUi: UiRequest[] }
 	| { kind: "summary"; summary: SessionSummary }
-	/** omp process exited / restarted; clients should resubscribe for a fresh snapshot. */
+	/** Process or native conversation context changed; obtain a fresh snapshot. */
 	| { kind: "reset" }
 	/** Transcript reloaded within the same session. Does not end a turn or cancel pending UI. */
 	| { kind: "history" }

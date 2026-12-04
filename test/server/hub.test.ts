@@ -61,29 +61,28 @@ describe("Hub", () => {
 		expect((await hub.create({ cwd: dir, resumeSessionId: id })).summary().cwd).toBe(cwd);
 	});
 
-	test("resuming an edit's source never replaces the child at its stable workspace URL", async () => {
+	test("editing a message retains one registration and never offers its source as another resumable session", async () => {
 		const dir = tempDir("omp-ws-edit-adopt-");
 		const bucket = join(dir, "no-omp-store", "project");
 		mkdirSync(bucket, { recursive: true });
 		const sourceSessionId = crypto.randomUUID();
 		await Bun.write(join(bucket, `2000-01-01T00-00-00Z_${sourceSessionId}.jsonl`), JSON.stringify({ type: "session", id: sourceSessionId, cwd: dir }) + "\n");
 		const hub = await makeHub(dir);
-		const child = await hub.create({ cwd: dir, resumeSessionId: sourceSessionId });
+		const session = await hub.create({ cwd: dir, resumeSessionId: sourceSessionId });
 		const { promise: settled, resolve } = Promise.withResolvers<void>();
-		const unsubscribe = child.subscribe(e => { if (e.kind === "omp" && e.frame.type === "session_settled") resolve(); });
-		await child.command({ type: "prompt", text: "SAY source" });
+		const unsubscribe = session.subscribe(e => { if (e.kind === "omp" && e.frame.type === "session_settled") resolve(); });
+		await session.command({ type: "prompt", text: "SAY source" });
 		await settled;
 		unsubscribe();
-		const row = (await child.snapshot()).messages[0]!;
-		const { entryId } = await child.command({ type: "edit_message", sourceSessionId, index: row.index, editKey: row.editKey! }) as MessageEditSource;
-		expect(await child.command({ type: "resend_message", sourceSessionId, entryId, text: "SAY revised" })).toEqual({ status: "sent" });
-		const childId = child.summary().ompSessionId;
-		expect(childId).not.toBe(sourceSessionId);
-		expect((await hub.resumableSessions()).map(s => s.id)).toContain(sourceSessionId);
-		const original = await hub.create({ cwd: dir, resumeSessionId: sourceSessionId });
-		expect(original.id).not.toBe(child.id);
-		expect(original.summary().ompSessionId).toBe(sourceSessionId);
-		expect(hub.get(child.id)?.summary().ompSessionId).toBe(childId);
+		const before = await session.snapshot();
+		const row = before.messages[0]!;
+		const guard = { sourceSessionId, sourceHistoryToken: before.summary.historyToken };
+		const { entryId } = await session.command({ type: "edit_message", ...guard, index: row.index, editKey: row.editKey! }) as MessageEditSource;
+		expect(await session.command({ type: "resend_message", ...guard, entryId, text: "SAY revised" })).toEqual({ status: "sent" });
+		expect(session.summary().ompSessionId).toBe(sourceSessionId);
+		expect(session.currentSnapshot().state?.sessionFile).toBe(before.state?.sessionFile);
+		expect(hub.list().map(s => s.id)).toEqual([sourceSessionId]);
+		expect((await hub.resumableSessions()).map(s => s.id)).not.toContain(sourceSessionId);
 		await expect(hub.create({ cwd: dir, resumeSessionId: sourceSessionId })).rejects.toMatchObject({ code: "conflict" });
 	});
 

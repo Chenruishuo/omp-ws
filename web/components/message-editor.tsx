@@ -34,7 +34,7 @@ export function MessageEditor({ edit, atSource, pending, onClose, children }: { 
 				}
 			}}>
 			{phase === "loading" && <div role="status">Loading original message…</div>}
-			{phase === "sending" && <div role="status">{pending ? "Waiting for the omp request below. Answer it to continue." : "Branching and sending…"}</div>}
+			{phase === "sending" && <div role="status">{pending ? "Waiting for the omp request below. Answer it to continue." : "Returning to this point and sending…"}</div>}
 			{edit.message && <div class="form-error" role="alert">{edit.message}</div>}
 			{children}
 			{!atSource && !terminal && phase !== "sending" && <div role="status">The original message is no longer displayed, or history is refreshing. Nothing will be sent.</div>}
@@ -44,7 +44,7 @@ export function MessageEditor({ edit, atSource, pending, onClose, children }: { 
 					onInput={e => { if (ready && edit.phase === "editing") { edit.text = e.currentTarget.value; redraw(n => n + 1); } }} />
 				{images?.length ? <div class="message-edit-images" aria-label="Original attachments, kept with this message">{images}</div> : null}
 			</>}
-			{ready && <div class="edit-hint">Send starts a new branch here and keeps the original conversation.{waitReason && ` ${waitReason}`}</div>}
+			{ready && <div class="edit-hint">Send continues this conversation from just before the selected message. The original message and its replies stay on an alternate path in this same session.{waitReason && ` ${waitReason}`}</div>}
 			<div class="edit-actions">
 				{phase !== "sending" && <button type="button" class="btn-ghost edit-cancel" onClick={onClose}>{terminal || phase === "load_error" ? "Close" : "Cancel"}</button>}
 				{(ready || phase === "sending") && <button type="button" class="btn-primary edit-send" title="Send edited message (Ctrl/⌘ + Enter)"

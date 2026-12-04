@@ -1,7 +1,7 @@
 // Chat pane: header (status, model chip, context, goal), transcript with
 // auto-scroll + load-older, todo phases, pending UI, composer.
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
-import type { DisplayMessage, SessionSnapshot } from "../../src/shared/protocol.ts";
+import { useEffect, useLayoutEffect, useMemo, useRef } from "preact/hooks";
+import type { SessionSnapshot } from "../../src/shared/protocol.ts";
 import { isRecord } from "../../src/shared/messages.ts";
 import { useApp } from "../lib/hooks.ts";
 import { app } from "../lib/store.ts";
@@ -31,10 +31,8 @@ function goalText(goal: unknown): string {
 function Transcript({ snapshot, edit, atSource }: { snapshot: SessionSnapshot; edit?: MessageEdit; atSource: boolean }) {
 	const scrollRef = useRef<HTMLDivElement>(null);
 	const atBottom = useRef(true);
-	const [loadingOlder, setLoadingOlder] = useState(false);
 	const focusAfterCancel = useRef<HTMLButtonElement | null>(null);
-	const sourceSessionId = app.transcriptSessionId;
-	const bound = app.isDisplayedSession(snapshot.summary.id, sourceSessionId);
+	const history = app.historyOf(snapshot);
 
 	const items = useMemo(
 		() => buildTranscript({ messages: snapshot.messages, streaming: snapshot.streaming, runningTools: snapshot.runningTools }),
@@ -58,7 +56,7 @@ function Transcript({ snapshot, edit, atSource }: { snapshot: SessionSnapshot; e
 		atBottom.current = true;
 		const el = scrollRef.current;
 		if (el) el.scrollTop = el.scrollHeight;
-	}, [snapshot.summary.id]);
+	}, [snapshot.summary.id, history?.token]);
 
 	const onScroll = () => {
 		const el = scrollRef.current;
@@ -67,33 +65,23 @@ function Transcript({ snapshot, edit, atSource }: { snapshot: SessionSnapshot; e
 	};
 
 	const loadOlder = () => {
-		const first = snapshot.messages[0];
-		if (!first || loadingOlder) return;
-		setLoadingOlder(true);
+		if (!history || history.loadingOlder) return;
 		const el = scrollRef.current;
 		const prevHeight = el?.scrollHeight ?? 0;
-		app
-			.cmd({ type: "older_messages", before: first.index, limit: 100 })
-			.then(data => {
-				if (!isRecord(data) || !Array.isArray(data.messages)) return;
-				const older = data.messages.filter((m): m is DisplayMessage => isRecord(m) && typeof m.index === "number");
-				const have = new Set(snapshot.messages.map(m => m.index));
-				snapshot.messages = [...older.filter(m => !have.has(m.index)), ...snapshot.messages].sort((a, b) => a.index - b.index);
-				snapshot.hasMore = data.hasMore === true;
-				app.touch();
-				requestAnimationFrame(() => {
-					if (el) el.scrollTop += el.scrollHeight - prevHeight;
+		history.loadOlder(app)
+			.then(merged => {
+				if (merged) requestAnimationFrame(() => {
+					if (el && app.historyOf(snapshot) === history) el.scrollTop += el.scrollHeight - prevHeight;
 				});
 			})
-			.catch(err => app.toast("error", err instanceof Error ? err.message : String(err)))
-			.finally(() => setLoadingOlder(false));
+			.catch(err => { if (app.historyOf(snapshot) === history) app.toast("error", err instanceof Error ? err.message : String(err)); });
 	};
 
 	return (
 		<div ref={scrollRef} class="transcript" onScroll={onScroll}>
 			{snapshot.hasMore && (
-				<button class="load-older" disabled={loadingOlder} onClick={loadOlder}>
-					{loadingOlder ? "loading…" : "↑ load older messages"}
+				<button class="load-older" disabled={!history || history.loadingOlder} onClick={loadOlder}>
+					{history?.loadingOlder ? "loading…" : "↑ load older messages"}
 				</button>
 			)}
 			{items.map(item => {
@@ -106,8 +94,8 @@ function Transcript({ snapshot, edit, atSource }: { snapshot: SessionSnapshot; e
 						edit.close();
 						focusAfterCancel.current = scrollRef.current?.querySelector<HTMLButtonElement>(`[data-message-index="${row.index}"] .message-edit-trigger`) ?? null;
 					}} /> : view}
-					<button type="button" class="btn-ghost message-edit-trigger" hidden={!!active} disabled={!!edit || !bound} aria-label="Edit message"
-						onClick={() => app.openMessageEdit(snapshot.summary.id, sourceSessionId, row)}>Edit</button>
+					<button type="button" class="btn-ghost message-edit-trigger" hidden={!!active} disabled={!!edit || !history} aria-label="Edit message"
+						onClick={() => history && app.openMessageEdit(history, row)}>Edit</button>
 				</div>;
 			})}
 			{snapshot.summary.status === "running" && !snapshot.streaming && snapshot.runningTools.length === 0 && (
@@ -134,7 +122,7 @@ export function Chat() {
 	}
 	const edit = state.messageEdits.get(state.currentId);
 	const current = snapshot?.summary ?? summary;
-	// The original row can disappear after a branch. Keep its outcome and read-only recovery reachable.
+	// The original row can disappear when the active path changes. Keep its outcome and recovery reachable.
 	const inlineEdit = !!edit && !edit.needsHistoryReview && edit.atSource;
 	const mode = historyRecoveryFor(current?.historyRecovery, edit);
 	const recovery = mode ? <HistoryRecovery key={state.currentId} id={state.currentId} mode={mode} /> : null;
@@ -157,6 +145,7 @@ export function Chat() {
 	const modal = state.modal;
 	const closeModal = () => { if (app.modal === modal) app.setModal(null); };
 
+	const history = state.historyOf(snapshot);
 	return (
 		<div class="chat">
 			<header class="chat-header">
@@ -189,7 +178,7 @@ export function Chat() {
 							))}
 						</select>
 					)}
-					<button class="btn-ghost" title="Compact the conversation" onClick={() => app.run({ type: "compact" })} disabled={st?.isCompacting}>
+					<button class="btn-ghost" title="Compact the conversation" onClick={() => history && app.historyOf(snapshot) === history && app.run({ type: "compact" }, history.workspaceId)} disabled={!history || st?.isCompacting}>
 						{st?.isCompacting ? "compacting…" : "compact"}
 					</button>
 					{snapshot.subagents.length > 0 && (
@@ -205,7 +194,7 @@ export function Chat() {
 			<PendingUi requests={snapshot.pendingUi} />
 			<Composer key={snapshot.summary.id} snapshot={snapshot} />
 			{modal?.kind === "model" && <ModelPicker sessionId={snapshot.summary.id} initialQuery={modal.query} onClose={closeModal} />}
-			{(modal?.kind === "preset" || modal?.kind === "effort") && <QuickPick kind={modal.kind} expectedSessionId={modal.kind === "preset" ? modal.expectedSessionId : null} snapshot={snapshot} onClose={closeModal} />}
+			{(modal?.kind === "preset" || modal?.kind === "effort") && <QuickPick choice={modal} snapshot={snapshot} onClose={closeModal} />}
 			{modal?.kind === "agents" && <SubagentsDrawer snapshot={snapshot} selectedId={modal.selected} />}
 		</div>
 	);

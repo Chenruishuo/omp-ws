@@ -1,14 +1,14 @@
-// An edit belongs to a workspace, not to the bubble (which may disappear during the branch).
+// An edit belongs to a workspace, not to its bubble: tree navigation can remove the row from view.
 import type { DisplayMessage, MessageEditSource, SessionSnapshot } from "../../src/shared/protocol.ts";
 import { isRecord } from "../../src/shared/messages.ts";
 import type { App } from "./store.ts";
 
 type EditSnapshot = Pick<SessionSnapshot, "messages" | "pendingUi"> & { summary: Pick<SessionSnapshot["summary"], "status" | "queued"> };
-type Owner = Pick<App, "cmd" | "touch" | "isDisplayedSession" | "messageEdits"> & { snapshot: EditSnapshot | null };
+type Owner = Pick<App, "cmd" | "touch" | "isDisplayedSession" | "messageEdits" | "currentId"> & { snapshot: EditSnapshot | null };
 type Phase = "loading" | "load_error" | "editing" | "sending" | "not_sent" | "unknown";
 type Recovery = SessionSnapshot["summary"]["historyRecovery"];
 
-/** A pending send owns the branch. Once it settles, the server knows whether its child can be reloaded. */
+/** Wait for the edited send to settle before offering read-only history recovery. */
 export function historyRecoveryFor(requested: Recovery, edit?: MessageEdit): Recovery {
 	if (edit?.phase === "sending") return undefined;
 	return requested ?? (edit?.needsHistoryReview ? "reload" : undefined);
@@ -17,7 +17,7 @@ export function historyRecoveryFor(requested: Recovery, edit?: MessageEdit): Rec
 /** An edited send was dispatched, but neither success nor failure was confirmed. */
 export class EditOutcomeUnknown extends Error {
 	constructor(detail: string) {
-		super(`Edited send outcome is unknown: ${detail}. Inspect the current conversation before trying again.`);
+		super(`The edit was not fully confirmed: ${detail}. Do not resend. Reload history to inspect this conversation.`);
 	}
 }
 
@@ -28,14 +28,14 @@ export class MessageEdit {
 	source?: MessageEditSource;
 	private originalInput = "";
 
-	constructor(private app: Owner, readonly workspaceId: string, readonly sourceSessionId: string, readonly index: number, readonly editKey: string) {}
+	constructor(private app: Owner, readonly workspaceId: string, readonly sourceSessionId: string, readonly sourceHistoryToken: string, readonly index: number, readonly editKey: string) {}
 
 	matches(row: DisplayMessage): boolean {
 		return row.index === this.index && row.editKey === this.editKey;
 	}
 
 	get atSource(): boolean {
-		return this.app.isDisplayedSession(this.workspaceId, this.sourceSessionId) && !!this.app.snapshot?.messages.some(row => this.matches(row));
+		return this.app.isDisplayedSession(this.workspaceId, this.sourceSessionId, this.sourceHistoryToken) && !!this.app.snapshot?.messages.some(row => this.matches(row));
 	}
 
 	get needsHistoryReview(): boolean {
@@ -65,9 +65,10 @@ export class MessageEdit {
 
 	async load(): Promise<void> {
 		try {
-			const { sourceSessionId, index, editKey } = this;
-			const result = await this.app.cmd({ type: "edit_message", sourceSessionId, index, editKey }, this.workspaceId);
+			const { sourceSessionId, sourceHistoryToken, index, editKey } = this;
+			const result = await this.app.cmd({ type: "edit_message", sourceSessionId, sourceHistoryToken, index, editKey }, this.workspaceId);
 			if (!this.owned) return; // Cancelled while loading.
+			if (this.app.currentId === this.workspaceId && !this.atSource) throw new Error("The displayed history changed while opening the edit. Nothing was sent.");
 			if (!isRecord(result) || typeof result.entryId !== "string" || !result.entryId || typeof result.text !== "string" || !Array.isArray(result.images)
 				|| !result.images.every(img => isRecord(img) && img.type === "image" && typeof img.mimeType === "string" && typeof img.data === "string")) {
 				throw new Error("The server did not return the original message.");
@@ -91,16 +92,16 @@ export class MessageEdit {
 		this.app.touch();
 		try {
 			const text = this.text === this.originalInput ? this.source.text : this.text;
-			const result = await this.app.cmd({ type: "resend_message", sourceSessionId: this.sourceSessionId, entryId: this.source.entryId, text }, this.workspaceId);
+			const result = await this.app.cmd({ type: "resend_message", sourceSessionId: this.sourceSessionId, sourceHistoryToken: this.sourceHistoryToken, entryId: this.source.entryId, text }, this.workspaceId);
 			if (!this.owned) return;
 			if (isRecord(result) && result.status === "sent") {
 				this.app.messageEdits.delete(this.workspaceId);
 			} else if (isRecord(result) && result.status === "cancelled") {
 				this.phase = "editing";
-				this.message = "The branch was cancelled. Nothing was sent.";
+				this.message = "Navigation was cancelled. The active history is unchanged; nothing was sent.";
 			} else if (isRecord(result) && result.status === "not_sent" && typeof result.reason === "string") {
 				this.phase = "not_sent";
-				this.message = `The branch was created, but your message was not sent: ${result.reason}. Copy your edit before closing.`;
+				this.message = `Your edit was not sent: ${result.reason}. Copy your edit before closing.`;
 			} else {
 				throw new EditOutcomeUnknown("the server did not confirm whether the edit was sent");
 			}

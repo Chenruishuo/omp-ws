@@ -25,7 +25,7 @@ import type {
 } from "../shared/protocol.ts";
 import { WorkspaceError, type CommandOrigin, type SessionHandle, type WorkspaceCommandHandler } from "./hub-types.ts";
 import { CANVAS_TOOL, type CanvasManager, type CanvasRecord, type SessionCanvas } from "./canvas.ts";
-import { assertRestoredContext, displayMessage, NativeHistory, staleSelection } from "./native-history.ts";
+import { displayMessage, isTranscriptPrefix, NativeHistory, staleSelection } from "./native-history.ts";
 import { OmpRpcClient, RpcError, type LogFn, type PreparedRequest, type RpcExitInfo } from "./rpc-client.ts";
 
 export const WORKSPACE_SYSTEM_PROMPT = [
@@ -42,10 +42,10 @@ export const WORKSPACE_SYSTEM_PROMPT = [
 export interface SessionRecord {
 	id: string;
 	ompSessionId: string;
-	/** A branch committed, but the child has not reported its new ID. Never reopen the old one. */
+	/** Legacy branch-copy operation lost the new native ID. Never reopen the old ID implicitly. */
 	identityUnconfirmed?: true;
-	/** The child ID is known, but its post-branch transcript has not loaded successfully. */
-	branchHistoryPending?: true;
+	/** Native ID is known, but the current conversation has not been reloaded. */
+	historyPending?: true;
 	cwd: string;
 	preset?: string;
 	model?: string;
@@ -123,7 +123,12 @@ export class WorkspaceSession implements SessionHandle {
 	private closed = false;
 	private lastError: string | undefined;
 
+	private historyToken = crypto.randomUUID();
+	private historyLoad = 0;
+	private localHistoryCheck: Promise<void> | undefined;
+	private extensionCommandId: string | undefined;
 	private readonly openedEdits = new Map<string, DisplayMessage>();
+	private lastEditLeaf: string | null | undefined;
 	private transcript: DisplayMessage[] = [];
 	private firstUserText: string | undefined;
 	private streaming: { messageId: string; message: AssistantMessage } | null = null;
@@ -133,8 +138,7 @@ export class WorkspaceSession implements SessionHandle {
 	private subagents: SubagentInfo[] = [];
 	private commands: SlashCommandInfo[] = [];
 	private agentActive = false;
-	private resending = false;
-	private nativeBranchPending = false;
+	private changingHistory = false;
 	private inFlightCommands = 0;
 	private readonly admittedPrompts = new Set<string>();
 	private compacting = false;
@@ -167,6 +171,7 @@ export class WorkspaceSession implements SessionHandle {
 		const summary: SessionSummary = {
 			id: this.id,
 			ompSessionId: this.record.ompSessionId,
+			historyToken: this.historyToken,
 			title: this.title(),
 			cwd: this.record.cwd,
 			status: this.deriveStatus(),
@@ -175,8 +180,8 @@ export class WorkspaceSession implements SessionHandle {
 			pendingUi: this.pendingUi.size,
 			queued: (queuedMessages?.steering.length ?? 0) + (queuedMessages?.followUp.length ?? 0),
 		};
-		if (this.record.identityUnconfirmed) summary.historyRecovery = this.client && !this.client.exited && !this.closed ? "reload" : "resume";
-		else if (this.record.branchHistoryPending && !this.resending) summary.historyRecovery = "reload";
+		if (this.record.identityUnconfirmed) summary.historyRecovery = "resume";
+		else if (this.record.historyPending) summary.historyRecovery = "reload";
 		if (this.record.preset !== undefined) summary.preset = this.record.preset;
 		const model = state?.model ? { provider: state.model.provider, id: state.model.id } : parseModelString(this.record.model);
 		if (model) summary.model = model;
@@ -216,15 +221,20 @@ export class WorkspaceSession implements SessionHandle {
 		return () => this.listeners.delete(listener);
 	}
 
-	async command(cmd: ClientCommand, origin: CommandOrigin = { kind: "web" }): Promise<unknown> {
+	async command(cmd: ClientCommand, origin?: CommandOrigin): Promise<unknown> {
 		try {
 			if (!Object.hasOwn(COMMANDS, cmd.type)) throw new WorkspaceError(`Unknown command: ${cmd.type}`, "unknown_command");
-			if (this.resending && cmd.type !== "ui_response") throw new WorkspaceError("An edited message is being sent", "session_busy");
+			if (this.changingHistory && cmd.type !== "ui_response") throw new WorkspaceError("Conversation history is changing", "session_busy");
+			if (this.extensionCommandId && (cmd.type === "resend_message" || cmd.type === "reload_history")) {
+				throw new WorkspaceError("A native extension command is still changing or checking the conversation", "session_busy");
+			}
+			if ((cmd.type === "edit_message" || cmd.type === "resend_message") &&
+				(cmd.sourceSessionId !== this.record.ompSessionId || cmd.sourceHistoryToken !== this.historyToken || this.record.historyPending)) throw staleSelection();
 			if (this.record.identityUnconfirmed && cmd.type !== "reload_history" && cmd.type !== "ui_response" && cmd.type !== "abort") {
 				throw new WorkspaceError("Reload history to identify the current native session before continuing.", "stale_session");
 			}
 			if (cmd.type === "prompt") {
-				this.assertPromptSession(cmd.expectedSessionId);
+				this.assertPromptSession(cmd, origin !== undefined);
 				if (cmd.expectedSessionId === undefined) {
 					const intercepted = this.tryWorkspaceCommand(cmd.text, origin);
 					if (intercepted) {
@@ -237,15 +247,17 @@ export class WorkspaceSession implements SessionHandle {
 			// session_start hooks may be waiting for this reply before negotiation can finish.
 			if (cmd.type === "ui_response" && this.client && !this.closed) return await this.runCommand(cmd);
 			await this.ensureStarted();
-			if (this.resending) throw new WorkspaceError("An edited message is being sent", "session_busy");
+			if (this.changingHistory) throw new WorkspaceError("Conversation history is changing", "session_busy");
 			if (cmd.type === "edit_message" || cmd.type === "resend_message") return await this.runEdit(cmd);
 			this.inFlightCommands++;
 			try {
 				if (cmd.type === "prompt" && cmd.expectedSessionId !== undefined) {
-					this.assertPromptSession(cmd.expectedSessionId);
+					this.assertPromptSession(cmd);
 					const state = await this.readNativeState(this.requireClient());
 					if (state.sessionId !== this.record.ompSessionId) this.applyState(state, { emit: true, allowReload: true });
-					this.assertPromptSession(cmd.expectedSessionId);
+					// A completed local slash handler may have moved the leaf without changing the native ID.
+					while (this.localHistoryCheck) await this.localHistoryCheck;
+					this.assertPromptSession(cmd);
 					const intercepted = this.tryWorkspaceCommand(cmd.text, origin);
 					if (intercepted) return await intercepted;
 				}
@@ -274,7 +286,6 @@ export class WorkspaceSession implements SessionHandle {
 	/** Stops the omp process and releases watchers; the omp transcript stays on disk. */
 	async close(): Promise<void> {
 		this.closed = true;
-		if (this.nativeBranchPending) this.invalidateNativeIdentity();
 		clearTimeout(this.stateTimer);
 		this.canvas.dispose();
 		const client = this.client;
@@ -362,8 +373,8 @@ export class WorkspaceSession implements SessionHandle {
 		this.client = null;
 		if (this.phase === "starting" || this.phase === "error") return; // spawn() reports this failure
 		this.phase = "exited";
-		if (this.nativeBranchPending) this.invalidateNativeIdentity();
 		this.admittedPrompts.clear();
+		this.extensionCommandId = undefined;
 		this.streaming = null;
 		this.runningTools.clear();
 		this.agentActive = false;
@@ -372,23 +383,35 @@ export class WorkspaceSession implements SessionHandle {
 			this.pendingUi.clear();
 			this.emitEvent({ kind: "ui_pending", pendingUi: [] });
 		}
+		// Even the same file may reopen on a different durable leaf after an exit.
+		this.invalidateHistory();
 		const tail = info.stderrTail ? `\n${info.stderrTail}` : "";
 		this.emitEvent({ kind: "notice", level: "error", message: `omp exited unexpectedly (code ${info.code ?? "?"})${tail}` });
-		this.emitEvent({ kind: "reset" });
 		this.hooks.notifyChanged();
 	}
 
 	// -- history ----------------------------------------------------------------
 
-	private async loadHistory(): Promise<void> {
+	private async loadHistory(stage?: (rows: DisplayMessage[]) => void, opaqueChange = false): Promise<boolean> {
 		const client = this.requireClient();
-		const sessionId = this.record.ompSessionId;
+		let epoch = this.historyToken;
+		const load = ++this.historyLoad;
+		const current = () => client === this.client && epoch === this.historyToken && load === this.historyLoad;
 		const install = (messages: unknown[]) => {
-			if (client !== this.client || sessionId !== this.record.ompSessionId || this.record.identityUnconfirmed) return;
-			this.installHistory(messages);
-			if (this.record.branchHistoryPending) {
-				delete this.record.branchHistoryPending;
+			if (!current()) return;
+			const rows: DisplayMessage[] = [];
+			for (const m of messages) if (isRecord(m) && typeof m.role === "string") rows.push(displayMessage(m as AgentMessage, rows.length));
+			if (stage) { stage(rows); return; }
+			const rewritten = opaqueChange || (!this.record.historyPending && !isTranscriptPrefix(this.transcript, rows));
+			this.installHistory(rows);
+			if (rewritten) {
+				epoch = this.historyToken = crypto.randomUUID();
+				this.subagents = [];
+				this.emitEvent({ kind: "reset" });
 				this.hooks.notifyChanged();
+			} else if (this.record.historyPending) {
+				this.finishHistoryRecovery();
+				epoch = this.historyToken;
 			}
 		};
 		const collected: unknown[] = [];
@@ -401,20 +424,22 @@ export class WorkspaceSession implements SessionHandle {
 					cursor = typeof page.nextCursor === "string" && page.nextCursor ? page.nextCursor : undefined;
 					if (!cursor) install(collected);
 				} });
-			} while (cursor);
+			} while (cursor && current());
 		} catch (err) {
+			if (!current()) return false;
 			if (!(err instanceof RpcError) || (err.code !== "session_busy" && err.code !== "stale_cursor")) throw err;
 			await client.request({ type: "get_messages" }, { onData: data => {
 				if (!isRecord(data) || !Array.isArray(data.messages)) throw new RpcError("Malformed get_messages response");
 				install(data.messages);
 			} });
 		}
+		return current();
 	}
 
-	private installHistory(collected: unknown[]): void {
-		const messages = collected.filter((m): m is AgentMessage => isRecord(m) && typeof m.role === "string");
+	private installHistory(rows: DisplayMessage[]): void {
 		this.openedEdits.clear();
-		this.transcript = messages.map((message, index) => displayMessage(message, index));
+		this.lastEditLeaf = undefined;
+		this.transcript = rows;
 		this.firstUserText = undefined;
 		for (const entry of this.transcript) {
 			const m = entry.message;
@@ -428,14 +453,26 @@ export class WorkspaceSession implements SessionHandle {
 		}
 	}
 
-	private async reloadHistory(kind: "reset" | "history" = "reset"): Promise<void> {
-		const client = this.client, sessionId = this.record.ompSessionId;
+	private async reloadHistory(kind: "reset" | "history" = "reset", local?: "observed" | "opaque"): Promise<void> {
+		const epoch = this.historyToken;
 		try {
-			await this.loadHistory();
-			if (client && client === this.client && sessionId === this.record.ompSessionId) this.emitEvent({ kind });
+			if (await this.loadHistory(undefined, local === "opaque")) this.emitEvent({ kind });
 		} catch (err) {
+			if (local && epoch === this.historyToken) this.invalidateHistory();
 			this.hooks.log("warn", `history reload failed: ${errorMessage(err)}`);
 		}
+	}
+
+	private checkLocalHistory(requestId?: string, refused = false): Promise<void> {
+		const client = this.client;
+		// A registered extension can even restore an old descendant whose text looks like an ordinary append.
+		const opaque = !refused && requestId !== undefined && requestId === this.extensionCommandId;
+		const check = this.reloadHistory("history", opaque ? "opaque" : "observed");
+		this.localHistoryCheck = check;
+		return check.then(() => {
+			if (this.localHistoryCheck === check) this.localHistoryCheck = undefined;
+			if (client === this.client && this.extensionCommandId === requestId) this.extensionCommandId = undefined;
+		});
 	}
 
 	// -- frames -------------------------------------------------------------------
@@ -510,7 +547,9 @@ export class WorkspaceSession implements SessionHandle {
 				return;
 			case "prompt_result":
 				if (typeof frame.id === "string") this.admittedPrompts.delete(frame.id);
-				if (frame.agentInvoked === false && frame.status === "completed") void this.reloadHistory("history");
+				if ((frame.agentInvoked === false && frame.status === "completed") || (typeof frame.id === "string" && frame.id === this.extensionCommandId)) {
+					void this.checkLocalHistory(typeof frame.id === "string" ? frame.id : undefined);
+				}
 				this.forward(frame);
 				this.scheduleStateRefresh();
 				return;
@@ -621,30 +660,38 @@ export class WorkspaceSession implements SessionHandle {
 
 	private async refreshStateNow(): Promise<void> {
 		const client = this.client;
-		if (!client || client.exited || this.closed || this.resending) return;
-		const sessionId = this.record.ompSessionId;
+		if (!client || client.exited || this.closed || this.changingHistory) return;
+		const epoch = this.historyToken;
 		try {
 			await client.request({ type: "get_state" }, { onData: data => {
-				if (client === this.client && !this.resending && sessionId === this.record.ompSessionId) this.applyState(data, { emit: true, allowReload: true });
+				if (client === this.client && !this.changingHistory && epoch === this.historyToken) this.applyState(data, { emit: true, allowReload: true });
 			} });
 		} catch (err) {
 			this.hooks.log("warn", `get_state refresh failed: ${errorMessage(err)}`);
 		}
 	}
 
-	private invalidateNativeIdentity(): void {
-		this.record.identityUnconfirmed = true;
+	private invalidateHistory(): void {
+		this.historyToken = crypto.randomUUID();
+		this.record.historyPending = true;
 		this.state = null;
 		this.installHistory([]);
 		this.subagents = [];
+		this.emitEvent({ kind: "reset" });
+		this.hooks.notifyChanged();
+	}
+
+	private finishHistoryRecovery(): void {
+		// A guard captured while the actual path was unknown must never authorize input into the recovered path.
+		this.historyToken = crypto.randomUUID();
+		delete this.record.historyPending;
 		this.hooks.notifyChanged();
 	}
 
 	private async readNativeState(client: OmpRpcClient): Promise<SlimState & { sessionId: string }> {
 		const state = await client.request({ type: "get_state" });
 		if (client !== this.client || !isRecord(state) || typeof state.sessionId !== "string" || !state.sessionId ||
-			typeof state.isStreaming !== "boolean" || typeof state.isCompacting !== "boolean" ||
-			(this.record.identityUnconfirmed && state.sessionId === this.record.ompSessionId)) throw new RpcError("Cannot identify current omp session");
+			typeof state.isStreaming !== "boolean" || typeof state.isCompacting !== "boolean") throw new RpcError("Cannot identify current omp session");
 		return state as SlimState & { sessionId: string };
 	}
 
@@ -652,19 +699,16 @@ export class WorkspaceSession implements SessionHandle {
 		if (!isRecord(data)) return;
 		const { systemPrompt: _systemPrompt, dumpTools: _dumpTools, ...rest } = data;
 		const slim: SlimState = { ...rest, isStreaming: rest.isStreaming === true, isCompacting: rest.isCompacting === true };
-		this.state = slim;
 		const sessionId = typeof slim.sessionId === "string" ? slim.sessionId : undefined;
 		if (sessionId !== undefined && sessionId !== this.record.ompSessionId) {
 			this.record.ompSessionId = sessionId;
-			if (this.record.identityUnconfirmed) this.record.branchHistoryPending = true;
-			delete this.record.identityUnconfirmed;
-			this.installHistory([]);
-			this.subagents = [];
+			this.invalidateHistory();
 			if (opts.allowReload) {
 				void this.reloadHistory();
 				void this.refreshSubagents();
 			}
 		}
+		this.state = slim;
 		if (opts.emit) this.emitEvent({ kind: "state", state: slim });
 		this.hooks.notifyChanged();
 	}
@@ -672,10 +716,10 @@ export class WorkspaceSession implements SessionHandle {
 	private async refreshSubagents(): Promise<void> {
 		const client = this.client;
 		if (!client || client.exited) return;
-		const sessionId = this.record.ompSessionId;
+		const epoch = this.historyToken;
 		try {
 			const data = await client.request({ type: "get_subagents" });
-			if (client === this.client && sessionId === this.record.ompSessionId && isRecord(data) && Array.isArray(data.subagents)) {
+			if (client === this.client && epoch === this.historyToken && isRecord(data) && Array.isArray(data.subagents)) {
 				this.subagents = data.subagents.filter((s): s is SubagentInfo => isRecord(s) && typeof s.id === "string");
 				this.emitEvent({ kind: "subagents", subagents: this.subagents });
 			}
@@ -714,13 +758,16 @@ export class WorkspaceSession implements SessionHandle {
 
 	// -- commands ---------------------------------------------------------------------
 
-	private assertPromptSession(expected: string | undefined): void {
-		if (this.record.identityUnconfirmed || (expected !== undefined && expected !== this.record.ompSessionId)) {
-			throw new WorkspaceError("The native session changed. Review the current conversation before sending; nothing was sent.", "stale_session");
+	private assertPromptSession(cmd: Extract<ClientCommand, { type: "prompt" }>, requireGuard = false): void {
+		const guarded = requireGuard || cmd.expectedSessionId !== undefined || cmd.expectedHistoryToken !== undefined;
+		if (this.record.identityUnconfirmed || this.record.historyPending || (guarded &&
+			(cmd.expectedSessionId !== this.record.ompSessionId || cmd.expectedHistoryToken !== this.historyToken))) {
+			throw new WorkspaceError("Review the current conversation before sending; nothing was sent.", "stale_session");
 		}
+		if (this.extensionCommandId) throw new WorkspaceError("A native extension command is still changing or checking the conversation", "session_busy");
 	}
 
-	private tryWorkspaceCommand(text: string, origin: CommandOrigin): Promise<unknown> | null {
+	private tryWorkspaceCommand(text: string, origin: CommandOrigin = { kind: "web" }): Promise<unknown> | null {
 		const match = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(text.trim());
 		if (!match || match[1] === undefined) return null;
 		const handler = this.hooks.resolveWorkspaceCommand(match[1]);
@@ -745,10 +792,10 @@ export class WorkspaceSession implements SessionHandle {
 	}
 
 	/** Check the parsed RPC name, not just a prefix: /model:x is a builtin, /plugin:x is a distinct extension. */
-	private rpcPromptText(text: string, editing = false): string {
+	private rpcPromptCommand(text: string, editing = false): SlashCommandInfo | undefined {
 		const trimmed = text.trimStart();
 		const token = /^\/(\S+)/.exec(trimmed)?.[1];
-		if (!token) return text;
+		if (!token) return undefined;
 		if (editing && (token === "clear" || token === "queue" || this.hooks.resolveWorkspaceCommand(token))) {
 			throw new WorkspaceError("Workspace commands cannot be sent as an edited message.", "unsupported_command");
 		}
@@ -759,17 +806,17 @@ export class WorkspaceSession implements SessionHandle {
 			const name = c.source === "builtin" ? base : token;
 			if ((c.name === name || c.aliases?.includes(name)) && (c.source === "builtin" || c.source === "skill" || customDelimiter)) {
 				if (editing && c.source !== "skill") throw new WorkspaceError("Only prompts and skill invocations can be resent from history.", "unsupported_command");
-				return editing ? text : trimmed;
+				return c;
 			}
 		}
-		if (base.includes("/")) return text; // absolute paths are prompts, not slash command names
+		if (base.includes("/")) return undefined; // absolute paths are prompts, not slash command names
 		const hint = base === "rewind" || base === "branch" ? " Use Edit on the user message you want to resend." : "";
 		throw new WorkspaceError(`/${token} is not an available omp RPC command; nothing was sent.${hint}`, "unsupported_command");
 	}
 
 	private assertResendIdle(state?: SlimState | null): void {
 		const q = state?.queuedMessages;
-		if (this.inFlightCommands || this.admittedPrompts.size || this.agentActive || this.compacting || this.runningTools.size || this.pendingUi.size ||
+		if (this.extensionCommandId || this.inFlightCommands || this.admittedPrompts.size || this.agentActive || this.compacting || this.runningTools.size || this.pendingUi.size ||
 			state?.isStreaming || state?.isCompacting || state?.isSettled === false || state?.hasPendingAsyncWork || q?.steering.length || q?.followUp.length) {
 			throw new WorkspaceError("Sending an edited message requires a settled session with no pending input", "session_busy");
 		}
@@ -778,76 +825,80 @@ export class WorkspaceSession implements SessionHandle {
 	private async runEdit(cmd: EditCommand): Promise<MessageEditSource | ResendResult> {
 		const client = this.requireClient();
 		const sourceSessionId = this.record.ompSessionId;
-		if (cmd.sourceSessionId !== sourceSessionId) throw staleSelection();
+		if (this.record.historyPending || cmd.sourceSessionId !== sourceSessionId || cmd.sourceHistoryToken !== this.historyToken) throw staleSelection();
 		// Opening Edit is read-only. Only Send reserves the process through prompt admission.
 		const sending = cmd.type === "resend_message";
 		if (sending) {
 			this.assertResendIdle();
-			this.resending = true;
+			this.changingHistory = true;
 		}
 		try {
 			const row = sending ? this.openedEdits.get(cmd.entryId) : Number.isSafeInteger(cmd.index) ? this.transcript[cmd.index] : undefined;
 			if (!row?.editKey || (!sending && row.editKey !== cmd.editKey)) throw staleSelection();
 			const history = new NativeHistory(await client.request({ type: "get_entries" }));
 			const state = await this.readNativeState(client);
-			if ((!sending && this.resending) || this.record.ompSessionId !== sourceSessionId) throw staleSelection();
+			if ((!sending && this.changingHistory) || cmd.sourceHistoryToken !== this.historyToken) throw staleSelection();
 			if (sending || state.sessionId !== sourceSessionId) this.applyState(state, { emit: true, allowReload: true });
 			if (state.sessionId !== sourceSessionId) throw staleSelection();
 			if (sending) this.assertResendIdle(state);
+			if (this.lastEditLeaf !== undefined && !history.continuesFrom(this.lastEditLeaf)) {
+				this.invalidateHistory();
+				void this.reloadHistory("history");
+				throw staleSelection();
+			}
 			const sourceTranscript = this.transcript;
 			if (sourceTranscript[row.index] !== row) throw staleSelection();
 			const source = history.editSource(row, sourceTranscript, sending ? cmd.entryId : undefined);
 			if (!sending) {
 				this.openedEdits.set(source.entryId, row);
+				this.lastEditLeaf = history.leafId;
 				return source;
 			}
 			if (typeof cmd.text !== "string" || (!cmd.text.trim() && !source.images.length)) throw new WorkspaceError("Enter a message to send.", "invalid_message");
-			const prompt = client.prepareRequest({ type: "prompt", message: this.rpcPromptText(cmd.text, true), ...(source.images.length ? { images: source.images } : {}) });
-			this.nativeBranchPending = true;
+			this.rpcPromptCommand(cmd.text, true);
+			const prompt = client.prepareRequest({ type: "prompt", message: cmd.text, ...(source.images.length ? { images: source.images } : {}) });
 			let data: unknown;
 			try {
-				data = await client.request({ type: "branch", entryId: cmd.entryId }, { timeoutMs: null, onData: response => {
-					this.nativeBranchPending = false;
-					if (!isRecord(response) || response.cancelled !== true) this.invalidateNativeIdentity();
-					else if (this.closed) delete this.record.identityUnconfirmed; // a confirmed cancellation still owns the source
+				data = await client.request({ type: "navigate_tree", entryId: source.entryId, summarize: false }, { timeoutMs: null, onData: result => {
+					// Rotate before another frame, callback or snapshot can treat old rows as the new conversation.
+					if (!isRecord(result) || result.cancelled !== true) this.invalidateHistory();
 				} });
 			} catch (err) {
-				// A native hook/rebuild may fail *after* switching files. An error ACK alone is not proof of rollback.
-				const current = await this.readNativeState(client).catch(() => null);
-				if (current?.sessionId === sourceSessionId) throw err;
-				this.invalidateNativeIdentity();
-				this.emitEvent({ kind: "reset" });
-				throw new WorkspaceError(`Could not confirm the branch outcome: ${errorMessage(err)}. Inspect history before retrying.`, "rewind_unknown");
-			} finally {
-				this.nativeBranchPending = false;
+				// Native documented refusals do not move the leaf. A failing hook or lost ACK may have moved it.
+				if (err instanceof RpcError && err.command === "navigate_tree" &&
+					(err.code === "session_busy" || err.code === "entry_not_found" || err.code === "ask_reanswer_unsupported")) throw err;
+				if (this.historyToken === cmd.sourceHistoryToken) this.invalidateHistory();
+				throw new WorkspaceError(`Could not confirm the tree navigation: ${errorMessage(err)}. Reload this conversation; no edited prompt was sent.`, "rewind_unknown");
 			}
 			if (!isRecord(data) || typeof data.cancelled !== "boolean") {
-				this.emitEvent({ kind: "reset" });
-				throw new WorkspaceError("omp returned an unreadable branch result; check saved sessions before retrying.", "rewind_unknown");
+				throw new WorkspaceError("Unreadable tree navigation result. Reload this conversation; no edited prompt was sent.", "rewind_unknown");
 			}
 			if (data.cancelled) return { status: "cancelled" };
 			try {
-				const child = await this.readNativeState(client);
-				const childId = child.sessionId;
-				this.applyState(child, { emit: true, allowReload: false });
-				this.emitEvent({ kind: "reset" });
-				await this.loadHistory();
+				const current = await this.readNativeState(client);
+				if (current.sessionId !== sourceSessionId || current.sessionFile !== state.sessionFile) throw staleSelection();
+				this.applyState(current, { emit: true, allowReload: false });
+				this.assertResendIdle(current);
+				const pendingRows = this.transcript, pendingLength = pendingRows.length;
+				let checkedRows: DisplayMessage[] | undefined;
+				if (!await this.loadHistory(rows => { checkedRows = rows; }) || !checkedRows) throw staleSelection();
+				// Recheck after paging: a hook can have started work or switched files during the reload.
+				const final = await this.readNativeState(client);
+				if (final.sessionId !== sourceSessionId || final.sessionFile !== state.sessionFile) throw staleSelection();
+				const restored = new NativeHistory(await client.request({ type: "get_entries" }));
+				restored.assertNavigationFrom(history, source.entryId, sourceTranscript, row.index, checkedRows);
+				if (this.transcript !== pendingRows || pendingRows.length !== pendingLength) throw staleSelection();
+				this.assertResendIdle(final);
+				this.rpcPromptCommand(cmd.text, true);
+				this.lastError = undefined;
+				this.installHistory(checkedRows);
+				this.finishHistoryRecovery();
 				this.emitEvent({ kind: "history" });
 				void this.refreshSubagents();
-				this.lastError = undefined;
-				// Hooks may have started work or changed sessions. Dispatch only into the identified, idle child.
-				const current = await this.readNativeState(client);
-				if (current.sessionId !== childId) {
-					this.applyState(current, { emit: true, allowReload: true });
-					throw staleSelection();
-				}
-				this.assertResendIdle(current);
-				assertRestoredContext(sourceTranscript, row.index, this.transcript);
-				this.rpcPromptText(cmd.text, true);
 			} catch (err) {
-				const historyError = `Branch created, but the edit could not be sent: ${errorMessage(err)}`;
+				const historyError = `Tree navigation completed, but the edit was not sent: ${errorMessage(err)}`;
 				this.lastError = historyError;
-				if (this.record.identityUnconfirmed) this.emitEvent({ kind: "reset" });
+				this.invalidateHistory();
 				this.emitEvent({ kind: "notice", level: "warning", message: historyError });
 				this.hooks.notifyChanged();
 				return { status: "not_sent", reason: historyError };
@@ -858,23 +909,33 @@ export class WorkspaceSession implements SessionHandle {
 			} catch (err) {
 				// Only an explicit native rejection proves that the prompt was never admitted.
 				if (err instanceof RpcError && err.command === "prompt") return { status: "not_sent", reason: err.message };
-				throw new WorkspaceError(`Lost the prompt acknowledgement: ${errorMessage(err)}. Check the branch; do not resend automatically.`, "rewind_unknown");
+				throw new WorkspaceError(`Lost the prompt acknowledgement: ${errorMessage(err)}. Check this conversation; do not resend automatically.`, "rewind_unknown");
 			}
 		} finally {
-			if (sending) this.resending = false;
+			if (sending) this.changingHistory = false;
 		}
 	}
 
-	private async dispatchPrompt(client: OmpRpcClient, prompt: PreparedRequest): Promise<unknown> {
-		const data = await client.sendPrepared(prompt, { timeoutMs: null, onData: (response, requestId) => {
-			// A rejected ticket may emit prompt_result too. Retire only the matching admission.
-			if (!isRecord(response) || response.agentInvoked !== false) this.admittedPrompts.add(requestId);
-		} });
-		if (isRecord(data) && data.agentInvoked === false) {
-			void this.reloadHistory("history");
-			this.scheduleStateRefresh();
+	private async dispatchPrompt(client: OmpRpcClient, prompt: PreparedRequest, extension = false): Promise<unknown> {
+		if (this.extensionCommandId || (extension && (this.inFlightCommands > 1 || this.admittedPrompts.size || this.agentActive))) {
+			throw new WorkspaceError("A native extension command needs exclusive input until its conversation is known", "session_busy");
 		}
-		return data;
+		if (extension) this.extensionCommandId = prompt.id;
+		let check: Promise<void> | undefined;
+		try {
+			const data = await client.sendPrepared(prompt, { timeoutMs: null, onData: (response, requestId) => {
+				if (!isRecord(response) || response.agentInvoked !== false) this.admittedPrompts.add(requestId);
+				else check = this.checkLocalHistory(requestId);
+			} });
+			if (check) {
+				this.scheduleStateRefresh();
+				if (extension) await check;
+			}
+			return data;
+		} catch (err) {
+			if (extension && client === this.client) await this.checkLocalHistory(prompt.id, err instanceof RpcError && err.command === "prompt");
+			throw err;
+		}
 	}
 
 	private async runCommand(cmd: Exclude<ClientCommand, EditCommand>): Promise<unknown> {
@@ -883,7 +944,7 @@ export class WorkspaceSession implements SessionHandle {
 			case "reload_history": {
 				const state = await this.readNativeState(client);
 				this.applyState(state, { emit: true, allowReload: false });
-				await this.loadHistory();
+				if (!await this.loadHistory()) throw staleSelection();
 				this.lastError = undefined;
 				this.hooks.notifyChanged();
 				this.emitEvent({ kind: "history" });
@@ -891,27 +952,38 @@ export class WorkspaceSession implements SessionHandle {
 				return { sessionId: state.sessionId };
 			}
 			case "prompt": {
+				if (this.extensionCommandId) throw new WorkspaceError("A native extension command is in progress", "session_busy");
 				const trimmed = cmd.text.trim();
 				// /clear itself is TUI-only; sending that string as an RPC prompt can invoke the model instead.
 				if (trimmed === "/clear" && !cmd.images?.length) {
-					const result = await client.request({ type: "clear_context" });
-					await this.reloadHistory("history");
-					this.scheduleStateRefresh();
-					return result;
+					if (this.inFlightCommands > 1) throw new WorkspaceError("Another command is in progress", "session_busy");
+					this.changingHistory = true;
+					const epoch = this.historyToken;
+					try {
+						const result = await client.request({ type: "clear_context" }, { onData: () => this.invalidateHistory() });
+						await this.reloadHistory("history");
+						this.scheduleStateRefresh();
+						return result;
+					} catch (err) {
+						if (epoch === this.historyToken && !(err instanceof RpcError && err.code === "session_busy")) this.invalidateHistory();
+						throw err;
+					} finally {
+						this.changingHistory = false;
+					}
 				}
 				const queueMatch = /^\/queue\s+([\s\S]+)$/.exec(trimmed);
-				const payload: JsonRecord = { type: "prompt" };
+				const text = queueMatch?.[1] ?? cmd.text;
+				const command = this.rpcPromptCommand(text);
+				const payload: JsonRecord = { type: "prompt", message: command ? text.trimStart() : text };
 				if (queueMatch?.[1] !== undefined) {
-					payload.message = this.rpcPromptText(queueMatch[1]);
 					payload.streamingBehavior = "followUp";
 				} else {
-					payload.message = this.rpcPromptText(cmd.text);
 					const status = this.deriveStatus();
 					const busy = status === "running" || status === "waiting";
 					if (cmd.mode !== undefined || busy) payload.streamingBehavior = cmd.mode ?? "steer";
 				}
 				if (cmd.images !== undefined && cmd.images.length > 0) payload.images = cmd.images;
-				return await this.dispatchPrompt(client, client.prepareRequest(payload));
+				return await this.dispatchPrompt(client, client.prepareRequest(payload), command?.source === "extension");
 			}
 			case "abort":
 				return await client.request({ type: "abort" });

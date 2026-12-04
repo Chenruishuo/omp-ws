@@ -39,7 +39,7 @@ The wire contract is code: `src/shared/protocol.ts` (browser/server/Feishu types
 
 - A session is created with a fresh lowercase UUID `id`; omp is spawned as
   `omp --mode rpc-ui --session-id <id> --cwd <cwd> [--preset P] [--model M] [--thinking L] --append-system-prompt <workspace prompt>`.
-  Resuming an existing omp session passes `--session-id <resumeSessionId>` (open-or-create). A workspace `id` is a stable URL; it initially uses the native session ID when available, but can differ when the original is reopened after a rewind. Launch overrides apply on first start, not on subsequent respawns.
+  Resuming an existing omp session passes `--session-id <resumeSessionId>` (open-or-create). The workspace `id` is a stable URL and need not equal the native session ID. Launch overrides apply on first start, not on subsequent respawns.
   If an explicitly resumed conversation still has an accessible recorded directory, that is the workspace cwd; otherwise the launch cwd is used.
 - Startup sequence after `ready`: `negotiate_protocol {2}` →
   `set_event_filter {events:null, messageUpdates:"delta"}` → `set_ask_dialog {enabled:true}` →
@@ -47,7 +47,7 @@ The wire contract is code: `src/shared/protocol.ts` (browser/server/Feishu types
   `get_state` → `get_available_commands` → `get_subagents` → load history with
   `get_messages_page` (cursor loop; on `session_busy` or `stale_cursor` fall back to `get_messages`).
 - A bare `/clear` uses RPC `clear_context`, not an agent prompt. Same-session history refreshes notify the browser without ending an unrelated Feishu turn.
-- **Edit → Send** is the workspace's history-editing entry point. Opening the editor only reads the selected message. Sending uses native `branch` at that user entry and submits the edited text and original attachments after verifying the child context. `ompSessionId` changes, the workspace URL does not, and the source stays available through Resume. This matches the session-file behavior of CLI `/branch` (alias `/rewind`), not the same-file navigation performed by `/tree`.
+- **Edit → Send** uses `navigate_tree` at the selected user entry without requesting a summary, then sends the edited text and original attachments in that same session. Opening the editor is read-only. The old continuation remains in the native tree but is not input to the new turn. Browser and Feishu prompts bind to the native session ID **and** an opaque history token so an input prepared before a workspace edit cannot slip onto its new path.
 - Processes are spawned **lazily**: sessions restored from `state.json` start as
   `dormant` and spawn on first `snapshot()` / `command()`. A process that exits
   unexpectedly turns the session `exited`; the next snapshot/command respawns it

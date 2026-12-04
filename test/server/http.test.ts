@@ -189,7 +189,12 @@ describe("http server", () => {
 		if (snapshot.t !== "snapshot") throw new Error("unreachable");
 		expect(snapshot.snapshot.summary.status).toBe("idle");
 
-		ws.ws.send(JSON.stringify({ t: "cmd", reqId: "r1", sessionId: summary.id, cmd: { type: "prompt", text: "SAY over websocket" } }));
+		const { ompSessionId: expectedSessionId, historyToken: expectedHistoryToken } = snapshot.snapshot.summary;
+		for (const [reqId, partialGuard] of [["unguarded", {}], ["old-client", { expectedSessionId }], ["token-only", { expectedHistoryToken }]] as const) {
+			ws.ws.send(JSON.stringify({ t: "cmd", reqId, sessionId: summary.id, cmd: { type: "prompt", text: "not admitted", ...partialGuard } }));
+			expect(await ws.waitForFrame(f => f.t === "cmd_result" && f.reqId === reqId)).toMatchObject({ ok: false, code: "stale_session" });
+		}
+		ws.ws.send(JSON.stringify({ t: "cmd", reqId: "r1", sessionId: summary.id, cmd: { type: "prompt", text: "SAY over websocket", expectedSessionId, expectedHistoryToken } }));
 		const result = await ws.waitForFrame(f => f.t === "cmd_result" && f.reqId === "r1");
 		if (result.t !== "cmd_result") throw new Error("unreachable");
 		expect(result.ok).toBe(true);
