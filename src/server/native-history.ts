@@ -66,27 +66,54 @@ function represents(row: DisplayMessage | undefined, e: Entry): boolean {
 	return isRecord(message) && typeof message.role === "string" && sameContextItem(row, { index: row.index, message: slimMessage(message as AgentMessage) });
 }
 
+function requiredAfterCompaction(e: Entry): boolean {
+	if (e.type === "custom_message") return editable(e, true);
+	if (e.type !== "message" || !isRecord(e.message)) return false;
+	const m = e.message;
+	return editable(m) || (m.role === "assistant" && (m.stopReason === "stop" || m.stopReason === "length") &&
+		Array.isArray(m.content) && m.content.length > 0 && m.content.every(b => isRecord(b) && b.type === "text"));
+}
+
 /** Native append-history includes abandoned siblings, bookkeeping, and ancestors before /clear. */
 export class NativeHistory {
 	readonly leafId: string | null;
-	private readonly byId = new Map<string, Entry>();
+	private readonly entries: Entry[];
+	private readonly positions = new Map<string, number>();
 
-	constructor(tree: unknown) {
+	constructor(tree: unknown, private readonly since?: string) {
 		if (!isRecord(tree) || !Array.isArray(tree.entries) || (tree.leafId !== null && typeof tree.leafId !== "string")) {
 			throw new RpcError("Malformed get_entries response");
 		}
 		this.leafId = tree.leafId;
-		for (const e of tree.entries) {
-			if (!isRecord(e) || typeof e.id !== "string" || this.byId.has(e.id)) throw new RpcError("Malformed native history entry");
-			this.byId.set(e.id, e as Entry);
+		this.entries = tree.entries as Entry[];
+		for (let i = 0; i < this.entries.length; i++) {
+			const e = this.entries[i];
+			if (!isRecord(e) || typeof e.id !== "string" || this.positions.has(e.id)) throw new RpcError("Malformed native history entry");
+			this.positions.set(e.id, i);
 		}
+	}
+
+	get cursor(): string | undefined { return this.entries.at(-1)?.id ?? this.since; }
+
+	/** To reread an opened target including any in-place edits to its attachments. */
+	beforeEntry(id: string): string | undefined {
+		const pos = this.positions.get(id);
+		if (pos === undefined) throw staleSelection();
+		return this.entries[pos - 1]?.id ?? this.since;
+	}
+
+	private entry(id: unknown): Entry | undefined {
+		const pos = typeof id === "string" ? this.positions.get(id) : undefined;
+		return pos === undefined ? undefined : this.entries[pos];
 	}
 
 	private *path(from = this.leafId): Generator<Entry> {
 		let id: unknown = from;
 		for (let n = 0; id !== null; n++) {
-			const e = typeof id === "string" ? this.byId.get(id) : undefined;
-			if (!e || n >= this.byId.size) throw new RpcError("Broken native history path");
+			const e = this.entry(id);
+			// A partial read can prove only membership within the returned suffix.
+			if (!e && this.since && typeof id === "string") return;
+			if (!e || n >= this.entries.length) throw new RpcError("Broken native history path");
 			yield e;
 			id = e.parentId;
 		}
@@ -101,17 +128,25 @@ export class NativeHistory {
 		return leaf === null;
 	}
 
-	/** Check both the durable parent (allowing new hook entries) and the actual model conversation. */
-	assertNavigationFrom(before: NativeHistory, selected: string, source: DisplayMessage[], cut: number, rows: DisplayMessage[]): void {
-		const parent = before.byId.get(selected)?.parentId;
+	/** False requests a full post-hook read: the live context needs proof against retained native ancestors. */
+	verifyNavigationFrom(before: NativeHistory, selected: string, source: DisplayMessage[], cut: number, rows: DisplayMessage[]): boolean {
+		const parent = before.entry(selected)?.parentId;
 		if (parent !== null && typeof parent !== "string") throw staleSelection();
-		let prefix = rows.length, reached = parent === null;
-		for (const e of this.path()) {
-			if (e.id === parent) { reached = true; break; }
-			if (before.byId.has(e.id) || e.type === "reset_boundary") throw staleSelection();
+		// Only entries appended AFTER the pre-navigation read can be hook additions. An old sibling is
+		// never a valid destination, even when its contents look exactly like an independent hook notice.
+		const cursor = before.cursor;
+		if (cursor === undefined) throw staleSelection();
+		const boundary = this.since === cursor ? -1 : this.positions.get(cursor);
+		if (boundary === undefined) throw staleSelection();
+		let prefix = rows.length, id: unknown = this.leafId;
+		for (let n = 0; id !== parent; n++) {
+			const pos = typeof id === "string" ? this.positions.get(id) : undefined;
+			if (pos === undefined || pos <= boundary || n >= this.entries.length) throw staleSelection();
+			const e = this.entries[pos]!;
+			if (e.type === "reset_boundary") throw staleSelection();
 			if (represents(rows[prefix - 1], e)) prefix--;
+			id = e.parentId;
 		}
-		if (!reached) throw staleSelection();
 		// A compaction appended AFTER this target used to project a summary in place of its earlier ancestors.
 		let crossedCompaction = false;
 		for (const e of before.path()) {
@@ -119,7 +154,8 @@ export class NativeHistory {
 			if (e.type === "compaction") { crossedCompaction = true; break; }
 		}
 		if (crossedCompaction || prefix !== cut || !isTranscriptPrefix(source, rows, cut)) {
-			this.assertAncestorContext(parent, rows, prefix);
+			if (this.since !== undefined) return false;
+			this.assertAncestorContext(parent, rows, prefix, crossedCompaction);
 			if (!crossedCompaction) {
 				// Rebuild can sanitize failed/incomplete work even without compaction. It must still retain
 				// the user's earlier requests and completed text replies; a truncated hook context is not a restore.
@@ -138,19 +174,35 @@ export class NativeHistory {
 		for (let i = prefix; i < rows.length; i++) for (let j = cut; j < source.length; j++) {
 			if (sameContextItem(rows[i]!, source[j]!)) throw staleSelection();
 		}
+		return true;
 	}
 
-	private assertAncestorContext(parent: string | null, rows: DisplayMessage[], count: number): void {
+	private assertAncestorContext(parent: string | null, rows: DisplayMessage[], count: number, crossedCompaction: boolean): void {
 		let compaction: Entry | undefined;
+		let missingKeptTurn = false;
 		for (const e of this.path(parent)) {
 			if (e.type === "reset_boundary") break;
 			// The native context projection can omit raw entries (e.g. a failed assistant or incomplete tool batch).
 			// Prove every returned live row belongs to the retained path, in order; do not reimplement those filters.
 			if (represents(rows[count - 1], e)) count--;
 			else if (e.type === "compaction" && !compaction) compaction = e;
-			if (e.id === compaction?.firstKeptEntryId) break;
+			else if (crossedCompaction && requiredAfterCompaction(e)) {
+				if (!compaction) throw staleSelection(); // after the retained summary, or no summary at all
+				missingKeptTurn = true;
+			}
+			if (e.id === compaction?.firstKeptEntryId) {
+				// A provider replacement can stand in for the original kept turns. A regular summary
+				// cannot: everything down to its actual first-kept ancestor is still in the live window.
+				const preserve = compaction.preserveData;
+				if (missingKeptTurn && !(isRecord(preserve) && isRecord(preserve.openaiRemoteCompaction))) throw staleSelection();
+				break;
+			}
 		}
-		if (compaction && rows[count - 1]?.message.role === "compactionSummary" && rows[count - 1]?.message.summary === compaction.summary) count--;
+		if (compaction) {
+			const summary = rows[count - 1]?.message;
+			if (summary?.role === "compactionSummary" && summary.summary === compaction.summary) count--;
+			else if (crossedCompaction) throw staleSelection();
+		}
 		if (count !== 0) throw staleSelection();
 	}
 
@@ -159,10 +211,10 @@ export class NativeHistory {
 		let match: Entry | undefined;
 		const id = openedId ?? (row.editKey?.startsWith("entry:") ? row.editKey.slice(6) : undefined);
 		if (id !== undefined) {
-			match = this.byId.get(id);
+			match = this.entry(id);
 			if (!match || !matches(row, match)) throw staleSelection();
 		} else {
-			for (const e of this.byId.values()) {
+			for (const e of this.entries) {
 				if (!matches(row, e)) continue;
 				if (match) throw staleSelection();
 				match = e;

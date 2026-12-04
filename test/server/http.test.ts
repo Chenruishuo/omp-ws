@@ -26,11 +26,11 @@ interface Stack {
 	base: string;
 }
 
-async function makeStack(password?: string): Promise<Stack> {
+async function makeStack(password?: string, distDir?: string): Promise<Stack> {
 	const stateDir = tempDir("omp-ws-http-");
 	const hub = await Hub.load({ stateDir, ompPath: FAKE_OMP, sessionStoreRoot: join(stateDir, "sessions"), log: () => {} });
 	const auth = new Auth({ ...(password !== undefined ? { password } : {}), listenHost: "127.0.0.1" });
-	const http = startHttpServer({ hub, auth, hostname: "127.0.0.1", port: 0, version: "test", distDir: join(stateDir, "no-dist"), log: () => {} });
+	const http = startHttpServer({ hub, auth, hostname: "127.0.0.1", port: 0, version: "test", distDir: distDir ?? join(stateDir, "no-dist"), log: () => {} });
 	cleanups.push(async () => {
 		await http.stop();
 		await hub.stop();
@@ -128,6 +128,37 @@ describe("http server", () => {
 		const spa = await fetch(`${s.base}/some/client/route`);
 		expect(spa.status).toBe(200);
 		expect(await spa.text()).toContain("bun run build:web");
+	});
+
+	test("public bundles negotiate gzip, reject stale validators after a rebuild, and leave API data uncached", async () => {
+		const dist = tempDir("omp-ws-static-"), file = join(dist, "main.js");
+		const body = "console.log(1);\n".repeat(100);
+		await Bun.write(file, body);
+		await Bun.write(`${file}.gz`, Bun.gzipSync(Buffer.from(body)));
+		const s = await makeStack(undefined, dist);
+		const get = (headers: Record<string, string>) => fetch(`${s.base}/main.js`, { headers });
+		const zipped = await get({ "Accept-Encoding": "gzip" });
+		expect(zipped.headers.get("Content-Encoding")).toBe("gzip");
+		expect(zipped.headers.get("Content-Type")).toContain("javascript");
+		expect(zipped.headers.get("Vary")).toBe("Accept-Encoding");
+		expect(await zipped.text()).toBe(body);
+		for (const encoding of ["*;q=1, gzip;q=0", "gzip;q=0.1, identity;q=1"]) {
+			const plain = await get({ "Accept-Encoding": encoding });
+			expect(plain.headers.get("Content-Encoding")).toBeNull();
+			expect(await plain.text()).toBe(body);
+		}
+		const etag = zipped.headers.get("ETag")!;
+		const cached = await get({ "If-None-Match": `"other", ${etag}` });
+		expect(cached.status).toBe(304);
+		expect(await cached.text()).toBe("");
+		await Bun.write(file, "changed!");
+		const updated = await get({ "Accept-Encoding": "gzip", "If-None-Match": etag });
+		expect(await updated.text()).toBe("changed!");
+		expect(updated.headers.get("Content-Encoding")).toBeNull();
+		expect(updated.headers.get("ETag")).not.toBe(etag);
+		const api = await fetch(`${s.base}/api/sessions`, { headers: { "If-None-Match": "*" } });
+		expect(api.status).toBe(200);
+		expect(api.headers.get("Cache-Control")).toContain("no-store");
 	});
 
 	test("Host check returns 421 for non-loopback hosts, even without a password", async () => {

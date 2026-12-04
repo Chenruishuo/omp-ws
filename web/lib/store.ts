@@ -89,6 +89,8 @@ export class App {
 	currentId: string | null = null;
 	snapshot: SessionSnapshot | null = null;
 	private transcript: DisplayedHistory | null = null;
+	/** Last authoritative history notice on the current tab/connection, not the snapshot it requested. */
+	private historyNotice: Extract<SessionEvent, { kind: "history" }> | null = null;
 
 	boards: Record<string, BoardState> = {};
 	toasts: Toast[] = [];
@@ -204,6 +206,7 @@ export class App {
 			if (this.ws !== ws) return;
 			this.ws = null;
 			this.transcript = null;
+			this.historyNotice = null;
 			if (this.pingTimer) {
 				clearInterval(this.pingTimer);
 				this.pingTimer = null;
@@ -285,9 +288,11 @@ export class App {
 	}
 
 	async reloadHistory(sessionId: string): Promise<void> {
+		const previous = this.historyNotice;
 		await this.cmd({ type: "reload_history" }, sessionId);
-		// A failed native startup can drop the subscription, so the history event alone isn't sufficient.
-		if (this.currentId === sessionId) this.subscribeTranscript(sessionId);
+		// A subscribed client already requested a fresh snapshot on the history notice, which
+		// precedes the command result. If startup lost the subscription, restore it explicitly.
+		if (this.currentId === sessionId && (!this.historyNotice || this.historyNotice === previous)) this.subscribeTranscript(sessionId);
 	}
 
 	private subscribeTranscript(sessionId: string): void {
@@ -401,10 +406,14 @@ export class App {
 				if (snap) snap.summary = event.summary;
 				break;
 			case "history":
+				this.historyNotice = event;
+				this.subscribeTranscript(sessionId);
+				break;
 			case "reset":
 				this.subscribeTranscript(sessionId);
 				break;
 			case "notice":
+				if (event.level === "error") this.historyNotice = null; // a failed subscribe is reported as a notice
 				this.toast(event.level, event.message);
 				break;
 		}
@@ -479,8 +488,15 @@ export class App {
 	}
 
 	private appendMessage(snap: SessionSnapshot, message: DisplayMessage): void {
-		if (snap.messages.some(m => m.index === message.index)) return;
-		snap.messages = [...snap.messages, message].sort((a, b) => a.index - b.index);
+		const rows = snap.messages;
+		const last = rows.at(-1);
+		if (!last || last.index < message.index) {
+			snap.messages = [...rows, message];
+		} else {
+			const i = rows.findIndex(row => row.index >= message.index);
+			if (rows[i]!.index === message.index) return;
+			snap.messages = rows.toSpliced(i, 0, message);
+		}
 		if (
 			message.message.role === "assistant" &&
 			snap.streaming &&
@@ -497,6 +513,7 @@ export class App {
 		if (this.currentId) this.send({ t: "unsubscribe", sessionId: this.currentId });
 		this.currentId = id;
 		this.snapshot = null;
+		this.historyNotice = null;
 		if (this.modal?.kind !== "new-session") this.modal = null;
 		this.mobilePane = "chat";
 		this.phoneSidebar = false;

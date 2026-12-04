@@ -125,9 +125,10 @@ export class WorkspaceSession implements SessionHandle {
 
 	private historyToken = crypto.randomUUID();
 	private historyLoad = 0;
+	private smallNativeHistory = false;
 	private localHistoryCheck: Promise<void> | undefined;
 	private extensionCommandId: string | undefined;
-	private readonly openedEdits = new Map<string, DisplayMessage>();
+	private readonly openedEdits = new Map<string, { row: DisplayMessage; since?: string; sessionFile?: string }>();
 	private lastEditLeaf: string | null | undefined;
 	private transcript: DisplayMessage[] = [];
 	private firstUserText: string | undefined;
@@ -254,7 +255,7 @@ export class WorkspaceSession implements SessionHandle {
 				if (cmd.type === "prompt" && cmd.expectedSessionId !== undefined) {
 					this.assertPromptSession(cmd);
 					const state = await this.readNativeState(this.requireClient());
-					if (state.sessionId !== this.record.ompSessionId) this.applyState(state, { emit: true, allowReload: true });
+					if (this.nativeIdentityChanged(state.sessionId, state.sessionFile)) this.applyState(state, { emit: true, allowReload: true });
 					// A completed local slash handler may have moved the leaf without changing the native ID.
 					while (this.localHistoryCheck) await this.localHistoryCheck;
 					this.assertPromptSession(cmd);
@@ -330,6 +331,7 @@ export class WorkspaceSession implements SessionHandle {
 		client.onFrame(frame => { if (this.client === client) this.handleFrame(frame); });
 		client.onExit(info => this.handleExit(client, info));
 		this.client = client;
+		this.smallNativeHistory = false; // a respawn can open a different durable path
 		try {
 			await client.start();
 			await client.request({ type: "set_event_filter", events: null, messageUpdates: "delta" });
@@ -397,10 +399,16 @@ export class WorkspaceSession implements SessionHandle {
 		let epoch = this.historyToken;
 		const load = ++this.historyLoad;
 		const current = () => client === this.client && epoch === this.historyToken && load === this.historyLoad;
-		const install = (messages: unknown[]) => {
-			if (!current()) return;
-			const rows: DisplayMessage[] = [];
+		let bytes = 0;
+		const rows: DisplayMessage[] = [];
+		const collect = (messages: unknown[]) => {
 			for (const m of messages) if (isRecord(m) && typeof m.role === "string") rows.push(displayMessage(m as AgentMessage, rows.length));
+		};
+		const install = () => {
+			if (!current()) return;
+			// Stay within the native page byte budget: a larger monolithic response would often need
+			// base64 chunking/spooling, which costs more than the saved local RPC round trips.
+			this.smallNativeHistory = bytes <= 768 * 1024;
 			if (stage) { stage(rows); return; }
 			const rewritten = opaqueChange || (!this.record.historyPending && !isTranscriptPrefix(this.transcript, rows));
 			this.installHistory(rows);
@@ -414,24 +422,40 @@ export class WorkspaceSession implements SessionHandle {
 				epoch = this.historyToken;
 			}
 		};
-		const collected: unknown[] = [];
+		const readAll = () => client.request({ type: "get_messages" }, { onData: (data, _id, size) => {
+			if (!isRecord(data) || !Array.isArray(data.messages)) throw new RpcError("Malformed get_messages response");
+			if (!current()) return;
+			bytes = size;
+			rows.length = 0; // never combine a stale page prefix with a fresh snapshot
+			collect(data.messages);
+			install();
+		} });
+		// Unknown/large histories use native byte-budgeted pages. A previously modest snapshot can
+		// usually be refreshed in one atomic read. A growth past the negotiated cap still falls back.
+		if (!opaqueChange && this.smallNativeHistory && client.protocolVersion === 2) {
+			try { await readAll(); return current(); }
+			catch (err) {
+				if (!current()) return false;
+				if (!(err instanceof RpcError) || err.command !== "get_messages" || err.message !== "RPC response exceeded the transport limit") throw err;
+				this.smallNativeHistory = false;
+			}
+		}
 		let cursor: string | undefined;
 		try {
 			do {
-				await client.request({ type: "get_messages_page", cursor, limit: 100 }, { onData: page => {
+				await client.request({ type: "get_messages_page", cursor, limit: 256 }, { onData: (page, _id, size) => {
 					if (!isRecord(page) || !Array.isArray(page.messages)) throw new RpcError("Malformed get_messages_page response");
-					collected.push(...page.messages);
+					if (!current()) return;
+					bytes += size;
+					collect(page.messages);
 					cursor = typeof page.nextCursor === "string" && page.nextCursor ? page.nextCursor : undefined;
-					if (!cursor) install(collected);
+					if (!cursor) install();
 				} });
 			} while (cursor && current());
 		} catch (err) {
 			if (!current()) return false;
 			if (!(err instanceof RpcError) || (err.code !== "session_busy" && err.code !== "stale_cursor")) throw err;
-			await client.request({ type: "get_messages" }, { onData: data => {
-				if (!isRecord(data) || !Array.isArray(data.messages)) throw new RpcError("Malformed get_messages response");
-				install(data.messages);
-			} });
+			await readAll();
 		}
 		return current();
 	}
@@ -609,6 +633,7 @@ export class WorkspaceSession implements SessionHandle {
 	private commitMessage(frame: OmpFrame): void {
 		const message = frame.message;
 		if (!isRecord(message) || typeof message.role !== "string") return;
+		this.smallNativeHistory = false; // an appended message may be arbitrarily large
 		const messageId = typeof frame.messageId === "string" ? frame.messageId : undefined;
 		const display = displayMessage(message as AgentMessage, this.transcript.length, frame.entryId);
 		const slim = display.message;
@@ -695,12 +720,17 @@ export class WorkspaceSession implements SessionHandle {
 		return state as SlimState & { sessionId: string };
 	}
 
+	private nativeIdentityChanged(sessionId: string, sessionFile: unknown): boolean {
+		return sessionId !== this.record.ompSessionId || (this.state !== null && this.state.sessionFile !== sessionFile);
+	}
+
 	private applyState(data: unknown, opts: { emit: boolean; allowReload: boolean }): void {
 		if (!isRecord(data)) return;
 		const { systemPrompt: _systemPrompt, dumpTools: _dumpTools, ...rest } = data;
 		const slim: SlimState = { ...rest, isStreaming: rest.isStreaming === true, isCompacting: rest.isCompacting === true };
 		const sessionId = typeof slim.sessionId === "string" ? slim.sessionId : undefined;
-		if (sessionId !== undefined && sessionId !== this.record.ompSessionId) {
+		if (sessionId !== undefined && this.nativeIdentityChanged(sessionId, slim.sessionFile)) {
+			this.smallNativeHistory = false;
 			this.record.ompSessionId = sessionId;
 			this.invalidateHistory();
 			if (opts.allowReload) {
@@ -833,15 +863,29 @@ export class WorkspaceSession implements SessionHandle {
 			this.changingHistory = true;
 		}
 		try {
-			const row = sending ? this.openedEdits.get(cmd.entryId) : Number.isSafeInteger(cmd.index) ? this.transcript[cmd.index] : undefined;
+			const opened = sending ? this.openedEdits.get(cmd.entryId) : undefined;
+			const row = sending ? opened?.row : Number.isSafeInteger(cmd.index) ? this.transcript[cmd.index] : undefined;
 			if (!row?.editKey || (!sending && row.editKey !== cmd.editKey)) throw staleSelection();
-			const history = new NativeHistory(await client.request({ type: "get_entries" }));
+			// Open needs all siblings to disambiguate legacy rows. Send rereads the target and everything
+			// after it: /shake can change attachment bytes in place without changing any IDs or the leaf.
+			const since = opened?.since;
+			let history: NativeHistory;
+			try {
+				history = new NativeHistory(await client.request({ type: "get_entries", since }), since);
+			} catch (err) {
+				if (!(err instanceof RpcError) || err.code !== "unknown_since") throw err;
+				if (client === this.client && cmd.sourceHistoryToken === this.historyToken) {
+					this.invalidateHistory();
+					void this.reloadHistory("history");
+				}
+				throw staleSelection();
+			}
 			const state = await this.readNativeState(client);
 			if ((!sending && this.changingHistory) || cmd.sourceHistoryToken !== this.historyToken) throw staleSelection();
-			if (sending || state.sessionId !== sourceSessionId) this.applyState(state, { emit: true, allowReload: true });
-			if (state.sessionId !== sourceSessionId) throw staleSelection();
+			if (sending || this.nativeIdentityChanged(state.sessionId, state.sessionFile)) this.applyState(state, { emit: true, allowReload: true });
+			if (state.sessionId !== sourceSessionId || cmd.sourceHistoryToken !== this.historyToken) throw staleSelection();
 			if (sending) this.assertResendIdle(state);
-			if (this.lastEditLeaf !== undefined && !history.continuesFrom(this.lastEditLeaf)) {
+			if ((opened && opened.sessionFile !== state.sessionFile) || (this.lastEditLeaf !== undefined && !history.continuesFrom(this.lastEditLeaf))) {
 				this.invalidateHistory();
 				void this.reloadHistory("history");
 				throw staleSelection();
@@ -850,7 +894,7 @@ export class WorkspaceSession implements SessionHandle {
 			if (sourceTranscript[row.index] !== row) throw staleSelection();
 			const source = history.editSource(row, sourceTranscript, sending ? cmd.entryId : undefined);
 			if (!sending) {
-				this.openedEdits.set(source.entryId, row);
+				this.openedEdits.set(source.entryId, { row, since: history.beforeEntry(source.entryId), sessionFile: state.sessionFile });
 				this.lastEditLeaf = history.leafId;
 				return source;
 			}
@@ -882,18 +926,27 @@ export class WorkspaceSession implements SessionHandle {
 				const pendingRows = this.transcript, pendingLength = pendingRows.length;
 				let checkedRows: DisplayMessage[] | undefined;
 				if (!await this.loadHistory(rows => { checkedRows = rows; }) || !checkedRows) throw staleSelection();
+				const rows = checkedRows, count = rows.length;
 				// Recheck after paging: a hook can have started work or switched files during the reload.
 				const final = await this.readNativeState(client);
 				if (final.sessionId !== sourceSessionId || final.sessionFile !== state.sessionFile) throw staleSelection();
-				const restored = new NativeHistory(await client.request({ type: "get_entries" }));
-				restored.assertNavigationFrom(history, source.entryId, sourceTranscript, row.index, checkedRows);
-				if (this.transcript !== pendingRows || pendingRows.length !== pendingLength) throw staleSelection();
+				const verify = (since?: string) => client.request({ type: "get_entries", since }, { onData: data => {
+					if (this.client !== client || this.transcript !== pendingRows || pendingRows.length !== pendingLength) throw staleSelection();
+					this.assertResendIdle(final);
+					const restored = new NativeHistory(data, since);
+					if (!restored.verifyNavigationFrom(history, source.entryId, sourceTranscript, row.index, rows)) return;
+					this.rpcPromptCommand(cmd.text, true);
+					this.lastError = undefined;
+					// Install on the last proof response, before any following native event can be delivered.
+					this.installHistory(rows);
+					this.finishHistoryRecovery();
+					this.emitEvent({ kind: "history" });
+				} });
+				await verify(history.cursor);
+				if (this.transcript === pendingRows) await verify(); // compaction / native error sanitization: reread real ancestors
+				if (this.transcript !== rows || rows.length !== count) throw staleSelection();
 				this.assertResendIdle(final);
 				this.rpcPromptCommand(cmd.text, true);
-				this.lastError = undefined;
-				this.installHistory(checkedRows);
-				this.finishHistoryRecovery();
-				this.emitEvent({ kind: "history" });
 				void this.refreshSubagents();
 			} catch (err) {
 				const historyError = `Tree navigation completed, but the edit was not sent: ${errorMessage(err)}`;

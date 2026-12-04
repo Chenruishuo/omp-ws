@@ -50,6 +50,12 @@ async function main(): Promise<void> {
 	await Bun.write(join(outDir, "hljs.css"), themed);
 
 	const files = await readdir(outDir);
+	// Built once, not on every request over a VPN/SSH tunnel. Fonts are already compressed.
+	await Promise.all(files.filter(f => f.endsWith(".js") || f.endsWith(".css")).map(async name => {
+		const path = join(outDir, name);
+		const bytes = await Bun.file(path).bytes();
+		await Bun.write(`${path}.gz`, Bun.gzipSync(bytes));
+	}));
 	const sizes = await Promise.all(
 		files
 			.filter(f => f.endsWith(".js") || f.endsWith(".css"))

@@ -1,4 +1,5 @@
 // Bun.serve: REST routes, static SPA, `/ws` WebSocket hub, `/canvas/<token>/`.
+import { stat } from "node:fs/promises";
 import { join, normalize } from "node:path";
 import { isRecord } from "../shared/messages.ts";
 import { MAX_WS_COMMAND_BYTES, WS_PATH, type ClientFrame, type CreateSessionRequest, type ServerFrame } from "../shared/protocol.ts";
@@ -52,6 +53,21 @@ function statusForWorkspaceError(err: WorkspaceError): number {
 		default:
 			return 500;
 	}
+}
+
+/** Gzip is opt-in; an explicit gzip;q=0 wins over a wildcard. */
+function acceptsGzip(header: string | null): boolean {
+	let gzip: number | undefined, wildcard = 0, identity = 0;
+	for (const part of header?.toLowerCase().split(",") ?? []) {
+		const [coding, parameter] = part.trim().split(/\s*;\s*/, 2);
+		if (coding !== "gzip" && coding !== "*" && coding !== "identity") continue;
+		const quality = parameter === undefined ? 1 : /^q\s*=\s*(?:0(?:\.\d{0,3})?|1(?:\.0{0,3})?)$/.test(parameter) ? Number(parameter.split("=")[1]) : 0;
+		if (coding === "gzip") gzip = quality;
+		else if (coding === "identity") identity = quality;
+		else wildcard = quality;
+	}
+	const selected = gzip ?? wildcard;
+	return selected > 0 && selected >= identity;
 }
 
 export function startHttpServer(options: HttpServerOptions): HttpServer {
@@ -154,17 +170,40 @@ export function startHttpServer(options: HttpServerOptions): HttpServer {
 		}
 	};
 
-	const serveStatic = async (pathname: string): Promise<Response> => {
+	const serveStatic = async (pathname: string, req: Request): Promise<Response> => {
 		const headers = { "Content-Security-Policy": "frame-ancestors 'none'", "X-Frame-Options": "DENY" };
 		const indexFile = Bun.file(join(distDir, "index.html"));
 		if (pathname !== "/") {
 			const relative = normalize(pathname).replace(/^\/+/, "");
 			if (!relative.startsWith("..") && relative !== "") {
-				const file = Bun.file(join(distDir, relative));
-				if (await file.exists()) return new Response(file, { headers });
+				const path = join(distDir, relative);
+				const meta = await stat(path, { bigint: true }).catch(() => null);
+				if (meta?.isFile()) {
+					const file = Bun.file(path);
+					const etag = `W/"${meta.ino.toString(16)}-${meta.ctimeNs.toString(16)}-${meta.size.toString(16)}"`;
+					const h = new Headers(headers);
+					h.set("ETag", etag);
+					h.set("Cache-Control", "no-cache"); // asset names are stable across builds
+					const compressible = /\.(?:js|css)$/.test(relative);
+					if (compressible) h.set("Vary", "Accept-Encoding");
+					const condition = req.headers.get("If-None-Match");
+					if (condition && condition.split(",").some(v => v.trim() === "*" || v.trim().replace(/^W\//, "") === etag.slice(2))) {
+						return new Response(null, { status: 304, headers: h });
+					}
+					h.set("Content-Type", file.type || "application/octet-stream");
+					if (compressible && !req.headers.has("Range") && acceptsGzip(req.headers.get("Accept-Encoding"))) {
+						const gzPath = `${path}.gz`;
+						const compressed = await stat(gzPath, { bigint: true }).catch(() => null);
+						if (compressed?.isFile() && compressed.ctimeNs >= meta.ctimeNs && compressed.mtimeNs >= meta.mtimeNs) {
+							h.set("Content-Encoding", "gzip");
+							return new Response(Bun.file(gzPath), { headers: h });
+						}
+					}
+					return new Response(file, { headers: h });
+				}
 			}
 		}
-		const htmlHeaders = { ...headers, "Content-Type": "text/html; charset=utf-8" };
+		const htmlHeaders = { ...headers, "Cache-Control": "no-cache", "Content-Type": "text/html; charset=utf-8" };
 		if (await indexFile.exists()) return new Response(indexFile, { headers: htmlHeaders });
 		return new Response(NOT_BUILT_PAGE, { headers: htmlHeaders });
 	};
@@ -268,7 +307,7 @@ export function startHttpServer(options: HttpServerOptions): HttpServer {
 			}
 			if (method !== "GET" && method !== "HEAD") return errorJson("Method not allowed", 405);
 			// Static SPA assets stay reachable without auth: the shell renders the login screen.
-			return await serveStatic(url.pathname);
+			return await serveStatic(url.pathname, req);
 		},
 		websocket: {
 			maxPayloadLength: MAX_WS_COMMAND_BYTES, // image pastes exceed Bun's 16 MiB default

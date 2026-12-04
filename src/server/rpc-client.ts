@@ -77,7 +77,7 @@ export class RpcChunkAssembler {
 			typeof byteLength !== "number" ||
 			!Number.isInteger(byteLength) ||
 			byteLength < this.minChunkedBytes || count > byteLength ||
-			typeof data !== "string" || !data.length || data.length > 4 * Math.ceil(1_048_576 / 3) || data.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)
+			typeof data !== "string" || !data.length || data.length > 4 * Math.ceil(1_048_576 / 3) || data.length % 4 !== 0
 		) {
 			this.fail("Malformed rpc_chunk frame");
 		}
@@ -93,8 +93,13 @@ export class RpcChunkAssembler {
 			if (index !== this.parts.length) this.fail(`Out-of-order rpc_chunk index ${index}, expected ${this.parts.length}`);
 		}
 		if (index >= count) this.fail(`rpc_chunk index ${index} out of range for count ${count}`);
-		const bytes = Buffer.from(data, "base64");
-		if (bytes.length > 1_048_576 || bytes.toString("base64") !== data) this.fail("Malformed rpc_chunk data");
+		let bytes: Uint8Array;
+		try { bytes = Uint8Array.fromBase64(data, { lastChunkHandling: "strict" }); }
+		catch { this.fail("Malformed rpc_chunk data"); }
+		// Strict decoding rejects nonzero pad bits, but accepts whitespace. A canonical encoding
+		// accounts for every input character, including its exact one or two padding characters.
+		const padding = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
+		if (bytes.length > 1_048_576 || bytes.length !== data.length / 4 * 3 - padding) this.fail("Malformed rpc_chunk data");
 		this.received += bytes.byteLength;
 		if (this.received > this.byteLength) this.fail("rpc_chunk data exceeds declared byteLength");
 		this.parts.push(bytes);
@@ -169,11 +174,11 @@ export interface PreparedRequest {
 
 interface RequestOptions {
 	timeoutMs?: number | null;
-	onData?: (data: unknown, requestId: string) => void;
+	onData?: (data: unknown, requestId: string, logicalBytes: number) => void;
 }
 
 interface PendingRequest {
-	resolve: (data: unknown) => void;
+	resolve: (data: unknown, logicalBytes: number) => void;
 	reject: (err: Error) => void;
 	timer: Timer | undefined;
 }
@@ -300,8 +305,8 @@ export class OmpRpcClient {
 		}
 		// Snapshot installs must run at the wire boundary, before the next event in the same stdout read.
 		const onData = options?.onData;
-		this.pending.set(id, { resolve: onData ? data => {
-			try { onData(data, id); resolve(data); } catch (err) { reject(err); }
+		this.pending.set(id, { resolve: onData ? (data, bytes) => {
+			try { onData(data, id, bytes); resolve(data); } catch (err) { reject(err); }
 		} : resolve, reject, timer });
 		try {
 			this.writeLine(line);
@@ -446,14 +451,14 @@ export class OmpRpcClient {
 			if (text === null) return;
 			const inner: unknown = JSON.parse(text);
 			if (!isRecord(inner) || typeof inner.type !== "string" || inner.type === "rpc_chunk") throw new RpcError("Invalid reassembled frame");
-			this.dispatch(inner as JsonRecord & { type: string });
+			this.dispatch(inner as JsonRecord & { type: string }, frame.byteLength as number); // validated by the assembler
 			return;
 		}
 		this.assembler.interrupt();
-		this.dispatch(frame as JsonRecord & { type: string });
+		this.dispatch(frame as JsonRecord & { type: string }, bytes.byteLength);
 	}
 
-	private dispatch(frame: JsonRecord & { type: string }): void {
+	private dispatch(frame: JsonRecord & { type: string }, logicalBytes: number): void {
 		switch (frame.type) {
 			case "ready": {
 				if (typeof frame.maxFrameBytes === "number" && frame.maxFrameBytes > 0) this.maxPhysicalBytes = Math.min(MAX_PHYSICAL_BYTES, frame.maxFrameBytes);
@@ -471,7 +476,7 @@ export class OmpRpcClient {
 				}
 				this.pending.delete(id);
 				clearTimeout(entry.timer);
-				if (frame.success === true) entry.resolve(frame.data);
+				if (frame.success === true) entry.resolve(frame.data, logicalBytes);
 				else if (frame.success === false) {
 					const command = typeof frame.command === "string" ? frame.command : undefined;
 					const code = typeof frame.code === "string" ? frame.code : undefined;

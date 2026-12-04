@@ -58,39 +58,41 @@ export interface BuildInput {
 	runningTools?: RunningTool[];
 }
 
-/** Builds render items. Tool results never appear as separate messages. */
-export function buildTranscript({ messages, streaming, runningTools }: BuildInput): TranscriptItem[] {
+type ToolGroup = Extract<TranscriptItem, { kind: "tools" }>;
+
+/** Keep consecutive calls in one group, including across message boundaries. */
+function appendTool(items: TranscriptItem[], row: ToolRow): void {
+	const last = items.at(-1);
+	if (last?.kind === "tools") last.rows.push(row);
+	else items.push({ kind: "tools", key: `tools-${row.key}`, rows: [row] });
+}
+
+/** Only rebuild the committed projection when the displayed page changes. */
+export function prepareTranscript(messages: DisplayMessage[]) {
 	const results = new Map<string, ToolResultMessage>();
 	for (const dm of messages) {
 		if (isToolResult(dm.message)) results.set(dm.message.toolCallId, dm.message);
 	}
-	const running = new Set((runningTools ?? []).map(tool => tool.toolCallId));
-	const partials = new Map((runningTools ?? []).map(tool => [tool.toolCallId, tool.partial]));
-
 	const paired = new Set<string>();
 	const items: TranscriptItem[] = [];
-	const pushTool = (row: ToolRow) => {
-		const last = items[items.length - 1];
-		if (last?.kind === "tools") last.rows.push(row);
-		else items.push({ kind: "tools", key: `tools-${row.key}`, rows: [row] });
-	};
 
-	const emitAssistant = (message: AssistantMessage, key: string, live: boolean) => {
+	const emitAssistant = (out: TranscriptItem[], message: AssistantMessage, key: string, live: boolean, running?: ReadonlyMap<string, RunningTool>) => {
 		message.content.forEach((block, blockIndex) => {
 			if (!isRecord(block)) return;
 			const blockKey = `${key}.${blockIndex}`;
 			const lastBlock = live && blockIndex === message.content.length - 1;
 			if (block.type === "text" && typeof block.text === "string") {
-				if (block.text.trim()) items.push({ kind: "text", key: blockKey, text: block.text, streaming: lastBlock });
+				if (block.text.trim()) out.push({ kind: "text", key: blockKey, text: block.text, streaming: lastBlock });
 			} else if (block.type === "thinking" && typeof block.thinking === "string") {
-				if (block.thinking.trim()) items.push({ kind: "thinking", key: blockKey, text: block.thinking, streaming: lastBlock });
+				if (block.thinking.trim()) out.push({ kind: "thinking", key: blockKey, text: block.thinking, streaming: lastBlock });
 			} else if (block.type === "image" && typeof block.data === "string" && typeof block.mimeType === "string") {
-				items.push({ kind: "image", key: blockKey, src: `data:${block.mimeType};base64,${block.data}` });
+				out.push({ kind: "image", key: blockKey, src: `data:${block.mimeType};base64,${block.data}` });
 			} else if (isToolCall(block)) {
 				const result = results.get(block.id);
-				if (result) paired.add(block.id);
-				const status: ToolStatus = result ? (result.isError ? "error" : "ok") : running.has(block.id) || live ? "running" : "pending";
-				pushTool({
+				if (result && !live) paired.add(block.id);
+				const tool = running?.get(block.id);
+				const status: ToolStatus = result ? (result.isError ? "error" : "ok") : tool || live ? "running" : "pending";
+				appendTool(out, {
 					key: blockKey,
 					toolCallId: block.id,
 					name: block.name,
@@ -98,15 +100,15 @@ export function buildTranscript({ messages, streaming, runningTools }: BuildInpu
 					label: toolCallLabel(block.name, block.arguments),
 					status,
 					...(result ? { result } : {}),
-					...(partials.has(block.id) ? { partial: partials.get(block.id) } : {}),
+					...(tool ? { partial: tool.partial } : {}),
 				});
 			}
 		});
 		if (!live && message.stopReason === "error") {
-			items.push({ kind: "error", key: `${key}.err`, message: message.errorMessage || "The model call failed." });
+			out.push({ kind: "error", key: `${key}.err`, message: message.errorMessage || "The model call failed." });
 		}
 		if (!live && message.stopReason === "aborted") {
-			items.push({ kind: "divider", key: `${key}.abort`, role: "aborted", text: "Turn aborted" });
+			out.push({ kind: "divider", key: `${key}.abort`, role: "aborted", text: "Turn aborted" });
 		}
 	};
 
@@ -115,7 +117,7 @@ export function buildTranscript({ messages, streaming, runningTools }: BuildInpu
 		const message = dm.message;
 		if (isToolResult(message)) {
 			// The call can be outside the loaded page. Keep its result visible until it is paired.
-			if (!paired.has(message.toolCallId)) pushTool({ key, toolCallId: message.toolCallId, name: message.toolName, args: {}, label: message.toolName,
+			if (!paired.has(message.toolCallId)) appendTool(items, { key, toolCallId: message.toolCallId, name: message.toolName, args: {}, label: message.toolName,
 				status: message.isError ? "error" : "ok", result: message });
 			continue;
 		}
@@ -136,17 +138,60 @@ export function buildTranscript({ messages, streaming, runningTools }: BuildInpu
 			continue;
 		}
 		if (isAssistant(message)) {
-			emitAssistant(message, key, false);
+			emitAssistant(items, message, key, false);
 			continue;
 		}
 		const text = messageText(message) || summarizeOther(message);
 		items.push({ kind: "divider", key, role: message.role, text });
 	}
 
-	if (streaming && isAssistant(streaming.message)) {
-		emitAssistant(streaming.message, `live-${streaming.messageId}`, true);
+	return {
+		items,
+		stream(streaming: BuildInput["streaming"], running: ReadonlyMap<string, RunningTool>) {
+			const live: TranscriptItem[] = [];
+			if (streaming && isAssistant(streaming.message)) emitAssistant(live, streaming.message, `live-${streaming.messageId}`, true, running);
+			return live;
+		},
+	};
+}
+
+/** Replace only committed groups affected by an execution or the first live block. */
+export function projectToolGroups(items: TranscriptItem[], running: ReadonlyMap<string, RunningTool>, continuation: ToolGroup | undefined,
+	replace: (index: number, group: ToolGroup) => void): void {
+	if (!running.size && !continuation) return;
+	const start = running.size ? 0 : items.length - 1;
+	for (let i = start; i < items.length; i++) {
+		const group = items[i];
+		if (group?.kind !== "tools") continue;
+		let rows = group.rows;
+		if (running.size) {
+			for (let j = 0; j < group.rows.length; j++) {
+				const row = group.rows[j]!;
+				const tool = running.get(row.toolCallId);
+				if (!tool) continue;
+				if (rows === group.rows) rows = rows.slice();
+				rows[j] = { ...row, status: row.result ? row.status : "running", partial: tool.partial };
+			}
+		}
+		if (continuation && i === items.length - 1) rows = rows.concat(continuation.rows);
+		if (rows !== group.rows) replace(i, { ...group, rows });
 	}
-	return items;
+}
+
+export function toolContinuation(items: TranscriptItem[], live: TranscriptItem[]): ToolGroup | undefined {
+	return items.at(-1)?.kind === "tools" && live[0]?.kind === "tools" ? live[0] : undefined;
+}
+
+/** One-shot projection for read-only transcripts. */
+export function buildTranscript({ messages, streaming, runningTools }: BuildInput): TranscriptItem[] {
+	const history = prepareTranscript(messages);
+	if (!streaming && !runningTools?.length) return history.items;
+	const running = new Map(runningTools?.map(t => [t.toolCallId, t]));
+	const live = history.stream(streaming, running);
+	const continuation = toolContinuation(history.items, live);
+	projectToolGroups(history.items, running, continuation, (i, group) => { history.items[i] = group; });
+	for (let i = continuation ? 1 : 0; i < live.length; i++) history.items.push(live[i]!);
+	return history.items;
 }
 
 function summarizeOther(message: AgentMessage): string {

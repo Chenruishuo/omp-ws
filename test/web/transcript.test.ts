@@ -144,4 +144,31 @@ describe("buildTranscript", () => {
 		if (tools?.kind !== "tools") throw new Error("expected tools");
 		expect(tools.rows[0]?.status).toBe("running");
 	});
+
+	test("paging in a missing call pairs its displayed result and preserves an unrelated live partial", () => {
+		const call = (index: number, id: string) => dm(index, { role: "assistant", content: [{ type: "toolCall", id, name: "read", arguments: { path: id } }] });
+		const page = [dm(6, { role: "toolResult", toolCallId: "earlier", toolName: "read", content: [{ type: "text", text: "saved output" }] }),
+			call(7, "executing"), dm(8, { role: "user", content: "next turn" })];
+		const runningTools = [{ toolCallId: "executing", toolName: "read", args: {}, startedAt: 1, partial: "still reading" }];
+		for (const messages of [page, [call(5, "earlier"), ...page]]) {
+			const [tools, next] = buildTranscript({ messages, runningTools });
+			if (tools?.kind !== "tools") throw new Error("missing tools");
+			expect(tools.rows.map(row => [row.args, row.status, toolResultText(row)])).toEqual([
+				[messages === page ? {} : { path: "earlier" }, "ok", "saved output"], [{ path: "executing" }, "running", "still reading"],
+			]);
+			expect(next?.kind).toBe("user");
+		}
+	});
+
+	test("a live call continues a trailing committed tool group before streaming text", () => {
+		const [group, text] = buildTranscript({
+			messages: [dm(1, { role: "assistant", content: [{ type: "toolCall", id: "first", name: "read", arguments: {} }] })],
+			streaming: { messageId: "live", message: { role: "assistant", content: [
+				{ type: "toolCall", id: "next", name: "read", arguments: {} }, { type: "text", text: "Next steps" },
+			] } },
+		});
+		if (group?.kind !== "tools") throw new Error("missing tool group");
+		expect(group.rows.map(r => [r.toolCallId, r.status])).toEqual([["first", "pending"], ["next", "running"]]);
+		expect(text?.kind === "text" && text.streaming).toBe(true);
+	});
 });

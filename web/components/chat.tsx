@@ -6,7 +6,7 @@ import { isRecord } from "../../src/shared/messages.ts";
 import { useApp } from "../lib/hooks.ts";
 import { app } from "../lib/store.ts";
 import { historyRecoveryFor, type MessageEdit } from "../lib/message-edit.ts";
-import { buildTranscript } from "../lib/transcript.ts";
+import { prepareTranscript, projectToolGroups, toolContinuation } from "../lib/transcript.ts";
 import { Composer } from "./composer.tsx";
 import { TranscriptItemView } from "./messages.tsx";
 import { MessageEditor } from "./message-editor.tsx";
@@ -33,11 +33,41 @@ function Transcript({ snapshot, edit, atSource }: { snapshot: SessionSnapshot; e
 	const atBottom = useRef(true);
 	const focusAfterCancel = useRef<HTMLButtonElement | null>(null);
 	const history = app.historyOf(snapshot);
+	const cwd = snapshot.summary.cwd;
+	const recorded = useMemo(() => prepareTranscript(snapshot.messages), [snapshot.messages]);
+	const running = useMemo(() => new Map(snapshot.runningTools.map(tool => [tool.toolCallId, tool])), [snapshot.runningTools]);
+	const live = useMemo(() => recorded.stream(snapshot.streaming, running), [recorded, snapshot.streaming, running]);
+	const continuation = toolContinuation(recorded.items, live);
+	const pending = !!snapshot.pendingUi.length;
 
-	const items = useMemo(
-		() => buildTranscript({ messages: snapshot.messages, streaming: snapshot.streaming, runningTools: snapshot.runningTools }),
-		[snapshot.messages, snapshot.streaming, snapshot.runningTools, snapshot.messages.length, snapshot.streaming?.message.content.length],
-	);
+	// The editor is a mutable command object. Its phase/outcome and current blocking reason
+	// must still redraw inline, even if neither the row nor the editor identity changed.
+	const recordedViews = useMemo(() => recorded.items.map(item => {
+		const view = <TranscriptItemView key={item.key} item={item} cwd={cwd} />;
+		const row = item.kind === "user" ? item.editSource : undefined;
+		if (!row) return view;
+		const active = edit && atSource && edit.matches(row);
+		return <div class="editable-message" key={item.key} data-message-index={row.index}>
+			{active ? <MessageEditor edit={edit} atSource pending={pending} onClose={() => {
+				edit.close();
+				focusAfterCancel.current = scrollRef.current?.querySelector<HTMLButtonElement>(`[data-message-index="${row.index}"] .message-edit-trigger`) ?? null;
+			}} /> : view}
+			<button type="button" class="btn-ghost message-edit-trigger" hidden={!!active} disabled={!!edit || !history} aria-label="Edit message"
+				onClick={() => history && app.openMessageEdit(history, row)}>Edit</button>
+		</div>;
+	}), [recorded, cwd, history, edit, atSource, edit?.phase, edit?.message, edit?.waitReason, pending]);
+
+	// A reused fragment skips diffing all its descendants on text deltas. Tool partials
+	// can target *any* loaded call; replace only those groups, keeping their original keys.
+	const committed = useMemo(() => {
+		let views = recordedViews;
+		projectToolGroups(recorded.items, running, continuation, (i, group) => {
+			if (views === recordedViews) views = views.slice();
+			views[i] = <TranscriptItemView key={group.key} item={group} cwd={cwd} />;
+		});
+		return <>{views}</>;
+	}, [recordedViews, recorded, cwd, running, continuation]);
+	const working = snapshot.summary.status === "running" && !snapshot.streaming && !snapshot.runningTools.length;
 
 	useLayoutEffect(() => {
 		if (!edit && focusAfterCancel.current) {
@@ -48,8 +78,12 @@ function Transcript({ snapshot, edit, atSource }: { snapshot: SessionSnapshot; e
 
 	useEffect(() => {
 		const el = scrollRef.current;
-		if (el && atBottom.current && !edit) el.scrollTop = el.scrollHeight;
-	});
+		if (!el || edit) return;
+		// A resized composer or drawer changes the viewport without changing transcript rows.
+		const resize = new ResizeObserver(() => { if (atBottom.current) el.scrollTop = el.scrollHeight; });
+		resize.observe(el);
+		return () => resize.disconnect();
+	}, [edit]);
 
 	// Jump to bottom when switching sessions.
 	useEffect(() => {
@@ -57,6 +91,11 @@ function Transcript({ snapshot, edit, atSource }: { snapshot: SessionSnapshot; e
 		const el = scrollRef.current;
 		if (el) el.scrollTop = el.scrollHeight;
 	}, [snapshot.summary.id, history?.token]);
+
+	useEffect(() => {
+		const el = scrollRef.current;
+		if (el && atBottom.current && !edit) el.scrollTop = el.scrollHeight;
+	}, [committed, live, working, edit, snapshot.hasMore]);
 
 	const onScroll = () => {
 		const el = scrollRef.current;
@@ -84,21 +123,9 @@ function Transcript({ snapshot, edit, atSource }: { snapshot: SessionSnapshot; e
 					{history?.loadingOlder ? "loading…" : "↑ load older messages"}
 				</button>
 			)}
-			{items.map(item => {
-				const view = <TranscriptItemView key={item.key} item={item} cwd={snapshot.summary.cwd} />;
-				const row = item.kind === "user" ? item.editSource : undefined;
-				if (!row) return view;
-				const active = edit && atSource && edit.matches(row);
-				return <div class="editable-message" key={item.key} data-message-index={row.index}>
-					{active ? <MessageEditor edit={edit} atSource pending={!!snapshot.pendingUi.length} onClose={() => {
-						edit.close();
-						focusAfterCancel.current = scrollRef.current?.querySelector<HTMLButtonElement>(`[data-message-index="${row.index}"] .message-edit-trigger`) ?? null;
-					}} /> : view}
-					<button type="button" class="btn-ghost message-edit-trigger" hidden={!!active} disabled={!!edit || !history} aria-label="Edit message"
-						onClick={() => history && app.openMessageEdit(history, row)}>Edit</button>
-				</div>;
-			})}
-			{snapshot.summary.status === "running" && !snapshot.streaming && snapshot.runningTools.length === 0 && (
+			{committed}
+			{live.map((item, i) => i === 0 && continuation ? null : <TranscriptItemView key={item.key} item={item} cwd={cwd} />)}
+			{working && (
 				<div class="working-note">
 					<span class="spinner" /> working…
 				</div>

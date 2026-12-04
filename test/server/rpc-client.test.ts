@@ -86,6 +86,12 @@ describe("RpcChunkAssembler", () => {
 		expect(() => assembler.push({ type: "rpc_chunk", chunkId: "", index: 0, count: 1, byteLength: 1, data: "QQ==" })).toThrow(/Malformed/);
 		expect(() => assembler.push({ type: "rpc_chunk", chunkId: "g", index: 0.5, count: 1, byteLength: 1, data: "QQ==" })).toThrow(/Malformed/);
 	});
+
+	test.each(["Zh==", "Zm9=", " Z g = =", "YW-J"])("rejects noncanonical base64 chunk %p", data => {
+		const assembler = new RpcChunkAssembler();
+		expect(() => assembler.push({ type: "rpc_chunk", chunkId: "x", count: 2, byteLength: 4, index: 0, data })).toThrow(RpcError);
+		expect(assembler.pending).toBe(false);
+	});
 });
 
 interface ClientHarness {

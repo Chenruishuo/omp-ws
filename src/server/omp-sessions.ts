@@ -9,6 +9,8 @@ import { isRecord } from "../shared/messages.ts";
 import type { OmpSessionInfo } from "../shared/protocol.ts";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const HEADER_BATCH = 16; // Bound concurrent header streams, including on network filesystems.
+const LEASE_BATCH = 1024; // 1024 UUID arguments fit in ~46 KiB including pointers on 64-bit hosts.
 type Header = Pick<OmpSessionInfo, "id" | "cwd" | "title">;
 type Candidate = Header & { mtimeMs: number };
 type Leases = { held: string[]; unknown: string[] };
@@ -53,6 +55,20 @@ export class OmpSessionStore {
 		return this.pending ??= this.scan().finally(() => { this.pending = undefined; });
 	}
 
+	private async candidate(dir: string, name: string, seen: Set<string>): Promise<Candidate | null> {
+		const file = join(dir, name);
+		const st = await stat(file).catch(() => null);
+		if (!st?.isFile()) return null;
+		const cached = this.cache.get(file);
+		const current = cached && st.ctimeMs === cached.ctimeMs && st.mtimeMs === cached.mtimeMs && st.size === cached.size;
+		const header = current ? cached.header : await readHeader(file).catch(() => null);
+		// A renamed standalone copy cannot be resumed by this ID, even if the header is valid.
+		if (!header || !name.endsWith(`_${header.id}.jsonl`)) return null;
+		seen.add(file);
+		if (!current) this.cache.set(file, { ctimeMs: st.ctimeMs, mtimeMs: st.mtimeMs, size: st.size, header });
+		return { ...header, mtimeMs: st.mtimeMs };
+	}
+
 	private async scan(): Promise<Candidate[]> {
 		const projects = await readdir(this.root, { withFileTypes: true }).catch((err: NodeJS.ErrnoException) => {
 			if (err.code === "ENOENT") return [];
@@ -64,20 +80,19 @@ export class OmpSessionStore {
 			if (!project.isDirectory()) continue;
 			const dir = join(this.root, project.name);
 			const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
-			for (const entry of entries) {
-				if (!entry.name.endsWith(".jsonl") || (!entry.isFile() && !entry.isSymbolicLink())) continue;
-				const file = join(dir, entry.name);
-				const st = await stat(file).catch(() => null);
-				if (!st?.isFile()) continue;
-				const cached = this.cache.get(file);
-				const current = cached && st.ctimeMs === cached.ctimeMs && st.mtimeMs === cached.mtimeMs && st.size === cached.size;
-				const header = current ? cached.header : await readHeader(file).catch(() => null);
-				// --session-id resolves a generated filename first; a renamed standalone copy must not be offered as that id.
-				if (!header || !entry.name.endsWith(`_${header.id}.jsonl`)) continue;
-				seen.add(file);
-				if (!current) this.cache.set(file, { ctimeMs: st.ctimeMs, mtimeMs: st.mtimeMs, size: st.size, header });
-				const prior = newest.get(header.id);
-				if (!prior || prior.mtimeMs < st.mtimeMs) newest.set(header.id, { ...header, mtimeMs: st.mtimeMs });
+			const pending: Promise<Candidate | null>[] = [];
+			for (let i = 0; i < entries.length; i += HEADER_BATCH) {
+				pending.length = 0;
+				for (let j = i, end = Math.min(i + HEADER_BATCH, entries.length); j < end; j++) {
+					const entry = entries[j]!;
+					if (entry.name.endsWith(".jsonl") && (entry.isFile() || entry.isSymbolicLink())) pending.push(this.candidate(dir, entry.name, seen));
+				}
+				// Commit in directory order, not completion order (including equal mtimes).
+				for (const row of await Promise.all(pending)) {
+					if (!row) continue;
+					const prior = newest.get(row.id);
+					if (!prior || prior.mtimeMs < row.mtimeMs) newest.set(row.id, row);
+				}
 			}
 		}
 		for (const file of this.cache.keys()) if (!seen.has(file)) this.cache.delete(file);
@@ -88,8 +103,8 @@ export class OmpSessionStore {
 		const sessions = await this.sessions();
 		const result: OmpSessionInfo[] = [];
 		// Keep exec argv well below platform limits even for a long-lived store.
-		for (let i = 0; i < sessions.length; i += 256) {
-			const batch = sessions.slice(i, i + 256);
+		for (let i = 0; i < sessions.length; i += LEASE_BATCH) {
+			const batch = sessions.slice(i, i + LEASE_BATCH);
 			const ids = batch.map(s => s.id);
 			const leases = await probe(ids).catch(() => ({ held: [], unknown: ids }));
 			const held = new Set(leases.held), unknown = new Set(leases.unknown);

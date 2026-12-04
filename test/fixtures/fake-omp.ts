@@ -83,7 +83,10 @@ function branchMessages(): Json[] {
 	for (let id: string | null = leafId; id !== null;) {
 		const entry: Entry = entries.get(id)!;
 		if (entry.type === "reset_boundary") break;
-		if (entry.type === "compaction" && !compaction) compaction = entry;
+		if (entry.type === "compaction" && !compaction) {
+			compaction = entry;
+			if (entry.firstKeptEntryId === "") break;
+		}
 		if (entry.type === "message") {
 			const message = entry.message as Json;
 			if (!(message.role === "assistant" && message.stopReason === "error" && Array.isArray(message.content) && !message.content.length)) result.push(message);
@@ -109,10 +112,21 @@ if (treeFile && existsSync(treeFile)) {
 	leafId = saved.leafId;
 	messages = branchMessages();
 } else {
-	for (const message of messages) saveMessage(message);
+	for (const message of messages) {
+		saveMessage(message);
+		if (entries.size === 1 && process.env.FAKE_SUMMARIZE_ROOT) {
+			appendEntry({ type: "compaction", firstKeptEntryId: process.env.FAKE_SUMMARIZE_ROOT === "keep" ? leafId : "", summary: "First window" });
+		}
+	}
 	if (process.env.FAKE_FIRST_KEPT) {
 		appendEntry({ type: "compaction", firstKeptEntryId: process.env.FAKE_FIRST_KEPT, summary: "Earlier conversation" });
 		messages = branchMessages();
+	}
+	if (process.env.FAKE_TREE_CONTEXT === "old_notice") {
+		const active = leafId;
+		leafId = "e2";
+		saveMessage({ role: "custom", content: "Earlier tree notice", timestamp: 42 });
+		leafId = active; // The canonical append cursor is an inactive sibling, not the active leaf.
 	}
 	persistTree();
 }
@@ -161,7 +175,7 @@ function stateData(): Json {
 		isSettled: !streaming,
 		hasPendingAsyncWork: false,
 		sessionId,
-		sessionFile: treeFile ?? `/tmp/fake-omp/${sessionId}.jsonl`,
+		sessionFile: process.env.FAKE_EXTERNAL_FILE && stateReads >= 2 ? `/tmp/fake-omp/copied/${sessionId}.jsonl` : treeFile ?? `/tmp/fake-omp/${sessionId}.jsonl`,
 		...(sessionName !== undefined ? { sessionName } : {}),
 		messageCount: messages.length,
 		queuedMessages: { steering: [], followUp: [] },
@@ -343,7 +357,20 @@ function handleCommand(cmd: Json): void {
 				}
 				messages = branchMessages();
 			}
-			const data = { entries: [...entries.values()], leafId };
+			if (treeReads === 2 && process.env.FAKE_DROP_IMAGES) {
+				for (const m of messages) if (Array.isArray(m.content)) m.content = m.content.filter(b => b.type !== "image");
+			}
+			if (typeof cmd.since === "string" && treeReads === Number(process.env.FAKE_FORGET_CURSOR_AT)) {
+				const removed = entries.get(cmd.since)!;
+				for (const e of entries.values()) if (e.parentId === removed.id) e.parentId = removed.parentId;
+				entries.delete(removed.id);
+				if (leafId === removed.id) leafId = removed.parentId;
+				messages = branchMessages();
+			}
+			const all = [...entries.values()];
+			const start = cmd.since === undefined ? 0 : all.findIndex(e => e.id === cmd.since) + 1;
+			if (cmd.since !== undefined && !start) { respondError(cmd, "Unknown entries cursor", "unknown_since"); return; }
+			const data = { entries: start ? all.slice(start) : all, leafId };
 			if (process.env.FAKE_ENTRIES_GATE) {
 				releaseEntries = () => respond(cmd, data);
 				out({ type: "fake_entries_waiting" });
@@ -370,7 +397,10 @@ function handleCommand(cmd: Json): void {
 					case "unchanged": messages = old; break;
 					case "retained_suffix": messages.push(...old.slice(messages.length + 1)); break;
 					case "missing_prefix": messages.shift(); break;
+					case "missing_reply": messages.pop(); break;
+					case "missing_kept_root": messages.splice(1, 1); break;
 					case "wrong_leaf": leafId = target.id; break; // correct live prefix, wrong durable location
+					case "old_notice": leafId = [...entries.keys()].at(-1)!; messages = branchMessages(); break;
 					case "new_notice": {
 						const notice = { role: "custom", content: "Independent tree notice", timestamp: Date.now() };
 						saveMessage(notice);
@@ -400,6 +430,11 @@ function handleCommand(cmd: Json): void {
 			}
 			const limit = typeof cmd.limit === "number" ? cmd.limit : 100;
 			const offset = typeof cmd.cursor === "string" ? Number(cmd.cursor) : 0;
+			if (process.env.FAKE_PAGE_FAIL === "stale" && offset) {
+				messages = [{ role: "user", content: "Fresh snapshot" }];
+				respondError(cmd, "Snapshot changed", "stale_cursor");
+				return;
+			}
 			const page = messages.slice(offset, offset + limit);
 			const data: Json = { messages: page, totalMessages: messages.length };
 			if (offset + limit < messages.length) data.nextCursor = String(offset + limit);
@@ -410,9 +445,17 @@ function handleCommand(cmd: Json): void {
 			} else respond(cmd, data);
 			return;
 		}
-		case "get_messages":
-			respond(cmd, { messages });
+		case "get_messages": {
+			const data = { messages: messages.slice() };
+			if (Buffer.byteLength(JSON.stringify(data)) > Number(process.env.FAKE_MAX_REASSEMBLED ?? Infinity)) {
+				respondError(cmd, "RPC response exceeded the transport limit");
+			} else if (delayHistory) {
+				delayHistory = false;
+				releaseHistory = () => respond(cmd, data);
+				out({ type: "fake_history_waiting" });
+			} else respond(cmd, data);
 			return;
+		}
 		case "set_session_name":
 			sessionName = typeof cmd.name === "string" ? cmd.name : sessionName;
 			respond(cmd, {});

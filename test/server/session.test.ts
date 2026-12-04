@@ -132,6 +132,21 @@ describe("WorkspaceSession", () => {
 		expect(snapshot.messages).toHaveLength(3);
 	});
 
+	test("a stale later page discards the collected prefix before installing the fresh live context", async () => {
+		const h = makeHarness({ env: { FAKE_HISTORY_COUNT: "300", FAKE_PAGE_FAIL: "stale" } });
+		const snapshot = await h.session.snapshot();
+		expect(snapshot.messages.map(m => [m.index, m.message.content])).toEqual([[0, "Fresh snapshot"]]);
+	});
+
+	test("a reload too large for a single native frame still installs all its pages", async () => {
+		const h = makeHarness({ env: { FAKE_HISTORY_COUNT: "400", FAKE_MAX_FRAME: "8192", FAKE_MAX_REASSEMBLED: "36000" } });
+		await h.session.snapshot();
+		await h.session.command({ type: "reload_history" });
+		const early = await h.session.command({ type: "older_messages", before: 200, limit: 200 }) as { messages: DisplayMessage[] };
+		const rows = [...early.messages, ...h.session.currentSnapshot().messages];
+		expect(rows.map(r => r.message.timestamp)).toEqual(Array.from({ length: 400 }, (_, i) => 1000 + i));
+	});
+
 	test("prompt resolves on admission and message_end events carry indices", async () => {
 		const h = makeHarness({ env: { FAKE_HISTORY_COUNT: "2", FAKE_DELAY_MS: "0" } });
 		await h.session.snapshot();
@@ -210,9 +225,9 @@ describe("WorkspaceSession", () => {
 		expect(h.events.some(e => isFakeReceived(e, "lost"))).toBe(false);
 	});
 
-	test("native identity is checked before both workspace slash handlers and prompt admission", async () => {
+	test.each(["FAKE_EXTERNAL_SWITCH", "FAKE_EXTERNAL_FILE"])("native identity is checked before both workspace slash handlers and prompt admission (%s)", async change => {
 		let linked = false;
-		const h = makeHarness({ env: { FAKE_EXTERNAL_SWITCH: "1", FAKE_ECHO_COMMANDS: "1" }, commands: { link: async () => { linked = true; return "linked"; } } });
+		const h = makeHarness({ env: { [change]: "1", FAKE_ECHO_COMMANDS: "1" }, commands: { link: async () => { linked = true; return "linked"; } } });
 		const { ompSessionId: expectedSessionId, historyToken: expectedHistoryToken } = (await h.session.snapshot()).summary;
 		await expect(h.session.command({ type: "prompt", expectedSessionId, expectedHistoryToken, text: "/link" })).rejects.toMatchObject({ code: "stale_session" });
 		await expect(h.session.command({ type: "prompt", expectedSessionId, expectedHistoryToken, text: "stale draft" })).rejects.toMatchObject({ code: "stale_session" });
@@ -460,6 +475,29 @@ describe("WorkspaceSession", () => {
 		expect(sent).toMatchObject([{ frame: { command: { message: text, images } } }]);
 	});
 
+	test("Send rereads attachments even when a native image cleanup kept the IDs, file and leaf", async () => {
+		const image = { type: "image" as const, mimeType: "image/png", data: "YWJj" };
+		const h = makeHarness({ env: { FAKE_DROP_IMAGES: "1", FAKE_ECHO_COMMANDS: "1", FAKE_HISTORY_JSON: JSON.stringify([
+			{ role: "user", content: "first" }, { role: "user", content: [{ type: "text", text: "photo" }, image] },
+		]) } });
+		const before = await h.session.snapshot();
+		const edit = await openEdit(h, before.messages[1]!);
+		expect(edit.images).toEqual([image]);
+		await expect(h.session.command({ type: "resend_message", ...editGuard(before.summary), entryId: edit.entryId, text: "revised" })).rejects.toMatchObject({ code: "stale_rewind" });
+		expect(h.events.some(e => isFakeReceived(e, "revised"))).toBe(false);
+	});
+
+	test.each([2, 3])("losing the canonical cursor during read %i never admits an edit using cached entries", async read => {
+		const h = makeHarness({ env: { FAKE_HISTORY_COUNT: "4", FAKE_FORGET_CURSOR_AT: String(read), FAKE_ECHO_COMMANDS: "1" } });
+		const before = await h.session.snapshot();
+		const edit = await openEdit(h, before.messages[2]!);
+		const send = h.session.command({ type: "resend_message", ...editGuard(before.summary), entryId: edit.entryId, text: "wrong context" });
+		if (read === 2) await expect(send).rejects.toMatchObject({ code: "stale_rewind" });
+		else expect(await send).toMatchObject({ status: "not_sent" });
+		expect(h.session.summary().historyToken).not.toBe(before.summary.historyToken);
+		expect(h.events.some(e => isFakeReceived(e, "wrong context"))).toBe(false);
+	});
+
 	test("supported custom rows recover the invocation or collab draft, never expanded skill instructions", async () => {
 		const base = { role: "custom", attribution: "user", customType: "skill-prompt", content: "expanded body", timestamp: 888 };
 		const invocation = "/skill:review  mine\r\n";
@@ -575,7 +613,7 @@ describe("WorkspaceSession", () => {
 		expect(h.session.currentSnapshot().messages).toEqual(before.messages);
 	});
 
-	test.each(["unchanged", "retained_suffix", "missing_prefix", "wrong_leaf", "new_notice"])("tree hooks cannot feed a wrong leaf or context into an edited prompt (%s)", async behavior => {
+	test.each(["unchanged", "retained_suffix", "missing_prefix", "wrong_leaf", "new_notice", "old_notice"])("tree hooks cannot feed a wrong leaf or context into an edited prompt (%s)", async behavior => {
 		const h = makeHarness({ env: { FAKE_HISTORY_COUNT: "4", FAKE_TREE_CONTEXT: behavior, FAKE_ECHO_COMMANDS: "1" } });
 		const before = await h.session.snapshot();
 		const { entryId } = await openEdit(h, before.messages[2]!);
@@ -586,18 +624,19 @@ describe("WorkspaceSession", () => {
 		expect(h.events.filter(e => isFakeReceived(e, "fresh turn"))).toHaveLength(behavior === "new_notice" ? 1 : 0);
 	});
 
-	test.each(["live-failure", "compacted", "stale-summary"])("native context can filter failed ancestors, but never keep an abandoned summary (%s)", async variant => {
+	test.each(["live-failure", "compacted", "stale-summary", "missing-root"])("native context can filter failed ancestors, but never keep an abandoned summary or drop a retained user (%s)", async variant => {
 		const seed = [{ role: "user", content: "retained root", timestamp: 1 }, { role: "assistant", stopReason: "error", content: [], timestamp: 2 },
 			{ role: "user", content: "kept in compaction", timestamp: 3 }, { role: "assistant", content: "abandoned tail", timestamp: 4 }];
 		const compacted = variant !== "live-failure";
 		const h = makeHarness({ env: { FAKE_HISTORY_JSON: JSON.stringify(seed), FAKE_ECHO_COMMANDS: "1",
-			...(compacted ? { FAKE_FIRST_KEPT: "e3" } : {}), ...(variant === "stale-summary" ? { FAKE_TREE_CONTEXT: "abandoned_summary" } : {}) } });
+			...(compacted ? { FAKE_FIRST_KEPT: "e3" } : {}), ...(variant === "stale-summary" ? { FAKE_TREE_CONTEXT: "abandoned_summary" } : {}),
+			...(variant === "missing-root" ? { FAKE_TREE_CONTEXT: "missing_prefix" } : {}) } });
 		const before = await h.session.snapshot();
 		if (compacted) expect(before.messages[0]?.message.role).toBe("compactionSummary");
 		else expect(before.messages[1]?.message.stopReason).toBe("error");
 		const edit = await openEdit(h, before.messages[compacted ? 1 : 2]!);
 		const result = await h.session.command({ type: "resend_message", ...editGuard(before.summary), entryId: edit.entryId, text: "SAY revised" });
-		if (variant === "stale-summary") {
+		if (variant === "stale-summary" || variant === "missing-root") {
 			expect(result).toMatchObject({ status: "not_sent" });
 			expect(h.events.some(e => isFakeReceived(e, "SAY revised"))).toBe(false);
 		} else {
@@ -607,7 +646,23 @@ describe("WorkspaceSession", () => {
 		}
 	});
 
-	test.each(["get_entries", "get_state", "get_messages_page", "prompt"])("explicit post-move %s failure is unsent and cannot reuse the old edit", async failure => {
+	test.each(["missing_prefix", "missing_reply", "earlier_summary", "missing_earlier_summary", "missing_kept_root"])("crossing a compaction keeps retained authored turns but not superseded ones (%s)", async variant => {
+		const seed = [{ role: "custom", customType: "skill-prompt", attribution: "user", content: "expanded", details: { prompt: "/skill:review" }, timestamp: 1 },
+			{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "completed" }], timestamp: 2 },
+			{ role: "user", content: "edit me", timestamp: 3 }];
+		const earlier = variant === "earlier_summary" || variant === "missing_earlier_summary" || variant === "missing_kept_root";
+		const summarized = variant === "earlier_summary";
+		const h = makeHarness({ env: { FAKE_HISTORY_JSON: JSON.stringify(seed), FAKE_FIRST_KEPT: earlier ? "e4" : "e3",
+			...(earlier ? { FAKE_SUMMARIZE_ROOT: summarized ? "omit" : "keep" } : {}),
+			...(!summarized ? { FAKE_TREE_CONTEXT: variant === "missing_earlier_summary" ? "missing_prefix" : variant } : {}), FAKE_ECHO_COMMANDS: "1" } });
+		const before = await h.session.snapshot();
+		const edit = await openEdit(h, before.messages[1]!);
+		const result = await h.session.command({ type: "resend_message", ...editGuard(before.summary), entryId: edit.entryId, text: "new request" });
+		expect(result).toMatchObject({ status: summarized ? "sent" : "not_sent" });
+		expect(h.events.some(e => isFakeReceived(e, "new request"))).toBe(summarized);
+	});
+
+	test.each(["get_entries", "get_state", "get_messages", "prompt"])("explicit post-move %s failure is unsent and cannot reuse the old edit", async failure => {
 		const h = makeHarness({ env: { FAKE_HISTORY_COUNT: "4", FAKE_AFTER_TREE_FAIL: failure, FAKE_ECHO_COMMANDS: "1" } });
 		const before = await h.session.snapshot();
 		const { entryId } = await openEdit(h, before.messages[2]!);
