@@ -1,0 +1,283 @@
+// Bun.serve: REST routes, static SPA, `/ws` WebSocket hub, `/canvas/<token>/`.
+import { join, normalize } from "node:path";
+import { isRecord } from "../shared/messages.ts";
+import { WS_PATH, type ClientFrame, type CreateSessionRequest, type ServerFrame, type SessionEvent } from "../shared/protocol.ts";
+import { WorkspaceError } from "./hub-types.ts";
+import type { Auth } from "./auth.ts";
+import { handleFsList, handleFsRaw, handleFsRead, handleGitDiff, handleGitStatus } from "./fs-api.ts";
+import type { Hub } from "./hub.ts";
+import type { LogFn } from "./rpc-client.ts";
+
+export interface HttpServerOptions {
+	hub: Hub;
+	auth: Auth;
+	hostname: string;
+	port: number;
+	version: string;
+	/** Static SPA root; default `dist/web` under the repo root. */
+	distDir?: string;
+	log?: LogFn;
+}
+
+export interface HttpServer {
+	server: Bun.Server<WsData>;
+	url: string;
+	port: number;
+	stop(): Promise<void>;
+}
+
+interface WsData {
+	subs: Map<string, () => void>;
+}
+
+const NOT_BUILT_PAGE = `<!doctype html><meta charset="utf-8"><title>omp-ws</title><body style="font-family:system-ui;padding:2rem"><h1>omp-ws</h1><p>The web UI is not built. Run <code>bun run build:web</code>, then reload.</p></body>`;
+
+function json(data: unknown, status = 200, headers: Record<string, string> = {}): Response {
+	return new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json", ...headers } });
+}
+
+function errorJson(message: string, status: number, code?: string): Response {
+	return json(code !== undefined ? { error: message, code } : { error: message }, status);
+}
+
+function statusForWorkspaceError(err: WorkspaceError): number {
+	switch (err.code) {
+		case "conflict":
+			return 409;
+		case "bad_request":
+			return 400;
+		case "not_found":
+			return 404;
+		default:
+			return 500;
+	}
+}
+
+export function startHttpServer(options: HttpServerOptions): HttpServer {
+	const { hub, auth } = options;
+	const log: LogFn = options.log ?? (() => {});
+	const distDir = options.distDir ?? join(import.meta.dir, "..", "..", "dist", "web");
+	const sockets = new Set<Bun.ServerWebSocket<WsData>>();
+
+	const unsubscribeHub = hub.onSessionsChanged(sessions => {
+		const frame: ServerFrame = { t: "sessions", sessions };
+		const text = JSON.stringify(frame);
+		for (const ws of sockets) ws.send(text);
+	});
+
+	const send = (ws: Bun.ServerWebSocket<WsData>, frame: ServerFrame): void => {
+		ws.send(JSON.stringify(frame));
+	};
+
+	const subscribeSession = (ws: Bun.ServerWebSocket<WsData>, sessionId: string): void => {
+		if (ws.data.subs.has(sessionId)) return;
+		const handle = hub.get(sessionId);
+		if (!handle) {
+			send(ws, { t: "event", sessionId, event: { kind: "notice", level: "error", message: `Unknown session: ${sessionId}` } });
+			return;
+		}
+		// Buffer events until the snapshot is delivered so the client always
+		// receives `snapshot` first, then the live events that follow it.
+		let buffer: SessionEvent[] | null = [];
+		const unsub = handle.subscribe(event => {
+			if (buffer) buffer.push(event);
+			else send(ws, { t: "event", sessionId, event });
+		});
+		ws.data.subs.set(sessionId, unsub);
+		handle
+			.snapshot()
+			.then(snapshot => {
+				if (!ws.data.subs.has(sessionId)) return; // unsubscribed meanwhile
+				send(ws, { t: "snapshot", sessionId, snapshot });
+				const queued = buffer ?? [];
+				buffer = null;
+				for (const event of queued) send(ws, { t: "event", sessionId, event });
+			})
+			.catch((err: unknown) => {
+				buffer = null;
+				const message = err instanceof Error ? err.message : String(err);
+				send(ws, { t: "event", sessionId, event: { kind: "notice", level: "error", message } });
+			});
+	};
+
+	const unsubscribeSession = (ws: Bun.ServerWebSocket<WsData>, sessionId: string): void => {
+		ws.data.subs.get(sessionId)?.();
+		ws.data.subs.delete(sessionId);
+	};
+
+	const handleWsMessage = (ws: Bun.ServerWebSocket<WsData>, raw: string | Buffer): void => {
+		let frame: unknown;
+		try {
+			frame = JSON.parse(typeof raw === "string" ? raw : raw.toString("utf8"));
+		} catch {
+			return;
+		}
+		if (!isRecord(frame) || typeof frame.t !== "string") return;
+		const client = frame as ClientFrame;
+		switch (client.t) {
+			case "ping":
+				send(ws, { t: "pong" });
+				return;
+			case "subscribe":
+				if (typeof client.sessionId === "string") subscribeSession(ws, client.sessionId);
+				return;
+			case "unsubscribe":
+				if (typeof client.sessionId === "string") unsubscribeSession(ws, client.sessionId);
+				return;
+			case "cmd": {
+				const { reqId, sessionId, cmd } = client;
+				if (typeof reqId !== "string" || typeof sessionId !== "string" || !isRecord(cmd)) return;
+				const handle = hub.get(sessionId);
+				if (!handle) {
+					send(ws, { t: "cmd_result", reqId, ok: false, error: `Unknown session: ${sessionId}`, code: "not_found" });
+					return;
+				}
+				handle
+					.command(cmd, { kind: "web" })
+					.then(data => send(ws, { t: "cmd_result", reqId, ok: true, ...(data === undefined ? {} : { data }) }))
+					.catch((err: unknown) => {
+						const message = err instanceof Error ? err.message : String(err);
+						const code = err instanceof WorkspaceError ? err.code : undefined;
+						send(ws, { t: "cmd_result", reqId, ok: false, error: message, ...(code !== undefined ? { code } : {}) });
+					});
+				return;
+			}
+			default:
+				return;
+		}
+	};
+
+	const serveStatic = async (pathname: string): Promise<Response> => {
+		const indexFile = Bun.file(join(distDir, "index.html"));
+		if (pathname !== "/") {
+			const relative = normalize(pathname).replace(/^\/+/, "");
+			if (!relative.startsWith("..") && relative !== "") {
+				const file = Bun.file(join(distDir, relative));
+				if (await file.exists()) return new Response(file);
+			}
+		}
+		if (await indexFile.exists()) return new Response(indexFile, { headers: { "Content-Type": "text/html; charset=utf-8" } });
+		return new Response(NOT_BUILT_PAGE, { headers: { "Content-Type": "text/html; charset=utf-8" } });
+	};
+
+	const handleApi = async (req: Request, url: URL, server: Bun.Server<WsData>): Promise<Response> => {
+		const { pathname } = url;
+		const method = req.method.toUpperCase();
+		// Routes that skip the auth cookie.
+		if (method === "GET" && pathname === "/api/health") return json({ ok: true, version: options.version });
+		if (method === "GET" && pathname === "/api/me") {
+			return json({ authenticated: auth.authenticated(req), passwordRequired: auth.passwordRequired });
+		}
+		if (method === "POST" && pathname === "/api/login") {
+			if (!auth.passwordRequired) return json({ ok: true });
+			if (!req.headers.get("content-type")?.includes("application/json")) {
+				return errorJson("Content-Type must be application/json", 415);
+			}
+			const body: unknown = await req.json().catch(() => null);
+			const password = isRecord(body) && typeof body.password === "string" ? body.password : "";
+			const ip = server.requestIP(req)?.address ?? "unknown";
+			const result = auth.tryLogin(password, ip);
+			if (!result.ok) return errorJson(result.status === 429 ? "Too many attempts, try again later" : "Invalid password", result.status);
+			return json({ ok: true }, 200, { "Set-Cookie": auth.cookieHeader(result.token, auth.requestSecure(req)) });
+		}
+		if (!auth.authenticated(req)) return errorJson("Authentication required", 401);
+		if (method === "POST" && pathname === "/api/logout") {
+			auth.logout(req);
+			return json({ ok: true }, 200, { "Set-Cookie": auth.clearCookieHeader() });
+		}
+		if (method === "GET" && pathname === "/api/sessions") return json(hub.list());
+		if (method === "POST" && pathname === "/api/sessions") {
+			if (!req.headers.get("content-type")?.includes("application/json")) {
+				return errorJson("Content-Type must be application/json", 415);
+			}
+			const body: unknown = await req.json().catch(() => null);
+			if (!isRecord(body) || typeof body.cwd !== "string") return errorJson("Body must be a CreateSessionRequest with `cwd`", 400);
+			const request: CreateSessionRequest = { cwd: body.cwd };
+			if (typeof body.preset === "string") request.preset = body.preset;
+			if (typeof body.model === "string") request.model = body.model;
+			if (typeof body.thinkingLevel === "string") request.thinkingLevel = body.thinkingLevel;
+			if (typeof body.resumeSessionId === "string") request.resumeSessionId = body.resumeSessionId;
+			if (typeof body.name === "string") request.name = body.name;
+			const handle = await hub.create(request);
+			return json(handle.summary(), 201);
+		}
+		const sessionMatch = /^\/api\/sessions\/([^/]+)$/.exec(pathname);
+		if (method === "DELETE" && sessionMatch?.[1] !== undefined) {
+			await hub.close(decodeURIComponent(sessionMatch[1]));
+			return json({ ok: true });
+		}
+		if (method === "GET" && pathname === "/api/presets") return json(await hub.presets());
+		if (method === "GET" && pathname === "/api/fs/list") return await handleFsList(url.searchParams.get("path"));
+		if (method === "GET" && pathname === "/api/fs/read") return await handleFsRead(url.searchParams.get("path"));
+		if (method === "GET" && pathname === "/api/fs/raw") return await handleFsRaw(url.searchParams.get("path"), url.searchParams.get("render") === "1");
+		if (method === "GET" && pathname === "/api/git/status") return await handleGitStatus(url.searchParams.get("cwd"));
+		if (method === "GET" && pathname === "/api/git/diff") {
+			return await handleGitDiff(url.searchParams.get("cwd"), url.searchParams.get("rev"), url.searchParams.get("path"));
+		}
+		return errorJson("Not found", 404);
+	};
+
+	const server = Bun.serve<WsData>({
+		hostname: options.hostname,
+		port: options.port,
+		async fetch(req, srv) {
+			const url = new URL(req.url);
+			const method = req.method.toUpperCase();
+			// Mandatory drive-by protection, password or not.
+			if (!auth.hostAllowed(req.headers.get("host"))) return new Response("Misdirected Request", { status: 421 });
+			const canvasMatch = /^\/canvas\/([A-Za-z0-9_-]+)\/(.*)$/.exec(url.pathname);
+			if (canvasMatch?.[1] !== undefined && method === "GET") {
+				return await hub.canvas.serve(canvasMatch[1], decodeURIComponent(canvasMatch[2] ?? ""));
+			}
+			const isWs = url.pathname === WS_PATH;
+			if ((method !== "GET" && method !== "HEAD") || isWs) {
+				if (!auth.originAllowed(req)) return new Response("Forbidden", { status: 403 });
+			}
+			if (isWs) {
+				if (auth.passwordRequired && !auth.authenticated(req)) return new Response("Authentication required", { status: 401 });
+				if (srv.upgrade(req, { data: { subs: new Map<string, () => void>() } })) return undefined as unknown as Response;
+				return new Response("WebSocket upgrade failed", { status: 400 });
+			}
+			if (url.pathname.startsWith("/api/")) {
+				try {
+					return await handleApi(req, url, srv);
+				} catch (err) {
+					if (err instanceof WorkspaceError) return errorJson(err.message, statusForWorkspaceError(err), err.code);
+					const message = err instanceof Error ? err.message : String(err);
+					log("error", `API ${method} ${url.pathname} failed: ${message}`);
+					return errorJson(message, 500);
+				}
+			}
+			if (method !== "GET" && method !== "HEAD") return errorJson("Method not allowed", 405);
+			// Static SPA assets stay reachable without auth: the shell renders the login screen.
+			return await serveStatic(url.pathname);
+		},
+		websocket: {
+			open(ws) {
+				sockets.add(ws);
+				send(ws, { t: "hello", version: options.version, user: { authenticated: true, passwordRequired: auth.passwordRequired } });
+				send(ws, { t: "sessions", sessions: hub.list() });
+			},
+			message(ws, raw) {
+				handleWsMessage(ws, raw as string | Buffer);
+			},
+			close(ws) {
+				sockets.delete(ws);
+				for (const unsub of ws.data.subs.values()) unsub();
+				ws.data.subs.clear();
+			},
+		},
+	});
+
+	const port = server.port ?? options.port;
+	return {
+		server,
+		url: `http://${options.hostname}:${port}`,
+		port,
+		async stop() {
+			unsubscribeHub();
+			for (const ws of sockets) ws.close(1001, "Server shutting down");
+			await server.stop(true);
+		},
+	};
+}

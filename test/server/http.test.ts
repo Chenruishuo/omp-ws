@@ -1,0 +1,291 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Auth } from "../../src/server/auth.ts";
+import { Hub } from "../../src/server/hub.ts";
+import { startHttpServer, type HttpServer } from "../../src/server/http.ts";
+import { isRecord } from "../../src/shared/messages.ts";
+import type { ServerFrame } from "../../src/shared/protocol.ts";
+
+const FAKE_OMP = new URL("../fixtures/fake-omp.ts", import.meta.url).pathname;
+
+const dirs: string[] = [];
+const cleanups: (() => Promise<void>)[] = [];
+
+function tempDir(prefix: string): string {
+	const dir = mkdtempSync(join(tmpdir(), prefix));
+	dirs.push(dir);
+	return dir;
+}
+
+interface Stack {
+	hub: Hub;
+	http: HttpServer;
+	port: number;
+	base: string;
+}
+
+async function makeStack(password?: string): Promise<Stack> {
+	const stateDir = tempDir("omp-ws-http-");
+	const hub = await Hub.load({ stateDir, ompPath: FAKE_OMP, log: () => {} });
+	const auth = new Auth({ ...(password !== undefined ? { password } : {}), listenHost: "127.0.0.1" });
+	const http = startHttpServer({ hub, auth, hostname: "127.0.0.1", port: 0, version: "test", distDir: join(stateDir, "no-dist"), log: () => {} });
+	cleanups.push(async () => {
+		await http.stop();
+		await hub.stop();
+	});
+	const port = http.port;
+	return { hub, http, port, base: `http://127.0.0.1:${port}` };
+}
+
+afterEach(async () => {
+	for (const cleanup of cleanups.splice(0)) await cleanup();
+	for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+/** Raw HTTP/1.1 request so tests can send arbitrary Host headers. */
+async function rawRequest(port: number, requestLines: string[]): Promise<string> {
+	const { promise, resolve } = Promise.withResolvers<string>();
+	let data = "";
+	await Bun.connect({
+		hostname: "127.0.0.1",
+		port,
+		socket: {
+			open(socket) {
+				socket.write(`${requestLines.join("\r\n")}\r\n\r\n`);
+			},
+			data(_socket, chunk) {
+				data += chunk.toString();
+			},
+			close() {
+				resolve(data);
+			},
+			error() {
+				resolve(data);
+			},
+		},
+	});
+	return promise;
+}
+
+interface WsHarness {
+	ws: WebSocket;
+	frames: ServerFrame[];
+	waitForFrame(predicate: (frame: ServerFrame) => boolean, timeoutMs?: number): Promise<ServerFrame>;
+	opened: Promise<void>;
+	closedOrFailed: Promise<void>;
+}
+
+function openWs(url: string, headers?: Record<string, string>): WsHarness {
+	// Bun's WebSocket client accepts an options object with custom headers
+	// (cookie, origin); the DOM lib typing only knows the protocols overload.
+	const BunWebSocket = WebSocket as unknown as new (url: string, options?: { headers?: Record<string, string> }) => WebSocket;
+	const ws = new BunWebSocket(url, headers ? { headers } : undefined);
+	const frames: ServerFrame[] = [];
+	const waiters: { predicate: (frame: ServerFrame) => boolean; resolve: (frame: ServerFrame) => void }[] = [];
+	const { promise: opened, resolve: resolveOpen } = Promise.withResolvers<void>();
+	const { promise: closedOrFailed, resolve: resolveClosed } = Promise.withResolvers<void>();
+	ws.addEventListener("open", () => resolveOpen());
+	ws.addEventListener("close", () => resolveClosed());
+	ws.addEventListener("error", () => resolveClosed());
+	ws.addEventListener("message", event => {
+		const parsed: unknown = JSON.parse(String(event.data));
+		if (!isRecord(parsed) || typeof parsed.t !== "string") return;
+		const frame = parsed as ServerFrame;
+		frames.push(frame);
+		for (let i = waiters.length - 1; i >= 0; i--) {
+			const waiter = waiters[i]!;
+			if (waiter.predicate(frame)) {
+				waiters.splice(i, 1);
+				waiter.resolve(frame);
+			}
+		}
+	});
+	return {
+		ws,
+		frames,
+		opened,
+		closedOrFailed,
+		waitForFrame(predicate, timeoutMs = 5000) {
+			const existing = frames.find(predicate);
+			if (existing) return Promise.resolve(existing);
+			const { promise, resolve, reject } = Promise.withResolvers<ServerFrame>();
+			waiters.push({ predicate, resolve });
+			setTimeout(() => reject(new Error("timed out waiting for ws frame")), timeoutMs);
+			return promise;
+		},
+	};
+}
+
+describe("http server", () => {
+	test("health, 404 and SPA placeholder", async () => {
+		const s = await makeStack();
+		const health = await fetch(`${s.base}/api/health`);
+		expect(health.status).toBe(200);
+		expect(await health.json()).toEqual({ ok: true, version: "test" });
+		expect((await fetch(`${s.base}/api/nope`)).status).toBe(404);
+		const spa = await fetch(`${s.base}/some/client/route`);
+		expect(spa.status).toBe(200);
+		expect(await spa.text()).toContain("bun run build:web");
+	});
+
+	test("Host check returns 421 for non-loopback hosts, even without a password", async () => {
+		const s = await makeStack();
+		const evil = await rawRequest(s.port, ["GET /api/health HTTP/1.1", "Host: evil.example.com", "Connection: close"]);
+		expect(evil).toContain("421");
+		const good = await rawRequest(s.port, ["GET /api/health HTTP/1.1", "Host: localhost:9999", "Connection: close"]);
+		expect(good).toContain("200");
+		const ip = await rawRequest(s.port, ["GET /api/health HTTP/1.1", "Host: 127.0.0.1", "Connection: close"]);
+		expect(ip).toContain("200");
+	});
+
+	test("Origin check returns 403 for cross-origin non-GET requests", async () => {
+		const s = await makeStack();
+		const res = await fetch(`${s.base}/api/sessions`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json", Origin: "http://evil.example.com" },
+			body: JSON.stringify({ cwd: "/tmp" }),
+		});
+		expect(res.status).toBe(403);
+		// Same-origin and absent Origin pass.
+		const sameOrigin = await fetch(`${s.base}/api/presets`, { headers: { Origin: s.base } });
+		expect(sameOrigin.status).toBe(200);
+	});
+
+	test("WS upgrade with a foreign Origin is rejected", async () => {
+		const s = await makeStack();
+		const ws = openWs(`ws://127.0.0.1:${s.port}/ws`, { origin: "http://evil.example.com" });
+		await ws.closedOrFailed;
+		expect(ws.frames).toHaveLength(0);
+	});
+
+	test("session lifecycle over REST + WS: create, subscribe, prompt, events", async () => {
+		const s = await makeStack();
+		const cwd = tempDir("omp-ws-cwd-");
+		const created = await fetch(`${s.base}/api/sessions`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ cwd, name: "Via REST" }),
+		});
+		expect(created.status).toBe(201);
+		const summary: unknown = await created.json();
+		if (!isRecord(summary) || typeof summary.id !== "string") throw new Error("bad summary");
+		expect(summary.title).toBe("Via REST");
+		expect(summary.status).toBe("dormant");
+
+		const listed: unknown = await (await fetch(`${s.base}/api/sessions`)).json();
+		expect(Array.isArray(listed) && listed.length).toBe(1);
+
+		const ws = openWs(`ws://127.0.0.1:${s.port}/ws`);
+		await ws.opened;
+		const hello = await ws.waitForFrame(f => f.t === "hello");
+		if (hello.t !== "hello") throw new Error("unreachable");
+		expect(hello.user).toEqual({ authenticated: true, passwordRequired: false });
+		await ws.waitForFrame(f => f.t === "sessions");
+
+		ws.ws.send(JSON.stringify({ t: "subscribe", sessionId: summary.id }));
+		const snapshot = await ws.waitForFrame(f => f.t === "snapshot");
+		if (snapshot.t !== "snapshot") throw new Error("unreachable");
+		expect(snapshot.snapshot.summary.status).toBe("idle");
+
+		ws.ws.send(JSON.stringify({ t: "cmd", reqId: "r1", sessionId: summary.id, cmd: { type: "prompt", text: "SAY over websocket" } }));
+		const result = await ws.waitForFrame(f => f.t === "cmd_result" && f.reqId === "r1");
+		if (result.t !== "cmd_result") throw new Error("unreachable");
+		expect(result.ok).toBe(true);
+		await ws.waitForFrame(
+			f => f.t === "event" && f.event.kind === "message" && JSON.stringify(f.event).includes("over websocket"),
+		);
+
+		ws.ws.send(JSON.stringify({ t: "ping" }));
+		await ws.waitForFrame(f => f.t === "pong");
+
+		// cmd on an unknown session fails with a coded cmd_result.
+		ws.ws.send(JSON.stringify({ t: "cmd", reqId: "r2", sessionId: "nope", cmd: { type: "abort" } }));
+		const missing = await ws.waitForFrame(f => f.t === "cmd_result" && f.reqId === "r2");
+		if (missing.t !== "cmd_result") throw new Error("unreachable");
+		expect(missing.ok).toBe(false);
+		ws.ws.close();
+
+		const deleted = await fetch(`${s.base}/api/sessions/${summary.id}`, { method: "DELETE" });
+		expect(deleted.status).toBe(200);
+	});
+
+	test("fs and git routes answer", async () => {
+		const s = await makeStack();
+		const dir = tempDir("omp-ws-fs-");
+		await Bun.write(join(dir, "hello.py"), "print('hi')\n");
+		const read: unknown = await (await fetch(`${s.base}/api/fs/read?path=${encodeURIComponent(join(dir, "hello.py"))}`)).json();
+		if (!isRecord(read)) throw new Error("bad read");
+		expect(read.kind).toBe("text");
+		expect(read.language).toBe("python");
+		expect(read.text).toBe("print('hi')\n");
+
+		const list: unknown = await (await fetch(`${s.base}/api/fs/list?path=${encodeURIComponent(dir)}`)).json();
+		if (!isRecord(list) || !Array.isArray(list.entries)) throw new Error("bad listing");
+		expect(list.entries).toHaveLength(1);
+
+		expect((await fetch(`${s.base}/api/fs/read?path=relative.txt`)).status).toBe(400);
+		expect((await fetch(`${s.base}/api/git/status?cwd=${encodeURIComponent(dir)}`)).status).toBe(404);
+
+		const raw = await fetch(`${s.base}/api/fs/raw?path=${encodeURIComponent(join(dir, "hello.py"))}`);
+		expect(raw.headers.get("X-Content-Type-Options")).toBe("nosniff");
+	});
+
+	test("password mode: login flow, cookies, rate limit, WS auth", async () => {
+		const s = await makeStack("hunter2secret");
+		const me: unknown = await (await fetch(`${s.base}/api/me`)).json();
+		expect(me).toEqual({ authenticated: false, passwordRequired: true });
+		expect((await fetch(`${s.base}/api/sessions`)).status).toBe(401);
+
+		const wrong = await fetch(`${s.base}/api/login`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ password: "nope" }),
+		});
+		expect(wrong.status).toBe(401);
+
+		const good = await fetch(`${s.base}/api/login`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ password: "hunter2secret" }),
+		});
+		expect(good.status).toBe(200);
+		const setCookie = good.headers.get("set-cookie") ?? "";
+		expect(setCookie).toContain("omp_ws_auth=");
+		expect(setCookie).toContain("HttpOnly");
+		expect(setCookie).toContain("SameSite=Strict");
+		const cookie = setCookie.split(";")[0]!;
+
+		const authed = await fetch(`${s.base}/api/sessions`, { headers: { cookie } });
+		expect(authed.status).toBe(200);
+
+		// WS without the cookie is refused; with it, hello arrives.
+		const unauth = openWs(`ws://127.0.0.1:${s.port}/ws`);
+		await unauth.closedOrFailed;
+		expect(unauth.frames).toHaveLength(0);
+		const authedWs = openWs(`ws://127.0.0.1:${s.port}/ws`, { cookie });
+		await authedWs.waitForFrame(f => f.t === "hello");
+		authedWs.ws.close();
+
+		// 5 failures since the last success hit the per-IP rate limit; the next attempt gets 429.
+		for (let i = 0; i < 5; i++) {
+			await fetch(`${s.base}/api/login`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ password: `bad${i}` }),
+			});
+		}
+		const limited = await fetch(`${s.base}/api/login`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ password: "hunter2secret" }),
+		});
+		expect(limited.status).toBe(429);
+
+		// Logout clears the cookie token.
+		const logout = await fetch(`${s.base}/api/logout`, { method: "POST", headers: { cookie } });
+		expect(logout.status).toBe(200);
+		expect((await fetch(`${s.base}/api/sessions`, { headers: { cookie } })).status).toBe(401);
+	});
+});

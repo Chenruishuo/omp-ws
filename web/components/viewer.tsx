@@ -1,0 +1,275 @@
+// Viewer tab: text (line numbers, jump/highlight), Markdown (rendered/source),
+// images, HTML render, unified diffs — all with "Insert into chat".
+import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import type { FileContent, GitDiff } from "../../src/shared/protocol.ts";
+import { api, rawUrl } from "../lib/api.ts";
+import { isHtmlPath, isImagePath, isMarkdownPath, languageForPath } from "../lib/lang.ts";
+import { highlightCode } from "../lib/markdown.ts";
+import { parseUnifiedDiff } from "../lib/diff.ts";
+import type { DiffFile } from "../lib/diff.ts";
+import type { ViewerTarget } from "../lib/store.ts";
+import { fencedBlock, InsertButton } from "./insert.tsx";
+import { Md } from "./markdown.tsx";
+
+/** Keep in sync with `--code-lh` in styles.css. */
+const LINE_H = 20;
+
+function TextView({ text, language, path, line, endLine }: { text: string; language: string; path: string; line?: number; endLine?: number }) {
+	const scrollRef = useRef<HTMLDivElement>(null);
+	const [jump, setJump] = useState("");
+	const [mark, setMark] = useState<{ from: number; to: number } | null>(line !== undefined ? { from: line, to: endLine ?? line } : null);
+	const html = useMemo(() => highlightCode(text, language || undefined), [text, language]);
+	const lineCount = useMemo(() => text.split("\n").length, [text]);
+
+	useEffect(() => {
+		setMark(line !== undefined ? { from: line, to: endLine ?? line } : null);
+		if (line !== undefined) {
+			requestAnimationFrame(() => {
+				scrollRef.current?.scrollTo({ top: Math.max(0, (line - 1) * LINE_H - 120) });
+			});
+		}
+	}, [path, line, endLine]);
+
+	const doJump = () => {
+		const m = jump.match(/^L?(\d+)(?:-L?(\d+))?$/);
+		if (!m?.[1]) return;
+		const from = Number(m[1]);
+		const to = m[2] !== undefined ? Number(m[2]) : from;
+		setMark({ from, to });
+		scrollRef.current?.scrollTo({ top: Math.max(0, (from - 1) * LINE_H - 120), behavior: "smooth" });
+	};
+
+	return (
+		<div class="textview-wrap">
+			<div class="viewer-subbar">
+				<input
+					class="jump-input"
+					placeholder="go to line (L10 or 10-20)"
+					value={jump}
+					onInput={e => setJump((e.target as HTMLInputElement).value)}
+					onKeyDown={e => e.key === "Enter" && doJump()}
+				/>
+			</div>
+			<div ref={scrollRef} class="textview">
+				<div class="code-cols">
+					<div class="gutter" aria-hidden="true">
+						{Array.from({ length: lineCount }, (_, i) => (
+							<span key={i} class={mark && i + 1 >= mark.from && i + 1 <= mark.to ? "gutter-mark" : ""}>
+								{i + 1}
+							</span>
+						))}
+					</div>
+					<div class="code-body">
+						{mark && (
+							<div
+								class="line-mark"
+								style={{ top: `${(mark.from - 1) * LINE_H}px`, height: `${(mark.to - mark.from + 1) * LINE_H}px` }}
+							/>
+						)}
+						{/* eslint-disable-next-line react/no-danger */}
+						<pre class="code-pre"><code class="hljs" dangerouslySetInnerHTML={{ __html: html }} /></pre>
+					</div>
+				</div>
+				<InsertButton
+					containerRef={scrollRef}
+					contentSelector=".code-pre"
+					makeBlock={sel => fencedBlock(`${path}:${sel.startLine}-${sel.endLine}`, sel.text, languageForPath(path))}
+				/>
+			</div>
+		</div>
+	);
+}
+
+function FileView({ path, line, endLine, cwd }: { path: string; line?: number; endLine?: number; cwd: string }) {
+	const [content, setContent] = useState<FileContent | null>(null);
+	const [error, setError] = useState("");
+	const [mdMode, setMdMode] = useState<"rendered" | "source">("rendered");
+	const [htmlMode, setHtmlMode] = useState<"source" | "render">("source");
+
+	useEffect(() => {
+		let cancelled = false;
+		setContent(null);
+		setError("");
+		setHtmlMode("source");
+		api.fsRead(path).then(
+			data => !cancelled && setContent(data),
+			err => !cancelled && setError(err instanceof Error ? err.message : String(err)),
+		);
+		return () => {
+			cancelled = true;
+		};
+	}, [path]);
+
+	if (error) return <div class="empty-note">⚠ {error}</div>;
+	if (!content) {
+		return (
+			<div class="drawer-loading">
+				<span class="spinner" />
+			</div>
+		);
+	}
+	if (content.kind === "image" || isImagePath(path)) {
+		return (
+			<div class="image-view">
+				<img src={rawUrl(path)} alt={path} />
+			</div>
+		);
+	}
+	if (content.kind === "binary" || content.text === undefined) {
+		return (
+			<div class="empty-note">
+				Binary file · <a href={rawUrl(path)} target="_blank" rel="noopener noreferrer">download</a>
+			</div>
+		);
+	}
+
+	const markdown = isMarkdownPath(path);
+	const html = isHtmlPath(path);
+	const dir = path.slice(0, path.lastIndexOf("/")) || "/";
+
+	return (
+		<div class="file-view">
+			{(markdown || html || content.truncated) && (
+				<div class="viewer-subbar">
+					{markdown && (
+						<>
+							<button class={`btn-toggle ${mdMode === "rendered" ? "on" : ""}`} onClick={() => setMdMode("rendered")}>
+								rendered
+							</button>
+							<button class={`btn-toggle ${mdMode === "source" ? "on" : ""}`} onClick={() => setMdMode("source")}>
+								source
+							</button>
+						</>
+					)}
+					{html && (
+						<>
+							<button class={`btn-toggle ${htmlMode === "source" ? "on" : ""}`} onClick={() => setHtmlMode("source")}>
+								source
+							</button>
+							<button class={`btn-toggle ${htmlMode === "render" ? "on" : ""}`} onClick={() => setHtmlMode("render")}>
+								render
+							</button>
+						</>
+					)}
+					{content.truncated && <span class="trunc-note">truncated · <a href={rawUrl(path)} target="_blank" rel="noopener noreferrer">raw</a></span>}
+				</div>
+			)}
+			{markdown && mdMode === "rendered" ? (
+				<div class="md-preview">
+					<Md text={content.text} cwd={dir} />
+				</div>
+			) : html && htmlMode === "render" ? (
+				<iframe class="html-frame" src={rawUrl(path, true)} sandbox="allow-scripts allow-forms allow-popups allow-modals allow-downloads" title={path} />
+			) : (
+				<TextView
+					text={content.text}
+					language={content.language ?? languageForPath(path)}
+					path={path}
+					{...(line !== undefined ? { line } : {})}
+					{...(endLine !== undefined ? { endLine } : {})}
+				/>
+			)}
+		</div>
+	);
+}
+
+function DiffFileSection({ file }: { file: DiffFile }) {
+	const [open, setOpen] = useState(true);
+	return (
+		<div class="diff-file">
+			<button class="diff-file-head" onClick={() => setOpen(v => !v)}>
+				<span class="tool-caret">{open ? "▾" : "▸"}</span>
+				<span class="diff-path">{file.path || file.newPath || file.oldPath}</span>
+				<span class="diff-stat">
+					<span class="plus">+{file.adds}</span> <span class="minus">−{file.dels}</span>
+				</span>
+			</button>
+			{open &&
+				(file.binary ? (
+					<div class="empty-note">binary file</div>
+				) : (
+					<div class="diff-lines">
+						{file.lines.map((dl, i) =>
+							dl.kind === "hunk" ? (
+								<div key={i} class="diff-line dl-hunk">
+									<span class="dno" />
+									<span class="dno" />
+									<span class="dtext">{dl.text}</span>
+								</div>
+							) : (
+								<div key={i} class={`diff-line dl-${dl.kind}`}>
+									<span class="dno">{dl.oldNo ?? ""}</span>
+									<span class="dno">{dl.newNo ?? ""}</span>
+									<span class="dtext">
+										<span class="dsign">{dl.kind === "add" ? "+" : dl.kind === "del" ? "-" : " "}</span>
+										{dl.text}
+									</span>
+								</div>
+							),
+						)}
+					</div>
+				))}
+		</div>
+	);
+}
+
+function DiffView({ rev, path, cwd }: { rev: string; path?: string; cwd: string }) {
+	const scrollRef = useRef<HTMLDivElement>(null);
+	const [diff, setDiff] = useState<GitDiff | null>(null);
+	const [error, setError] = useState("");
+
+	useEffect(() => {
+		let cancelled = false;
+		setDiff(null);
+		setError("");
+		api.gitDiff(cwd, rev, path).then(
+			data => !cancelled && setDiff(data),
+			err => !cancelled && setError(err instanceof Error ? err.message : String(err)),
+		);
+		return () => {
+			cancelled = true;
+		};
+	}, [cwd, rev, path]);
+
+	if (error) return <div class="empty-note">⚠ {error}</div>;
+	if (!diff) {
+		return (
+			<div class="drawer-loading">
+				<span class="spinner" />
+			</div>
+		);
+	}
+	const files = parseUnifiedDiff(diff.diff);
+	return (
+		<div ref={scrollRef} class="diff-view">
+			<div class="viewer-subbar">
+				<span class="diff-label">{diff.label}</span>
+				{diff.truncated && <span class="trunc-note">truncated</span>}
+			</div>
+			{files.map((file, i) => (
+				<DiffFileSection key={`${file.path}-${i}`} file={file} />
+			))}
+			{files.length === 0 && <div class="empty-note">No changes.</div>}
+			<InsertButton
+				containerRef={scrollRef}
+				contentSelector=".diff-view"
+				makeBlock={sel => fencedBlock(`${diff.label}${path ? ` ${path}` : ""}`, sel.text, "diff")}
+			/>
+		</div>
+	);
+}
+
+export function Viewer({ target, cwd }: { target: ViewerTarget | null; cwd: string }) {
+	if (!target) return <div class="empty-note">Open a file from Files/Git, or follow a link from the chat.</div>;
+	if (target.type === "diff") {
+		return <DiffView rev={target.rev} {...(target.path !== undefined ? { path: target.path } : {})} cwd={cwd} />;
+	}
+	return (
+		<FileView
+			path={target.path}
+			{...(target.line !== undefined ? { line: target.line } : {})}
+			{...(target.endLine !== undefined ? { endLine: target.endLine } : {})}
+			cwd={cwd}
+		/>
+	);
+}

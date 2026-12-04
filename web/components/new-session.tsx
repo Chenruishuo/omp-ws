@@ -1,0 +1,127 @@
+// New-session dialog: cwd (recent datalist), preset, model, thinking, resume.
+import { useEffect, useState } from "preact/hooks";
+import type { CreateSessionRequest, PresetsResponse } from "../../src/shared/protocol.ts";
+import { api } from "../lib/api.ts";
+import { app } from "../lib/store.ts";
+
+const THINKING_LEVELS = ["", "off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"];
+
+export function NewSessionDialog() {
+	const [presets, setPresets] = useState<PresetsResponse | null>(null);
+	const [cwd, setCwd] = useState("");
+	const [preset, setPreset] = useState("");
+	const [model, setModel] = useState("");
+	const [thinking, setThinking] = useState("");
+	const [resume, setResume] = useState("");
+	const [name, setName] = useState("");
+	const [busy, setBusy] = useState(false);
+	const [error, setError] = useState("");
+
+	useEffect(() => {
+		void api.presets().then(
+			p => {
+				setPresets(p);
+				setCwd(prev => prev || p.recentCwds[0] || p.home);
+			},
+			() => setPresets({ presets: [], recentCwds: [], home: "~" }),
+		);
+	}, []);
+
+	const close = () => {
+		app.newSessionOpen = false;
+		app.touch();
+	};
+
+	const create = async () => {
+		if (busy) return;
+		setBusy(true);
+		setError("");
+		const req: CreateSessionRequest = {
+			cwd: cwd.trim() || presets?.home || "~",
+			...(preset ? { preset } : {}),
+			...(model.trim() ? { model: model.trim() } : {}),
+			...(thinking ? { thinkingLevel: thinking } : {}),
+			...(resume.trim() ? { resumeSessionId: resume.trim() } : {}),
+			...(name.trim() ? { name: name.trim() } : {}),
+		};
+		try {
+			const summary = await api.createSession(req);
+			close();
+			await app.refreshSessions();
+			app.selectSession(summary.id);
+		} catch (err) {
+			setError(err instanceof Error ? err.message : String(err));
+		} finally {
+			setBusy(false);
+		}
+	};
+
+	const selectedPreset = presets?.presets.find(p => p.name === preset);
+
+	return (
+		<div class="overlay" onClick={e => e.target === e.currentTarget && close()}>
+			<div class="dialog" role="dialog" aria-label="New session">
+				<div class="dialog-title">New session</div>
+				<label class="field">
+					<span>Working directory</span>
+					<input list="recent-cwds" value={cwd} autoFocus onInput={e => setCwd((e.target as HTMLInputElement).value)} placeholder={presets?.home ?? "~"} />
+					<datalist id="recent-cwds">
+						{(presets?.recentCwds ?? []).map(dir => (
+							<option key={dir} value={dir} />
+						))}
+						{presets?.home && <option value={presets.home} />}
+					</datalist>
+				</label>
+				<div class="field-row">
+					<label class="field">
+						<span>Preset</span>
+						<select value={preset} onInput={e => setPreset((e.target as HTMLSelectElement).value)}>
+							<option value="">(none)</option>
+							{(presets?.presets ?? []).map(p => (
+								<option key={p.name} value={p.name}>
+									{p.name}
+									{p.defaultModel ? ` — ${p.defaultModel}` : ""}
+								</option>
+							))}
+						</select>
+					</label>
+					<label class="field">
+						<span>Thinking</span>
+						<select value={thinking} onInput={e => setThinking((e.target as HTMLSelectElement).value)}>
+							{THINKING_LEVELS.map(level => (
+								<option key={level} value={level}>
+									{level || "(default)"}
+								</option>
+							))}
+						</select>
+					</label>
+				</div>
+				<label class="field">
+					<span>Model override (provider/model)</span>
+					<input
+						value={model}
+						onInput={e => setModel((e.target as HTMLInputElement).value)}
+						placeholder={selectedPreset?.defaultModel ?? presets?.defaultModel ?? "provider/model-id"}
+					/>
+				</label>
+				<label class="field">
+					<span>Session name (optional)</span>
+					<input value={name} onInput={e => setName((e.target as HTMLInputElement).value)} placeholder="auto" />
+				</label>
+				<label class="field">
+					<span>Resume omp session id (optional)</span>
+					<input value={resume} onInput={e => setResume((e.target as HTMLInputElement).value)} placeholder="existing session UUID" />
+				</label>
+				{error && <div class="form-error">{error}</div>}
+				<div class="dialog-actions">
+					<button class="btn-ghost" onClick={close}>
+						Cancel
+					</button>
+					<button class="btn-primary" disabled={busy} onClick={() => void create()}>
+						{busy ? "Creating…" : "Create"}
+					</button>
+				</div>
+			</div>
+		</div>
+	);
+}

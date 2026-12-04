@@ -1,0 +1,518 @@
+// OmpRpcClient: owns one `omp --mode rpc-ui` child process.
+// Implements the transport rules of omp://rpc.md: JSONL framing, protocol v2
+// negotiation, `rpc_chunk` reassembly, `id` correlation, host tools.
+import { isRecord, type JsonRecord } from "../shared/messages.ts";
+import type { OmpFrame, UiResponse } from "../shared/protocol.ts";
+
+export const DEFAULT_COMMAND_TIMEOUT_MS = 60_000;
+export const DEFAULT_MAX_REASSEMBLED_BYTES = 64 * 1024 * 1024;
+
+export type LogFn = (level: "info" | "warn" | "error", msg: string) => void;
+
+export class RpcError extends Error {
+	constructor(
+		message: string,
+		readonly code?: string,
+		readonly command?: string,
+	) {
+		super(message);
+		this.name = "RpcError";
+	}
+}
+
+function errorMessage(err: unknown): string {
+	if (err instanceof Error) return err.message;
+	return String(err);
+}
+
+// ---------------------------------------------------------------------------
+// rpc_chunk reassembly (exported for direct unit testing)
+// ---------------------------------------------------------------------------
+
+export class RpcChunkAssembler {
+	private chunkId: string | null = null;
+	private count = 0;
+	private byteLength = 0;
+	private parts: Uint8Array[] = [];
+	private received = 0;
+
+	constructor(private maxBytes: number = DEFAULT_MAX_REASSEMBLED_BYTES) {}
+
+	get pending(): boolean {
+		return this.chunkId !== null;
+	}
+
+	setLimit(maxBytes: number): void {
+		this.maxBytes = maxBytes;
+	}
+
+	reset(): void {
+		this.chunkId = null;
+		this.count = 0;
+		this.byteLength = 0;
+		this.parts = [];
+		this.received = 0;
+	}
+
+	private fail(msg: string): never {
+		this.reset();
+		throw new RpcError(msg, "rpc_chunk");
+	}
+
+	/** Feed one `rpc_chunk` frame. Returns the reassembled JSON text when complete. */
+	push(frame: JsonRecord): string | null {
+		const { chunkId, index, count, byteLength, data } = frame;
+		if (
+			typeof chunkId !== "string" ||
+			chunkId.length === 0 ||
+			typeof index !== "number" ||
+			!Number.isInteger(index) ||
+			index < 0 ||
+			typeof count !== "number" ||
+			!Number.isInteger(count) ||
+			count < 1 ||
+			typeof byteLength !== "number" ||
+			!Number.isInteger(byteLength) ||
+			byteLength < 0 ||
+			typeof data !== "string"
+		) {
+			this.fail("Malformed rpc_chunk frame");
+		}
+		if (this.chunkId === null) {
+			if (index !== 0) this.fail(`rpc_chunk sequence must start at index 0 (got ${index})`);
+			if (byteLength > this.maxBytes) this.fail(`rpc_chunk byteLength ${byteLength} exceeds reassembly limit ${this.maxBytes}`);
+			this.chunkId = chunkId;
+			this.count = count;
+			this.byteLength = byteLength;
+		} else {
+			if (chunkId !== this.chunkId) this.fail(`Interleaved rpc_chunk sequences (${this.chunkId} and ${chunkId})`);
+			if (count !== this.count || byteLength !== this.byteLength) this.fail("Inconsistent rpc_chunk metadata within a sequence");
+			if (index !== this.parts.length) this.fail(`Out-of-order rpc_chunk index ${index}, expected ${this.parts.length}`);
+		}
+		if (index >= count) this.fail(`rpc_chunk index ${index} out of range for count ${count}`);
+		const bytes = new Uint8Array(Buffer.from(data, "base64"));
+		this.received += bytes.byteLength;
+		if (this.received > this.maxBytes) this.fail(`rpc_chunk data exceeds reassembly limit ${this.maxBytes}`);
+		this.parts.push(bytes);
+		if (this.parts.length < this.count) return null;
+		if (this.received !== this.byteLength) this.fail(`rpc_chunk byteLength mismatch: declared ${this.byteLength}, received ${this.received}`);
+		const joined = new Uint8Array(this.received);
+		let offset = 0;
+		for (const part of this.parts) {
+			joined.set(part, offset);
+			offset += part.byteLength;
+		}
+		this.reset();
+		try {
+			return new TextDecoder("utf-8", { fatal: true }).decode(joined);
+		} catch {
+			throw new RpcError("rpc_chunk payload is not valid UTF-8", "rpc_chunk");
+		}
+	}
+
+	/** A non-chunk frame arrived while a sequence was open. */
+	interrupt(): void {
+		if (this.chunkId === null) return;
+		this.fail("rpc_chunk sequence interrupted by another frame");
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Client
+// ---------------------------------------------------------------------------
+
+export interface RpcReadyInfo {
+	protocolVersion: number;
+	supportedProtocolVersions?: number[];
+	maxFrameBytes?: number;
+	maxReassembledFrameBytes?: number;
+	[k: string]: unknown;
+}
+
+export interface RpcExitInfo {
+	code: number | null;
+	stderrTail: string;
+}
+
+export interface HostToolDefinition {
+	name: string;
+	label?: string;
+	description: string;
+	parameters: JsonRecord;
+	hidden?: boolean;
+	loadMode?: "essential" | "discoverable";
+	readsSkillUris?: boolean;
+}
+
+export type HostToolHandler = (args: JsonRecord, signal: AbortSignal) => Promise<unknown> | unknown;
+
+export interface OmpRpcClientOptions {
+	/** Path of the omp executable (default `omp`). */
+	ompPath?: string;
+	args?: string[];
+	cwd?: string;
+	env?: Record<string, string>;
+	/** Default per-command timeout; pass `timeoutMs: null` per request to disable. */
+	commandTimeoutMs?: number;
+	log?: LogFn;
+}
+
+interface PendingRequest {
+	resolve: (data: unknown) => void;
+	reject: (err: Error) => void;
+	timer: Timer | undefined;
+}
+
+const STDERR_TAIL_LINES = 40;
+
+export class OmpRpcClient {
+	private readonly ompPath: string;
+	private readonly args: string[];
+	private readonly cwd: string | undefined;
+	private readonly env: Record<string, string> | undefined;
+	private readonly commandTimeoutMs: number;
+	private readonly log: LogFn;
+
+	private proc: Bun.Subprocess<"pipe", "pipe", "pipe"> | null = null;
+	private readonly assembler = new RpcChunkAssembler();
+	private readonly pending = new Map<string, PendingRequest>();
+	private readonly frameListeners = new Set<(frame: OmpFrame) => void>();
+	private readonly exitListeners = new Set<(info: RpcExitInfo) => void>();
+	private readonly hostTools = new Map<string, { definition: HostToolDefinition; handler: HostToolHandler }>();
+	private readonly hostCalls = new Map<string, AbortController>();
+	private readonly stderrTail: string[] = [];
+
+	private seq = 0;
+	private lineBuffer: Buffer = Buffer.alloc(0);
+	private readyResolve: ((info: RpcReadyInfo) => void) | null = null;
+	private closing = false;
+	private hasExited = false;
+	protocolVersion = 1;
+
+	constructor(options: OmpRpcClientOptions = {}) {
+		this.ompPath = options.ompPath ?? "omp";
+		this.args = options.args ?? [];
+		this.cwd = options.cwd;
+		this.env = options.env;
+		this.commandTimeoutMs = options.commandTimeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS;
+		this.log = options.log ?? (() => {});
+	}
+
+	get exited(): boolean {
+		return this.hasExited;
+	}
+
+	onFrame(listener: (frame: OmpFrame) => void): () => void {
+		this.frameListeners.add(listener);
+		return () => this.frameListeners.delete(listener);
+	}
+
+	onExit(listener: (info: RpcExitInfo) => void): () => void {
+		this.exitListeners.add(listener);
+		return () => this.exitListeners.delete(listener);
+	}
+
+	registerHostTool(definition: HostToolDefinition, handler: HostToolHandler): void {
+		this.hostTools.set(definition.name, { definition, handler });
+	}
+
+	/** Sends `set_host_tools` with every registered definition. */
+	async sendHostTools(): Promise<unknown> {
+		const tools = [...this.hostTools.values()].map(entry => entry.definition);
+		return await this.request({ type: "set_host_tools", tools });
+	}
+
+	/** Spawns omp, waits for `ready`, negotiates protocol v2 when advertised. */
+	async start(): Promise<RpcReadyInfo> {
+		if (this.proc) throw new RpcError("OmpRpcClient already started");
+		try {
+			this.proc = Bun.spawn({
+				cmd: [this.ompPath, ...this.args],
+				cwd: this.cwd,
+				env: this.env ? { ...process.env, ...this.env } : undefined,
+				stdin: "pipe",
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+		} catch (err) {
+			this.hasExited = true;
+			throw new RpcError(`Failed to spawn ${this.ompPath}: ${errorMessage(err)}`, "spawn_failed");
+		}
+		const { promise: readyPromise, resolve: readyResolve, reject: readyReject } = Promise.withResolvers<RpcReadyInfo>();
+		this.readyResolve = readyResolve;
+		setTimeout(() => readyReject(new RpcError("Timed out waiting for omp ready frame", "ready_timeout")), 30_000).unref?.();
+		void this.proc.exited.then(code => {
+			readyReject(new RpcError(`omp exited before ready (code ${code}): ${this.stderrTail.join("\n")}`, "spawn_failed"));
+		});
+		const stdoutDone = this.readStdout();
+		void this.readStderr();
+		void Promise.allSettled([stdoutDone, this.proc.exited]).then(() => this.finishExit());
+		const ready = await readyPromise;
+		if (typeof ready.maxReassembledFrameBytes === "number" && ready.maxReassembledFrameBytes > 0) {
+			this.assembler.setLimit(ready.maxReassembledFrameBytes);
+		}
+		if (Array.isArray(ready.supportedProtocolVersions) && ready.supportedProtocolVersions.includes(2)) {
+			await this.request({ type: "negotiate_protocol", protocolVersion: 2 });
+			this.protocolVersion = 2;
+		}
+		return ready;
+	}
+
+	/** Sends a command and resolves with its response `data`; rejects on failure/timeout. */
+	request(command: JsonRecord, options?: { timeoutMs?: number | null }): Promise<unknown> {
+		if (this.hasExited || !this.proc) {
+			return Promise.reject(new RpcError("omp process is not running", "process_exited"));
+		}
+		const id = `c${++this.seq}`;
+		const timeoutMs = options?.timeoutMs === undefined ? this.commandTimeoutMs : options.timeoutMs;
+		const { promise, resolve, reject } = Promise.withResolvers<unknown>();
+		let timer: Timer | undefined;
+		if (timeoutMs !== null && timeoutMs > 0) {
+			timer = setTimeout(() => {
+				this.pending.delete(id);
+				reject(new RpcError(`Command ${String(command.type)} timed out after ${timeoutMs}ms`, "timeout", String(command.type)));
+			}, timeoutMs);
+			timer.unref?.();
+		}
+		this.pending.set(id, { resolve, reject, timer });
+		try {
+			this.writeFrame({ ...command, id });
+		} catch (err) {
+			this.pending.delete(id);
+			clearTimeout(timer);
+			reject(err instanceof Error ? err : new Error(errorMessage(err)));
+		}
+		return promise;
+	}
+
+	/** Raw inbound frame without response correlation (extension_ui_response, host_tool_update, ...). */
+	sendFrame(frame: JsonRecord): void {
+		this.writeFrame(frame);
+	}
+
+	sendUiResponse(response: UiResponse): void {
+		this.writeFrame({ type: "extension_ui_response", ...response });
+	}
+
+	/** Graceful shutdown: end stdin, wait up to 10 s, then SIGTERM. */
+	async close(): Promise<void> {
+		const proc = this.proc;
+		if (!proc) return;
+		this.closing = true;
+		try {
+			proc.stdin.end();
+		} catch {
+			// stdin already closed
+		}
+		const timeout = Symbol("timeout");
+		const result = await Promise.race([proc.exited, new Promise<typeof timeout>(r => setTimeout(() => r(timeout), 10_000))]);
+		if (result === timeout) {
+			this.log("warn", "omp did not exit within 10s after stdin EOF; sending SIGTERM");
+			try {
+				proc.kill("SIGTERM");
+			} catch {
+				// already gone
+			}
+			await Promise.race([proc.exited, new Promise(r => setTimeout(r, 5_000))]);
+		}
+	}
+
+	// -- internals ------------------------------------------------------------
+
+	private writeFrame(frame: JsonRecord): void {
+		if (this.hasExited || !this.proc) throw new RpcError("omp process is not running", "process_exited");
+		const line = `${JSON.stringify(frame)}\n`;
+		this.proc.stdin.write(line);
+		void this.proc.stdin.flush();
+	}
+
+	private async readStdout(): Promise<void> {
+		const proc = this.proc;
+		if (!proc) return;
+		try {
+			for await (const chunk of proc.stdout) {
+				this.lineBuffer = this.lineBuffer.byteLength === 0 ? Buffer.from(chunk) : Buffer.concat([this.lineBuffer, Buffer.from(chunk)]);
+				let idx = this.lineBuffer.indexOf(0x0a);
+				while (idx >= 0) {
+					const line = this.lineBuffer.subarray(0, idx);
+					this.lineBuffer = this.lineBuffer.subarray(idx + 1);
+					this.processLine(line);
+					idx = this.lineBuffer.indexOf(0x0a);
+				}
+			}
+		} catch (err) {
+			this.log("warn", `omp stdout read failed: ${errorMessage(err)}`);
+		}
+	}
+
+	private async readStderr(): Promise<void> {
+		const proc = this.proc;
+		if (!proc) return;
+		try {
+			let tail = "";
+			const decoder = new TextDecoder();
+			for await (const chunk of proc.stderr) {
+				tail += decoder.decode(chunk, { stream: true });
+				const lines = tail.split("\n");
+				tail = lines.pop() ?? "";
+				for (const line of lines) this.pushStderrLine(line);
+			}
+			if (tail) this.pushStderrLine(tail);
+		} catch {
+			// child gone
+		}
+	}
+
+	private pushStderrLine(line: string): void {
+		if (!line.trim()) return;
+		this.stderrTail.push(line);
+		if (this.stderrTail.length > STDERR_TAIL_LINES) this.stderrTail.shift();
+	}
+
+	private processLine(bytes: Buffer): void {
+		if (bytes.byteLength === 0) return;
+		let frame: unknown;
+		try {
+			frame = JSON.parse(new TextDecoder().decode(bytes));
+		} catch {
+			this.log("warn", `Skipping unparseable omp stdout line (${bytes.byteLength} bytes)`);
+			return;
+		}
+		if (!isRecord(frame) || typeof frame.type !== "string") {
+			this.log("warn", "Skipping non-object omp frame");
+			return;
+		}
+		if (frame.type === "rpc_chunk") {
+			let text: string | null = null;
+			try {
+				text = this.assembler.push(frame);
+			} catch (err) {
+				this.log("error", `rpc_chunk reassembly failed: ${errorMessage(err)}`);
+				return;
+			}
+			if (text === null) return;
+			let inner: unknown;
+			try {
+				inner = JSON.parse(text);
+			} catch {
+				this.log("error", "Reassembled rpc_chunk payload is not valid JSON");
+				return;
+			}
+			if (isRecord(inner) && typeof inner.type === "string") this.dispatch(inner as JsonRecord & { type: string });
+			return;
+		}
+		if (this.assembler.pending) {
+			try {
+				this.assembler.interrupt();
+			} catch (err) {
+				this.log("error", errorMessage(err));
+			}
+		}
+		this.dispatch(frame as JsonRecord & { type: string });
+	}
+
+	private dispatch(frame: JsonRecord & { type: string }): void {
+		switch (frame.type) {
+			case "ready": {
+				this.readyResolve?.(frame as unknown as RpcReadyInfo);
+				this.readyResolve = null;
+				return;
+			}
+			case "response": {
+				const id = typeof frame.id === "string" ? frame.id : undefined;
+				const entry = id === undefined ? undefined : this.pending.get(id);
+				if (!entry || id === undefined) {
+					// Uncorrelated responses (e.g. parse failures) surface as frames.
+					this.emitFrame(frame as OmpFrame);
+					return;
+				}
+				this.pending.delete(id);
+				clearTimeout(entry.timer);
+				if (frame.success === true) entry.resolve(frame.data);
+				else {
+					const command = typeof frame.command === "string" ? frame.command : undefined;
+					const code = typeof frame.code === "string" ? frame.code : undefined;
+					entry.reject(new RpcError(typeof frame.error === "string" ? frame.error : "Command failed", code, command));
+				}
+				return;
+			}
+			case "host_tool_call": {
+				void this.handleHostToolCall(frame);
+				return;
+			}
+			case "host_tool_cancel": {
+				const targetId = typeof frame.targetId === "string" ? frame.targetId : "";
+				this.hostCalls.get(targetId)?.abort();
+				return;
+			}
+			default:
+				this.emitFrame(frame as OmpFrame);
+		}
+	}
+
+	private emitFrame(frame: OmpFrame): void {
+		for (const listener of this.frameListeners) {
+			try {
+				listener(frame);
+			} catch (err) {
+				this.log("error", `frame listener failed: ${errorMessage(err)}`);
+			}
+		}
+	}
+
+	private async handleHostToolCall(frame: JsonRecord): Promise<void> {
+		const id = typeof frame.id === "string" ? frame.id : "";
+		const toolName = typeof frame.toolName === "string" ? frame.toolName : "";
+		const args = isRecord(frame.arguments) ? frame.arguments : {};
+		const entry = this.hostTools.get(toolName);
+		const respond = (result: unknown, isError: boolean) => {
+			try {
+				this.writeFrame(isError ? { type: "host_tool_result", id, result, isError: true } : { type: "host_tool_result", id, result });
+			} catch {
+				// process gone; nothing to deliver to
+			}
+		};
+		if (!entry) {
+			respond({ content: [{ type: "text", text: `Unknown host tool: ${toolName}` }] }, true);
+			return;
+		}
+		const controller = new AbortController();
+		this.hostCalls.set(id, controller);
+		try {
+			const result = await entry.handler(args, controller.signal);
+			respond(this.normalizeHostResult(result), false);
+		} catch (err) {
+			respond({ content: [{ type: "text", text: errorMessage(err) }] }, true);
+		} finally {
+			this.hostCalls.delete(id);
+		}
+	}
+
+	private normalizeHostResult(result: unknown): JsonRecord {
+		if (isRecord(result) && "content" in result) return result;
+		if (typeof result === "string") return { content: [{ type: "text", text: result }] };
+		return { content: [{ type: "text", text: JSON.stringify(result ?? null) }] };
+	}
+
+	private finishExit(): void {
+		if (this.hasExited) return;
+		this.hasExited = true;
+		const code = this.proc?.exitCode ?? null;
+		for (const [, entry] of this.pending) {
+			clearTimeout(entry.timer);
+			entry.reject(new RpcError(`omp process exited (code ${code})`, "process_exited"));
+		}
+		this.pending.clear();
+		for (const [, controller] of this.hostCalls) controller.abort();
+		this.hostCalls.clear();
+		const info: RpcExitInfo = { code, stderrTail: this.stderrTail.join("\n") };
+		if (!this.closing && code !== 0) this.log("warn", `omp exited unexpectedly with code ${code}`);
+		for (const listener of this.exitListeners) {
+			try {
+				listener(info);
+			} catch (err) {
+				this.log("error", `exit listener failed: ${errorMessage(err)}`);
+			}
+		}
+	}
+}

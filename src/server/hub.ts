@@ -1,0 +1,303 @@
+// Hub: session registry + persistence (state.json) + workspace commands + presets.
+import { randomUUID } from "node:crypto";
+import { mkdir, rename, stat } from "node:fs/promises";
+import { homedir } from "node:os";
+import { basename, join } from "node:path";
+import YAML from "yaml";
+import { isRecord } from "../shared/messages.ts";
+import type { CreateSessionRequest, PresetsResponse, SessionSummary } from "../shared/protocol.ts";
+import { WorkspaceError, type CommandOrigin, type SessionHandle, type SessionHub, type Unsubscribe, type WorkspaceCommandHandler } from "./hub-types.ts";
+import { CanvasManager } from "./canvas.ts";
+import type { LogFn } from "./rpc-client.ts";
+import { WorkspaceSession, type SessionRecord } from "./session.ts";
+
+const PERSIST_DEBOUNCE_MS = 500;
+const SESSIONS_CHANGED_DEBOUNCE_MS = 100;
+const RECENT_CWDS_LIMIT = 10;
+
+export interface HubOptions {
+	stateDir: string;
+	/** omp executable (default `omp`). */
+	ompPath?: string;
+	/** Absolute public base URL, e.g. for Feishu deep links. */
+	publicUrl?: string;
+	/** omp config for presets; default `~/.omp/agent/config.yml` (injectable for tests). */
+	configPath?: string;
+	log?: LogFn;
+}
+
+export function expandHome(path: string): string {
+	if (path === "~") return homedir();
+	if (path.startsWith("~/")) return join(homedir(), path.slice(2));
+	return path;
+}
+
+function canvasTokenNew(): string {
+	const bytes = new Uint8Array(32);
+	crypto.getRandomValues(bytes);
+	return Buffer.from(bytes).toString("base64url");
+}
+
+function parseSessionRecord(value: unknown): SessionRecord | null {
+	if (!isRecord(value)) return null;
+	const { id, ompSessionId, cwd, createdAt, lastActivityAt, canvasToken } = value;
+	if (typeof id !== "string" || typeof cwd !== "string") return null;
+	const record: SessionRecord = {
+		id,
+		ompSessionId: typeof ompSessionId === "string" ? ompSessionId : id,
+		cwd,
+		createdAt: typeof createdAt === "number" ? createdAt : Date.now(),
+		lastActivityAt: typeof lastActivityAt === "number" ? lastActivityAt : Date.now(),
+		canvasToken: typeof canvasToken === "string" && canvasToken.length > 0 ? canvasToken : canvasTokenNew(),
+	};
+	if (typeof value.preset === "string") record.preset = value.preset;
+	if (typeof value.model === "string") record.model = value.model;
+	if (typeof value.thinkingLevel === "string") record.thinkingLevel = value.thinkingLevel;
+	if (typeof value.name === "string") record.name = value.name;
+	if (typeof value.lastAssistantAt === "number") record.lastAssistantAt = value.lastAssistantAt;
+	if (isRecord(value.canvas) && typeof value.canvas.version === "number") {
+		record.canvas = {
+			version: value.canvas.version,
+			...(typeof value.canvas.title === "string" ? { title: value.canvas.title } : {}),
+			...(typeof value.canvas.path === "string" ? { path: value.canvas.path } : {}),
+		};
+	}
+	return record;
+}
+
+export class Hub implements SessionHub {
+	readonly stateDir: string;
+	readonly canvas: CanvasManager;
+
+	private readonly ompPath: string;
+	private readonly publicBaseUrl: string | undefined;
+	private readonly configPath: string;
+	private readonly log: LogFn;
+
+	private readonly sessions = new Map<string, WorkspaceSession>();
+	private readonly commands = new Map<string, WorkspaceCommandHandler>();
+	private readonly changeListeners = new Set<(sessions: SessionSummary[]) => void>();
+
+	private persistTimer: Timer | undefined;
+	private changedTimer: Timer | undefined;
+	private persistChain: Promise<void> = Promise.resolve();
+	private stopped = false;
+
+	private constructor(options: HubOptions) {
+		this.stateDir = options.stateDir;
+		this.ompPath = options.ompPath ?? "omp";
+		this.publicBaseUrl = options.publicUrl;
+		this.configPath = options.configPath ?? join(homedir(), ".omp", "agent", "config.yml");
+		this.log = options.log ?? (() => {});
+		this.canvas = new CanvasManager(this.stateDir);
+	}
+
+	/** Creates the hub and restores persisted sessions as dormant. */
+	static async load(options: HubOptions): Promise<Hub> {
+		const hub = new Hub(options);
+		await mkdir(hub.stateDir, { recursive: true });
+		await mkdir(join(hub.stateDir, "canvas"), { recursive: true });
+		const file = Bun.file(join(hub.stateDir, "state.json"));
+		if (await file.exists()) {
+			try {
+				const data: unknown = JSON.parse(await file.text());
+				if (isRecord(data) && Array.isArray(data.sessions)) {
+					for (const raw of data.sessions) {
+						const record = parseSessionRecord(raw);
+						if (!record || hub.sessions.has(record.id)) continue;
+						hub.sessions.set(record.id, hub.buildSession(record, false));
+					}
+				}
+			} catch (err) {
+				hub.log("error", `Failed to read state.json: ${err instanceof Error ? err.message : String(err)}`);
+			}
+		}
+		return hub;
+	}
+
+	// -- SessionHub -----------------------------------------------------------
+
+	list(): SessionSummary[] {
+		return [...this.sessions.values()].map(session => session.summary()).sort((a, b) => b.lastActivityAt - a.lastActivityAt);
+	}
+
+	get(id: string): SessionHandle | undefined {
+		return this.sessions.get(id);
+	}
+
+	async create(request: CreateSessionRequest): Promise<SessionHandle> {
+		const cwd = expandHome(request.cwd.trim());
+		if (!cwd.startsWith("/")) throw new WorkspaceError("cwd must be an absolute path", "bad_request");
+		const st = await stat(cwd).catch(() => null);
+		if (!st?.isDirectory()) throw new WorkspaceError(`Not a directory: ${cwd}`, "bad_request");
+		const id = (request.resumeSessionId ?? randomUUID()).toLowerCase();
+		if (this.sessions.has(id)) throw new WorkspaceError(`Session ${id} is already registered`, "conflict");
+		const now = Date.now();
+		const record: SessionRecord = {
+			id,
+			ompSessionId: id,
+			cwd,
+			createdAt: now,
+			lastActivityAt: now,
+			canvasToken: canvasTokenNew(),
+		};
+		if (request.preset !== undefined) record.preset = request.preset;
+		if (request.model !== undefined) record.model = request.model;
+		if (request.thinkingLevel !== undefined) record.thinkingLevel = request.thinkingLevel;
+		if (request.name !== undefined && request.name !== "") record.name = request.name;
+		const session = this.buildSession(record, request.resumeSessionId === undefined);
+		this.sessions.set(id, session);
+		this.notifyChanged();
+		return session;
+	}
+
+	async close(id: string): Promise<void> {
+		const session = this.sessions.get(id);
+		if (!session) return;
+		this.sessions.delete(id);
+		this.notifyChanged();
+		await session.close();
+	}
+
+	onSessionsChanged(listener: (sessions: SessionSummary[]) => void): Unsubscribe {
+		this.changeListeners.add(listener);
+		return () => this.changeListeners.delete(listener);
+	}
+
+	registerCommand(name: string, handler: WorkspaceCommandHandler): void {
+		this.commands.set(name.replace(/^\//, "").toLowerCase(), handler);
+	}
+
+	setFeishuLinked(id: string, linked: boolean): void {
+		this.sessions.get(id)?.setFeishuLinked(linked);
+	}
+
+	publicUrl(): string | undefined {
+		return this.publicBaseUrl;
+	}
+
+	// -- workspace commands ---------------------------------------------------
+
+	/** Lookup used by sessions when intercepting `/...` prompt text. */
+	resolveCommand(name: string): WorkspaceCommandHandler | undefined {
+		const key = name.toLowerCase();
+		const handler = this.commands.get(key);
+		if (handler) return handler;
+		if (key === "link" || key === "unlink") {
+			const stateDir = this.stateDir;
+			return async (_session: SessionHandle, _args: string, _origin: CommandOrigin) =>
+				`The Feishu bridge is not configured. Create ${join(stateDir, "secrets", "feishu.env")} with FEISHU_APP_ID and FEISHU_APP_SECRET (mode 600), then restart omp-ws.`;
+		}
+		return undefined;
+	}
+
+	// -- presets ---------------------------------------------------------------
+
+	async presets(): Promise<PresetsResponse> {
+		const response: PresetsResponse = { presets: [], recentCwds: this.recentCwds(), home: homedir() };
+		const file = Bun.file(this.configPath);
+		if (!(await file.exists())) return response;
+		let config: unknown;
+		try {
+			config = YAML.parse(await file.text());
+		} catch (err) {
+			this.log("warn", `Failed to parse ${this.configPath}: ${err instanceof Error ? err.message : String(err)}`);
+			return response;
+		}
+		if (!isRecord(config)) return response;
+		if (isRecord(config.modelRoles) && typeof config.modelRoles.default === "string") {
+			response.defaultModel = config.modelRoles.default;
+		}
+		if (isRecord(config.modelPresets)) {
+			for (const [name, preset] of Object.entries(config.modelPresets)) {
+				const entry: PresetsResponse["presets"][number] = { name };
+				if (isRecord(preset)) {
+					if (isRecord(preset.modelRoles) && typeof preset.modelRoles.default === "string") {
+						entry.defaultModel = preset.modelRoles.default;
+					}
+					if (typeof preset.defaultThinkingLevel === "string") entry.thinkingLevel = preset.defaultThinkingLevel;
+				}
+				response.presets.push(entry);
+			}
+		}
+		return response;
+	}
+
+	recentCwds(): string[] {
+		const seen = new Set<string>();
+		const cwds: string[] = [];
+		const ordered = [...this.sessions.values()].sort((a, b) => b.record.lastActivityAt - a.record.lastActivityAt);
+		for (const session of ordered) {
+			if (seen.has(session.record.cwd)) continue;
+			seen.add(session.record.cwd);
+			cwds.push(session.record.cwd);
+			if (cwds.length >= RECENT_CWDS_LIMIT) break;
+		}
+		return cwds;
+	}
+
+	// -- lifecycle --------------------------------------------------------------
+
+	/** Graceful shutdown: close every omp child, flush state.json. */
+	async stop(): Promise<void> {
+		this.stopped = true;
+		clearTimeout(this.changedTimer);
+		clearTimeout(this.persistTimer);
+		await Promise.allSettled([...this.sessions.values()].map(session => session.close()));
+		this.canvas.dispose();
+		await this.persistNow();
+	}
+
+	// -- internals --------------------------------------------------------------
+
+	private buildSession(record: SessionRecord, fresh: boolean): WorkspaceSession {
+		return new WorkspaceSession(record, fresh, {
+			ompPath: this.ompPath,
+			canvas: this.canvas,
+			resolveWorkspaceCommand: name => this.resolveCommand(name),
+			notifyChanged: () => this.notifyChanged(),
+			log: this.log,
+		});
+	}
+
+	private notifyChanged(): void {
+		this.schedulePersist();
+		if (this.changedTimer !== undefined || this.stopped) return;
+		this.changedTimer = setTimeout(() => {
+			this.changedTimer = undefined;
+			const sessions = this.list();
+			for (const listener of this.changeListeners) {
+				try {
+					listener(sessions);
+				} catch (err) {
+					this.log("error", `sessions listener failed: ${err instanceof Error ? err.message : String(err)}`);
+				}
+			}
+		}, SESSIONS_CHANGED_DEBOUNCE_MS);
+		this.changedTimer.unref?.();
+	}
+
+	private schedulePersist(): void {
+		if (this.persistTimer !== undefined || this.stopped) return;
+		this.persistTimer = setTimeout(() => {
+			this.persistTimer = undefined;
+			this.persistChain = this.persistChain.then(() => this.persistNow());
+		}, PERSIST_DEBOUNCE_MS);
+		this.persistTimer.unref?.();
+	}
+
+	private async persistNow(): Promise<void> {
+		const payload = {
+			version: 1,
+			sessions: [...this.sessions.values()].map(session => session.record),
+		};
+		const path = join(this.stateDir, "state.json");
+		const tmp = `${path}.tmp-${process.pid}`;
+		try {
+			await Bun.write(tmp, `${JSON.stringify(payload, null, "\t")}\n`);
+			await rename(tmp, path);
+		} catch (err) {
+			this.log("error", `Failed to write state.json: ${err instanceof Error ? err.message : String(err)}`);
+		}
+	}
+}

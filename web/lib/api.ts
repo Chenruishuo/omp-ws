@@ -1,0 +1,60 @@
+// Thin typed wrappers over the REST routes (docs/ARCHITECTURE.md).
+import type {
+	CreateSessionRequest,
+	DirListing,
+	FileContent,
+	GitDiff,
+	GitStatus,
+	PresetsResponse,
+	SessionSummary,
+} from "../../src/shared/protocol.ts";
+
+export class ApiError extends Error {
+	constructor(
+		readonly status: number,
+		message: string,
+	) {
+		super(message);
+	}
+}
+
+async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+	const res = await fetch(path, {
+		method,
+		...(body !== undefined ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {}),
+	});
+	if (!res.ok) {
+		let message = `${res.status} ${res.statusText}`;
+		try {
+			const data: unknown = await res.json();
+			if (data && typeof data === "object" && "error" in data && typeof data.error === "string") message = data.error;
+		} catch {
+			/* keep the status line */
+		}
+		throw new ApiError(res.status, message);
+	}
+	return (await res.json()) as T;
+}
+
+export const api = {
+	me: () => request<{ authenticated: boolean; passwordRequired: boolean }>("GET", "/api/me"),
+	login: (password: string) => request<{ ok: boolean }>("POST", "/api/login", { password }),
+	logout: () => request<{ ok: boolean }>("POST", "/api/logout", {}),
+	sessions: () => request<SessionSummary[]>("GET", "/api/sessions"),
+	createSession: (req: CreateSessionRequest) => request<SessionSummary>("POST", "/api/sessions", req),
+	deleteSession: (id: string) => request<{ ok: boolean }>("DELETE", `/api/sessions/${encodeURIComponent(id)}`),
+	presets: () => request<PresetsResponse>("GET", "/api/presets"),
+	fsList: (path: string) => request<DirListing>("GET", `/api/fs/list?path=${encodeURIComponent(path)}`),
+	fsRead: (path: string) => request<FileContent>("GET", `/api/fs/read?path=${encodeURIComponent(path)}`),
+	gitStatus: (cwd: string) => request<GitStatus>("GET", `/api/git/status?cwd=${encodeURIComponent(cwd)}`),
+	gitDiff: (cwd: string, rev?: string, path?: string) => {
+		const params = new URLSearchParams({ cwd });
+		if (rev) params.set("rev", rev);
+		if (path) params.set("path", path);
+		return request<GitDiff>("GET", `/api/git/diff?${params}`);
+	},
+};
+
+export function rawUrl(path: string, render = false): string {
+	return `/api/fs/raw?path=${encodeURIComponent(path)}${render ? "&render=1" : ""}`;
+}

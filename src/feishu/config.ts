@@ -1,0 +1,74 @@
+// Feishu bridge configuration: <stateDir>/secrets/feishu.env.
+import { readFile, stat } from "node:fs/promises";
+import { join } from "node:path";
+
+export interface FeishuConfig {
+	appId: string;
+	appSecret: string;
+	domain: "feishu" | "lark";
+}
+
+export type FeishuLog = (level: "info" | "warn" | "error", msg: string) => void;
+
+export function feishuEnvPath(stateDir: string): string {
+	return join(stateDir, "secrets", "feishu.env");
+}
+
+/** Parses a minimal KEY=VALUE env file (comments, blank lines, optional quotes, `export ` prefix). */
+export function parseEnvFile(text: string): Record<string, string> {
+	const out: Record<string, string> = {};
+	for (const rawLine of text.split("\n")) {
+		const line = rawLine.trim();
+		if (!line || line.startsWith("#")) continue;
+		const eq = line.indexOf("=");
+		if (eq <= 0) continue;
+		let key = line.slice(0, eq).trim();
+		if (key.startsWith("export ")) key = key.slice("export ".length).trim();
+		let value = line.slice(eq + 1).trim();
+		if (
+			(value.startsWith('"') && value.endsWith('"') && value.length >= 2) ||
+			(value.startsWith("'") && value.endsWith("'") && value.length >= 2)
+		) {
+			value = value.slice(1, -1);
+		}
+		if (key) out[key] = value;
+	}
+	return out;
+}
+
+/**
+ * Loads the Feishu bridge config. Returns null (bridge disabled) when the env
+ * file is absent, group/world readable, or incomplete. Never logs secrets.
+ */
+export async function loadFeishuConfig(stateDir: string, log: FeishuLog): Promise<FeishuConfig | null> {
+	const path = feishuEnvPath(stateDir);
+	let mode: number;
+	try {
+		mode = (await stat(path)).mode;
+	} catch {
+		return null; // absent -> bridge disabled
+	}
+	if ((mode & 0o077) !== 0) {
+		log("warn", `feishu: refusing to load ${path}: file is group/world readable; run \`chmod 600 ${path}\``);
+		return null;
+	}
+	let text: string;
+	try {
+		text = await readFile(path, "utf8");
+	} catch (err) {
+		log("warn", `feishu: cannot read ${path}: ${err instanceof Error ? err.message : String(err)}`);
+		return null;
+	}
+	const env = parseEnvFile(text);
+	const appId = env.FEISHU_APP_ID ?? "";
+	const appSecret = env.FEISHU_APP_SECRET ?? "";
+	if (!appId || !appSecret) {
+		log("warn", `feishu: ${path} must set FEISHU_APP_ID and FEISHU_APP_SECRET; bridge disabled`);
+		return null;
+	}
+	const rawDomain = env.FEISHU_DOMAIN ?? "feishu";
+	let domain: "feishu" | "lark" = "feishu";
+	if (rawDomain === "lark") domain = "lark";
+	else if (rawDomain !== "feishu") log("warn", `feishu: unknown FEISHU_DOMAIN "${rawDomain}", using "feishu"`);
+	return { appId, appSecret, domain };
+}

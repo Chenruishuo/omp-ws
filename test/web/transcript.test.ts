@@ -1,0 +1,137 @@
+import { describe, expect, test } from "bun:test";
+import type { AssistantMessage, DisplayMessage } from "../../src/shared/protocol.ts";
+import { buildTranscript, toolResultText } from "../../web/lib/transcript.ts";
+
+const dm = (index: number, message: DisplayMessage["message"]): DisplayMessage => ({ index, message });
+
+describe("buildTranscript", () => {
+	test("pairs tool calls with their toolResult by toolCallId; results are not separate messages", () => {
+		const items = buildTranscript({
+			messages: [
+				dm(0, { role: "user", content: "run it" }),
+				dm(1, {
+					role: "assistant",
+					content: [{ type: "toolCall", id: "t1", name: "bash", arguments: { command: "echo hi" } }],
+				}),
+				dm(2, { role: "toolResult", toolCallId: "t1", toolName: "bash", content: [{ type: "text", text: "hi\n" }] }),
+				dm(3, { role: "assistant", content: [{ type: "text", text: "done" }] }),
+			],
+		});
+		expect(items.map(i => i.kind)).toEqual(["user", "tools", "text"]);
+		const tools = items[1];
+		if (tools?.kind !== "tools") throw new Error("expected tools");
+		expect(tools.rows.length).toBe(1);
+		expect(tools.rows[0]?.status).toBe("ok");
+		expect(tools.rows[0]?.label).toBe("bash: echo hi");
+		expect(toolResultText(tools.rows[0]!)).toBe("hi\n");
+	});
+
+	test("error results mark the row", () => {
+		const items = buildTranscript({
+			messages: [
+				dm(0, { role: "assistant", content: [{ type: "toolCall", id: "t1", name: "bash", arguments: {} }] }),
+				dm(1, { role: "toolResult", toolCallId: "t1", toolName: "bash", content: [{ type: "text", text: "boom" }], isError: true }),
+			],
+		});
+		const tools = items[0];
+		if (tools?.kind !== "tools") throw new Error("expected tools");
+		expect(tools.rows[0]?.status).toBe("error");
+	});
+
+	test("running tools spin; unresolved historical calls are pending", () => {
+		const items = buildTranscript({
+			messages: [
+				dm(0, {
+					role: "assistant",
+					content: [
+						{ type: "toolCall", id: "old", name: "read", arguments: {} },
+						{ type: "toolCall", id: "live", name: "bash", arguments: {} },
+					],
+				}),
+			],
+			runningTools: [{ toolCallId: "live", toolName: "bash", args: {}, startedAt: 0, partial: { content: [{ type: "text", text: "…" }] } }],
+		});
+		const tools = items[0];
+		if (tools?.kind !== "tools") throw new Error("expected tools");
+		expect(tools.rows.map(r => r.status)).toEqual(["pending", "running"]);
+		expect(toolResultText(tools.rows[1]!)).toBe("…");
+	});
+
+	test("consecutive tool rows group across adjacent assistant messages", () => {
+		const items = buildTranscript({
+			messages: [
+				dm(0, { role: "assistant", content: [{ type: "toolCall", id: "a", name: "bash", arguments: {} }] }),
+				dm(1, { role: "toolResult", toolCallId: "a", toolName: "bash", content: [] }),
+				dm(2, { role: "assistant", content: [{ type: "toolCall", id: "b", name: "read", arguments: {} }] }),
+				dm(3, { role: "toolResult", toolCallId: "b", toolName: "read", content: [] }),
+				dm(4, { role: "assistant", content: [{ type: "text", text: "after" }] }),
+			],
+		});
+		expect(items.map(i => i.kind)).toEqual(["tools", "text"]);
+		const tools = items[0];
+		if (tools?.kind !== "tools") throw new Error("expected tools");
+		expect(tools.rows.map(r => r.toolCallId)).toEqual(["a", "b"]);
+	});
+
+	test("text between tool calls splits the group", () => {
+		const items = buildTranscript({
+			messages: [
+				dm(0, {
+					role: "assistant",
+					content: [
+						{ type: "toolCall", id: "a", name: "bash", arguments: {} },
+						{ type: "text", text: "thinking aloud" },
+						{ type: "toolCall", id: "b", name: "bash", arguments: {} },
+					],
+				}),
+			],
+		});
+		expect(items.map(i => i.kind)).toEqual(["tools", "text", "tools"]);
+	});
+
+	test("stopReason error yields an error item with errorMessage", () => {
+		const items = buildTranscript({
+			messages: [dm(0, { role: "assistant", content: [{ type: "text", text: "partial" }], stopReason: "error", errorMessage: "rate limited" })],
+		});
+		expect(items.map(i => i.kind)).toEqual(["text", "error"]);
+		const err = items[1];
+		if (err?.kind !== "error") throw new Error("expected error");
+		expect(err.message).toBe("rate limited");
+	});
+
+	test("other roles become generic dividers with their text", () => {
+		const items = buildTranscript({
+			messages: [dm(0, { role: "compactionSummary", content: [{ type: "text", text: "Summary of 50 messages" }] })],
+		});
+		const divider = items[0];
+		if (divider?.kind !== "divider") throw new Error("expected divider");
+		expect(divider.role).toBe("compactionSummary");
+		expect(divider.text).toBe("Summary of 50 messages");
+	});
+
+	test("streaming message appends live items and marks the last block streaming", () => {
+		const streaming: AssistantMessage = {
+			role: "assistant",
+			content: [
+				{ type: "thinking", thinking: "hmm" },
+				{ type: "text", text: "so far" },
+			],
+		};
+		const items = buildTranscript({ messages: [], streaming: { messageId: "m1", message: streaming } });
+		expect(items.map(i => i.kind)).toEqual(["thinking", "text"]);
+		const text = items[1];
+		if (text?.kind !== "text") throw new Error("expected text");
+		expect(text.streaming).toBe(true);
+	});
+
+	test("streaming tool call without result is running", () => {
+		const streaming: AssistantMessage = {
+			role: "assistant",
+			content: [{ type: "toolCall", id: "t9", name: "bash", arguments: { command: "sleep 1" } }],
+		};
+		const items = buildTranscript({ messages: [], streaming: { messageId: "m1", message: streaming } });
+		const tools = items[0];
+		if (tools?.kind !== "tools") throw new Error("expected tools");
+		expect(tools.rows[0]?.status).toBe("running");
+	});
+});
