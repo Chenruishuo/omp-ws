@@ -17,14 +17,13 @@ import { MAX_WS_COMMAND_BYTES, WS_PATH } from "../../src/shared/protocol.ts";
 import { applyAssistantDelta, isRecord } from "../../src/shared/messages.ts";
 import type { AssistantDeltaEvent } from "../../src/shared/protocol.ts";
 import { api } from "./api.ts";
-import { MessageEdit } from "./message-edit.ts";
-import { RewindPicker, RewindOutcomeUnknown } from "./rewind.ts";
+import { EditOutcomeUnknown, MessageEdit } from "./message-edit.ts";
 
 export type ConnState = "boot" | "login" | "connecting" | "open" | "closed";
 
 export type BoardTab = "canvas" | "files" | "git" | "viewer";
 
-type Modal = { kind: "model"; query: string } | { kind: "preset"; expectedSessionId: string | null } | { kind: "effort" } | RewindPicker | { kind: "agents"; selected?: string } | { kind: "new-session"; resumeOnly?: boolean };
+type Modal = { kind: "model"; query: string } | { kind: "preset"; expectedSessionId: string | null } | { kind: "effort" } | { kind: "agents"; selected?: string } | { kind: "new-session"; resumeOnly?: boolean };
 
 interface ComposerDraft {
 	text: string;
@@ -75,15 +74,6 @@ interface PendingCmd {
 	reject: (err: Error) => void;
 	timer?: number;
 	type: ClientCommand["type"];
-}
-
-function branchMutation(type: ClientCommand["type"]): boolean {
-	return type === "rewind" || type === "resend_message";
-}
-
-function unknownBranchOutcome(type: ClientCommand["type"], detail: string): RewindOutcomeUnknown {
-	const action = type === "rewind" ? "Rewind" : "Edited send";
-	return new RewindOutcomeUnknown(`${action} outcome is unknown: ${detail}. Inspect the current conversation before trying again.`);
 }
 
 export class App {
@@ -218,7 +208,7 @@ export class App {
 			}
 			for (const [reqId, p] of Object.entries(this.pending)) {
 				clearTimeout(p.timer);
-				p.reject(branchMutation(p.type) ? unknownBranchOutcome(p.type, "connection lost after dispatch") : new Error("connection lost"));
+				p.reject(p.type === "resend_message" ? new EditOutcomeUnknown("connection lost after dispatch") : new Error("connection lost"));
 				delete this.pending[reqId];
 			}
 			this.conn = "closed";
@@ -270,7 +260,7 @@ export class App {
 		const { promise, resolve, reject } = Promise.withResolvers<unknown>();
 		this.ws.send(frame);
 		// Native before_branch hooks can legitimately wait for a human indefinitely.
-		const timer = branchMutation(cmd.type) ? undefined : window.setTimeout(() => {
+		const timer = cmd.type === "resend_message" ? undefined : window.setTimeout(() => {
 			delete this.pending[reqId];
 			reject(new Error(`command ${cmd.type} timed out`));
 		}, 600_000);
@@ -286,6 +276,18 @@ export class App {
 	isDisplayedSession(workspaceId: string, nativeId: string | null | undefined): boolean {
 		return !!nativeId && this.currentId === workspaceId && this.transcriptSessionId === nativeId && this.snapshot?.summary.ompSessionId === nativeId
 			&& (!this.snapshot.state?.sessionId || this.snapshot.state.sessionId === nativeId);
+	}
+
+	async reloadHistory(sessionId: string): Promise<void> {
+		await this.cmd({ type: "reload_history" }, sessionId);
+		// A failed native startup can drop the subscription, so the history event alone isn't sufficient.
+		if (this.currentId === sessionId) this.subscribeTranscript(sessionId);
+	}
+
+	private subscribeTranscript(sessionId: string): void {
+		this.transcriptSessionId = null;
+		this.send({ t: "subscribe", sessionId });
+		this.touch();
 	}
 
 	// -- frames ---------------------------------------------------------------
@@ -337,7 +339,7 @@ export class App {
 					clearTimeout(pending.timer);
 					delete this.pending[frame.reqId];
 					if (frame.ok) pending.resolve(frame.data);
-					else if (branchMutation(pending.type) && frame.code === "rewind_unknown") pending.reject(unknownBranchOutcome(pending.type, frame.error));
+					else if (pending.type === "resend_message" && frame.code === "rewind_unknown") pending.reject(new EditOutcomeUnknown(frame.error));
 					else pending.reject(new Error(frame.error));
 				}
 				break;
@@ -394,8 +396,7 @@ export class App {
 				break;
 			case "history":
 			case "reset":
-				this.transcriptSessionId = null;
-				this.send({ t: "subscribe", sessionId });
+				this.subscribeTranscript(sessionId);
 				break;
 			case "notice":
 				this.toast(event.level, event.message);
@@ -489,12 +490,11 @@ export class App {
 		if (this.currentId) this.send({ t: "unsubscribe", sessionId: this.currentId });
 		this.currentId = id;
 		this.snapshot = null;
-		this.transcriptSessionId = null;
 		if (this.modal?.kind !== "new-session") this.modal = null;
 		this.mobilePane = "chat";
 		this.phoneSidebar = false;
 		location.hash = `#/${id}`;
-		this.send({ t: "subscribe", sessionId: id });
+		this.subscribeTranscript(id);
 		this.markSeen(id);
 		this.touch();
 	}
@@ -544,26 +544,7 @@ export class App {
 		void edit.load();
 	}
 
-	openRewind(): void {
-		if (!this.currentId || this.modal?.kind === "rewind") return;
-		if (this.messageEdits.get(this.currentId)?.phase === "sending") {
-			this.toast("warning", "Wait for the edited message to finish branching before starting Rewind.");
-			return;
-		}
-		if (this.snapshot?.pendingUi.length) {
-			this.toast("warning", "Answer the pending omp request before starting a rewind.");
-			return;
-		}
-		const picker = new RewindPicker(this, this.currentId);
-		this.setModal(picker);
-		void picker.load();
-	}
-
 	setModal(modal: Modal | null): void {
-		if (modal && this.modal?.kind === "rewind" && this.modal.view.phase === "applying") {
-			this.toast("warning", "Answer the pending rewind request or close Rewind before opening another picker.");
-			return;
-		}
 		this.modal = modal;
 		if (modal) this.phoneSidebar = false;
 		this.touch();

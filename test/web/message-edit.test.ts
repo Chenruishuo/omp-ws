@@ -1,7 +1,6 @@
 import { expect, test } from "bun:test";
 import type { ClientCommand, DisplayMessage } from "../../src/shared/protocol.ts";
-import { MessageEdit } from "../../web/lib/message-edit.ts";
-import { RewindOutcomeUnknown } from "../../web/lib/rewind.ts";
+import { EditOutcomeUnknown, historyRecoveryFor, MessageEdit } from "../../web/lib/message-edit.ts";
 
 const image = { type: "image", mimeType: "image/png", data: "aQ==" } as const;
 const original = { entryId: "entry", text: "first\r\nline\r  ", images: [image] };
@@ -86,7 +85,7 @@ for (const phase of ["not_sent", "unknown"] as const) {
 		edit.text = "  new body\n";
 		const sending = edit.send();
 		if (phase === "not_sent") resend.resolve({ status: "not_sent", reason: "native prompt rejected" });
-		else resend.reject(new RewindOutcomeUnknown("socket closed"));
+		else resend.reject(new EditOutcomeUnknown("socket closed"));
 		await sending;
 		await edit.send();
 		expect(edit.phase).toBe(phase);
@@ -94,3 +93,19 @@ for (const phase of ["not_sent", "unknown"] as const) {
 		expect(calls.slice(1).map(call => call.command)).toEqual([{ type: "resend_message", sourceSessionId: "original-native", entryId: "entry", text: "  new body\n" }]);
 	});
 }
+
+test("recovery waits for the edited send, then follows the native session even after the editor closes", async () => {
+	const { edit, owner, resend } = openEdit();
+	const recovery = (server?: "reload" | "resume") => historyRecoveryFor(server, owner.messageEdits.get("room"));
+	await edit.load();
+	const sending = edit.send();
+	expect(recovery("reload")).toBeUndefined(); // The child can change again before the acknowledgement.
+	resend.reject(new EditOutcomeUnknown("socket closed"));
+	await sending;
+	expect(recovery()).toBe("reload"); // No server summary yet; inspect, never resend.
+	expect(recovery("resume")).toBe("resume"); // Only the server knows whether the child can be recovered live.
+	edit.close();
+	expect(recovery("resume")).toBe("resume");
+	expect(recovery("reload")).toBe("reload");
+	expect(recovery()).toBeUndefined();
+});

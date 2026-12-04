@@ -9,13 +9,10 @@ import type {
 	AssistantMessage,
 	ClientCommand,
 	DisplayMessage,
-	ImageContent,
 	MessageEditSource,
 	ModelRef,
 	OmpFrame,
 	ResendResult,
-	RewindResult,
-	RewindTargets,
 	RunningTool,
 	SessionEvent,
 	SessionSnapshot,
@@ -28,7 +25,7 @@ import type {
 } from "../shared/protocol.ts";
 import { WorkspaceError, type CommandOrigin, type SessionHandle, type WorkspaceCommandHandler } from "./hub-types.ts";
 import { CANVAS_TOOL, type CanvasManager, type CanvasRecord, type SessionCanvas } from "./canvas.ts";
-import { assertRestoredContext, displayMessage, imageBlock, NativeHistory, staleSelection } from "./native-history.ts";
+import { assertRestoredContext, displayMessage, NativeHistory, staleSelection } from "./native-history.ts";
 import { OmpRpcClient, RpcError, type LogFn, type PreparedRequest, type RpcExitInfo } from "./rpc-client.ts";
 
 export const WORKSPACE_SYSTEM_PROMPT = [
@@ -47,6 +44,8 @@ export interface SessionRecord {
 	ompSessionId: string;
 	/** A branch committed, but the child has not reported its new ID. Never reopen the old one. */
 	identityUnconfirmed?: true;
+	/** The child ID is known, but its post-branch transcript has not loaded successfully. */
+	branchHistoryPending?: true;
 	cwd: string;
 	preset?: string;
 	model?: string;
@@ -98,22 +97,15 @@ function clampTitle(text: string): string {
 	return one.length > 60 ? `${one.slice(0, 59)}…` : one;
 }
 
-type HistoryCommand = Extract<ClientCommand, { type: "rewind_targets" | "rewind" | "edit_message" | "resend_message" }>;
+type EditCommand = Extract<ClientCommand, { type: "edit_message" | "resend_message" }>;
 
-function rewindPreview(content: unknown, fallback: string): string {
-	let text = typeof content === "string" ? content : "";
-	if (Array.isArray(content)) {
-		for (const block of content) {
-			if (!isRecord(block)) continue;
-			if (block.type === "text" && typeof block.text === "string") text += block.text.slice(0, 161 - text.length);
-			else if (block.type === "toolCall" && typeof block.name === "string") text += `[${block.name}]`;
-			else if (block.type === "image") text += "[image]";
-			if (text.length >= 161) break;
-		}
-	}
-	const line = text.slice(0, 160).replace(/\s+/g, " ").trim();
-	return line ? line + (text.length > 160 ? "…" : "") : fallback;
-}
+// Reject unknown wire commands before they can even start a dormant session.
+const COMMANDS = {
+	prompt: true, abort: true, abort_and_restore_queue: true, remove_queued: true, promote_queued: true,
+	ui_response: true, set_model: true, set_thinking: true, model_picker: true, compact: true,
+	edit_message: true, resend_message: true, reload_history: true, rename: true, older_messages: true,
+	steer_subagent: true, cancel_subagent: true, subagent_messages: true,
+} satisfies Record<ClientCommand["type"], true>;
 
 export class WorkspaceSession implements SessionHandle {
 	readonly id: string;
@@ -141,8 +133,8 @@ export class WorkspaceSession implements SessionHandle {
 	private subagents: SubagentInfo[] = [];
 	private commands: SlashCommandInfo[] = [];
 	private agentActive = false;
-	private rewinding = false;
-	private nativeRewindPending = false;
+	private resending = false;
+	private nativeBranchPending = false;
 	private inFlightCommands = 0;
 	private readonly admittedPrompts = new Set<string>();
 	private compacting = false;
@@ -183,6 +175,8 @@ export class WorkspaceSession implements SessionHandle {
 			pendingUi: this.pendingUi.size,
 			queued: (queuedMessages?.steering.length ?? 0) + (queuedMessages?.followUp.length ?? 0),
 		};
+		if (this.record.identityUnconfirmed) summary.historyRecovery = this.client && !this.client.exited && !this.closed ? "reload" : "resume";
+		else if (this.record.branchHistoryPending && !this.resending) summary.historyRecovery = "reload";
 		if (this.record.preset !== undefined) summary.preset = this.record.preset;
 		const model = state?.model ? { provider: state.model.provider, id: state.model.id } : parseModelString(this.record.model);
 		if (model) summary.model = model;
@@ -224,9 +218,10 @@ export class WorkspaceSession implements SessionHandle {
 
 	async command(cmd: ClientCommand, origin: CommandOrigin = { kind: "web" }): Promise<unknown> {
 		try {
-			if (this.rewinding && cmd.type !== "ui_response") throw new WorkspaceError("A rewind operation is in progress", "session_busy");
+			if (!Object.hasOwn(COMMANDS, cmd.type)) throw new WorkspaceError(`Unknown command: ${cmd.type}`, "unknown_command");
+			if (this.resending && cmd.type !== "ui_response") throw new WorkspaceError("An edited message is being sent", "session_busy");
 			if (this.record.identityUnconfirmed && cmd.type !== "reload_history" && cmd.type !== "ui_response" && cmd.type !== "abort") {
-				throw new WorkspaceError("Rewind committed. Reload history to identify the new session before continuing.", "stale_session");
+				throw new WorkspaceError("Reload history to identify the current native session before continuing.", "stale_session");
 			}
 			if (cmd.type === "prompt") {
 				this.assertPromptSession(cmd.expectedSessionId);
@@ -242,8 +237,8 @@ export class WorkspaceSession implements SessionHandle {
 			// session_start hooks may be waiting for this reply before negotiation can finish.
 			if (cmd.type === "ui_response" && this.client && !this.closed) return await this.runCommand(cmd);
 			await this.ensureStarted();
-			if (this.rewinding) throw new WorkspaceError("A rewind operation is in progress", "session_busy");
-			if (cmd.type === "rewind_targets" || cmd.type === "rewind" || cmd.type === "edit_message" || cmd.type === "resend_message") return await this.runRewind(cmd);
+			if (this.resending) throw new WorkspaceError("An edited message is being sent", "session_busy");
+			if (cmd.type === "edit_message" || cmd.type === "resend_message") return await this.runEdit(cmd);
 			this.inFlightCommands++;
 			try {
 				if (cmd.type === "prompt" && cmd.expectedSessionId !== undefined) {
@@ -279,7 +274,7 @@ export class WorkspaceSession implements SessionHandle {
 	/** Stops the omp process and releases watchers; the omp transcript stays on disk. */
 	async close(): Promise<void> {
 		this.closed = true;
-		if (this.nativeRewindPending) this.invalidateNativeIdentity();
+		if (this.nativeBranchPending) this.invalidateNativeIdentity();
 		clearTimeout(this.stateTimer);
 		this.canvas.dispose();
 		const client = this.client;
@@ -292,7 +287,7 @@ export class WorkspaceSession implements SessionHandle {
 	async ensureStarted(): Promise<void> {
 		if (this.closed) throw new WorkspaceError("Session is closed", "session_closed");
 		if (this.phase === "ready" && this.client && !this.client.exited) return;
-		if (this.record.identityUnconfirmed) throw new WorkspaceError("Native identity was lost after rewind. Resume the saved branch separately.", "stale_session");
+		if (this.record.identityUnconfirmed) throw new WorkspaceError("Native identity was lost after branching. Resume the saved branch separately.", "stale_session");
 		this.startPromise ??= this.spawn().finally(() => {
 			this.startPromise = null;
 		});
@@ -367,7 +362,7 @@ export class WorkspaceSession implements SessionHandle {
 		this.client = null;
 		if (this.phase === "starting" || this.phase === "error") return; // spawn() reports this failure
 		this.phase = "exited";
-		if (this.nativeRewindPending) this.invalidateNativeIdentity();
+		if (this.nativeBranchPending) this.invalidateNativeIdentity();
 		this.admittedPrompts.clear();
 		this.streaming = null;
 		this.runningTools.clear();
@@ -389,7 +384,12 @@ export class WorkspaceSession implements SessionHandle {
 		const client = this.requireClient();
 		const sessionId = this.record.ompSessionId;
 		const install = (messages: unknown[]) => {
-			if (client === this.client && sessionId === this.record.ompSessionId && !this.record.identityUnconfirmed) this.installHistory(messages);
+			if (client !== this.client || sessionId !== this.record.ompSessionId || this.record.identityUnconfirmed) return;
+			this.installHistory(messages);
+			if (this.record.branchHistoryPending) {
+				delete this.record.branchHistoryPending;
+				this.hooks.notifyChanged();
+			}
 		};
 		const collected: unknown[] = [];
 		let cursor: string | undefined;
@@ -621,11 +621,11 @@ export class WorkspaceSession implements SessionHandle {
 
 	private async refreshStateNow(): Promise<void> {
 		const client = this.client;
-		if (!client || client.exited || this.closed || this.rewinding) return;
+		if (!client || client.exited || this.closed || this.resending) return;
 		const sessionId = this.record.ompSessionId;
 		try {
 			await client.request({ type: "get_state" }, { onData: data => {
-				if (client === this.client && !this.rewinding && sessionId === this.record.ompSessionId) this.applyState(data, { emit: true, allowReload: true });
+				if (client === this.client && !this.resending && sessionId === this.record.ompSessionId) this.applyState(data, { emit: true, allowReload: true });
 			} });
 		} catch (err) {
 			this.hooks.log("warn", `get_state refresh failed: ${errorMessage(err)}`);
@@ -656,6 +656,7 @@ export class WorkspaceSession implements SessionHandle {
 		const sessionId = typeof slim.sessionId === "string" ? slim.sessionId : undefined;
 		if (sessionId !== undefined && sessionId !== this.record.ompSessionId) {
 			this.record.ompSessionId = sessionId;
+			if (this.record.identityUnconfirmed) this.record.branchHistoryPending = true;
 			delete this.record.identityUnconfirmed;
 			this.installHistory([]);
 			this.subagents = [];
@@ -762,69 +763,51 @@ export class WorkspaceSession implements SessionHandle {
 			}
 		}
 		if (base.includes("/")) return text; // absolute paths are prompts, not slash command names
-		const hint = base === "rewind" || base === "branch" ? " Use the workspace Rewind picker." : "";
+		const hint = base === "rewind" || base === "branch" ? " Use Edit on the user message you want to resend." : "";
 		throw new WorkspaceError(`/${token} is not an available omp RPC command; nothing was sent.${hint}`, "unsupported_command");
 	}
 
-	private assertRewindIdle(state?: SlimState | null): void {
+	private assertResendIdle(state?: SlimState | null): void {
 		const q = state?.queuedMessages;
 		if (this.inFlightCommands || this.admittedPrompts.size || this.agentActive || this.compacting || this.runningTools.size || this.pendingUi.size ||
 			state?.isStreaming || state?.isCompacting || state?.isSettled === false || state?.hasPendingAsyncWork || q?.steering.length || q?.followUp.length) {
-			throw new WorkspaceError("Rewind requires a settled session with no pending input", "session_busy");
+			throw new WorkspaceError("Sending an edited message requires a settled session with no pending input", "session_busy");
 		}
 	}
 
-	private async runRewind(cmd: HistoryCommand): Promise<RewindTargets | RewindResult | MessageEditSource | ResendResult> {
+	private async runEdit(cmd: EditCommand): Promise<MessageEditSource | ResendResult> {
 		const client = this.requireClient();
 		const sourceSessionId = this.record.ompSessionId;
-		if (cmd.type !== "rewind_targets" && cmd.sourceSessionId !== sourceSessionId) throw staleSelection();
-		if (cmd.type !== "edit_message") this.assertRewindIdle();
-		// Only a mutation reserves the process. A picker listing may go stale, but never blocks prompt/abort.
-		const switching = cmd.type === "rewind" || cmd.type === "resend_message";
-		if (switching) this.rewinding = true;
+		if (cmd.sourceSessionId !== sourceSessionId) throw staleSelection();
+		// Opening Edit is read-only. Only Send reserves the process through prompt admission.
+		const sending = cmd.type === "resend_message";
+		if (sending) {
+			this.assertResendIdle();
+			this.resending = true;
+		}
 		try {
-			let row: DisplayMessage | undefined;
-			if (cmd.type === "edit_message") {
-				row = Number.isSafeInteger(cmd.index) ? this.transcript[cmd.index] : undefined;
-				if (!row?.editKey || row.editKey !== cmd.editKey) throw staleSelection();
-			} else if (cmd.type === "resend_message") {
-				row = this.openedEdits.get(cmd.entryId);
-				if (!row) throw staleSelection();
-			}
+			const row = sending ? this.openedEdits.get(cmd.entryId) : Number.isSafeInteger(cmd.index) ? this.transcript[cmd.index] : undefined;
+			if (!row?.editKey || (!sending && row.editKey !== cmd.editKey)) throw staleSelection();
 			const history = new NativeHistory(await client.request({ type: "get_entries" }));
 			const state = await this.readNativeState(client);
-			if ((!switching && this.rewinding) || this.record.ompSessionId !== sourceSessionId) throw staleSelection();
-			if (cmd.type !== "edit_message" || state.sessionId !== sourceSessionId) this.applyState(state, { emit: true, allowReload: true });
+			if ((!sending && this.resending) || this.record.ompSessionId !== sourceSessionId) throw staleSelection();
+			if (sending || state.sessionId !== sourceSessionId) this.applyState(state, { emit: true, allowReload: true });
 			if (state.sessionId !== sourceSessionId) throw staleSelection();
-			if (cmd.type !== "edit_message") this.assertRewindIdle(state);
+			if (sending) this.assertResendIdle(state);
 			const sourceTranscript = this.transcript;
-			let prompt: PreparedRequest | undefined;
-			let selected: { role: string; content: unknown };
-			if (cmd.type === "edit_message" || cmd.type === "resend_message") {
-				if (!row || this.transcript[row.index] !== row) throw staleSelection();
-				const source = history.editSource(row, sourceTranscript, cmd.type === "resend_message" ? cmd.entryId : undefined);
-				if (cmd.type === "edit_message") {
-					this.openedEdits.set(source.entryId, row);
-					return source;
-				}
-				if (typeof cmd.text !== "string" || (!cmd.text.trim() && !source.images.length)) throw new WorkspaceError("Enter a message to send.", "invalid_message");
-				prompt = client.prepareRequest({ type: "prompt", message: this.rpcPromptText(cmd.text, true), ...(source.images.length ? { images: source.images } : {}) });
-				selected = { role: "user", content: row.message.content };
-			} else if (cmd.type === "rewind_targets") {
-				const targets = Array.from(history.rewindChoices(), ({ entryId, role, label }) => ({ entryId, role, preview: rewindPreview(label, role) }));
-				return { sourceSessionId, targets };
-			} else {
-				const choice = history.rewindChoices(cmd.entryId).next();
-				if (choice.done) throw staleSelection();
-				selected = choice.value;
+			if (sourceTranscript[row.index] !== row) throw staleSelection();
+			const source = history.editSource(row, sourceTranscript, sending ? cmd.entryId : undefined);
+			if (!sending) {
+				this.openedEdits.set(source.entryId, row);
+				return source;
 			}
-			const branch = selected.role === "user";
-			if (!branch && history.leafId === cmd.entryId) return { cancelled: false, sessionId: sourceSessionId, unchanged: true };
-			this.nativeRewindPending = true;
+			if (typeof cmd.text !== "string" || (!cmd.text.trim() && !source.images.length)) throw new WorkspaceError("Enter a message to send.", "invalid_message");
+			const prompt = client.prepareRequest({ type: "prompt", message: this.rpcPromptText(cmd.text, true), ...(source.images.length ? { images: source.images } : {}) });
+			this.nativeBranchPending = true;
 			let data: unknown;
 			try {
-				data = await client.request({ type: branch ? "branch" : "fork", entryId: cmd.entryId }, { timeoutMs: null, onData: response => {
-					this.nativeRewindPending = false;
+				data = await client.request({ type: "branch", entryId: cmd.entryId }, { timeoutMs: null, onData: response => {
+					this.nativeBranchPending = false;
 					if (!isRecord(response) || response.cancelled !== true) this.invalidateNativeIdentity();
 					else if (this.closed) delete this.record.identityUnconfirmed; // a confirmed cancellation still owns the source
 				} });
@@ -836,55 +819,38 @@ export class WorkspaceSession implements SessionHandle {
 				this.emitEvent({ kind: "reset" });
 				throw new WorkspaceError(`Could not confirm the branch outcome: ${errorMessage(err)}. Inspect history before retrying.`, "rewind_unknown");
 			} finally {
-				this.nativeRewindPending = false;
+				this.nativeBranchPending = false;
 			}
 			if (!isRecord(data) || typeof data.cancelled !== "boolean") {
 				this.emitEvent({ kind: "reset" });
-				throw new WorkspaceError("omp returned an unreadable rewind result; check saved sessions before retrying.", "rewind_unknown");
+				throw new WorkspaceError("omp returned an unreadable branch result; check saved sessions before retrying.", "rewind_unknown");
 			}
-			if (data.cancelled) return prompt ? { status: "cancelled" } : { cancelled: true };
-			// A native commit is irreversible. Preserve the draft even if identity discovery or paging fails.
-			const draft: { text?: string; images?: ImageContent[] } = {};
-			if (branch && !prompt) {
-				if (typeof data.text === "string") draft.text = data.text;
-				// In omp 19.4.2 branch returns the editor text but omits attached images.
-				const content = data.images ?? selected.content;
-				if (Array.isArray(content)) {
-					const images = content.filter(imageBlock);
-					if (images.length) draft.images = images;
-				}
-			}
-			let childId: string;
+			if (data.cancelled) return { status: "cancelled" };
 			try {
 				const child = await this.readNativeState(client);
-				childId = child.sessionId;
+				const childId = child.sessionId;
 				this.applyState(child, { emit: true, allowReload: false });
 				this.emitEvent({ kind: "reset" });
 				await this.loadHistory();
 				this.emitEvent({ kind: "history" });
 				void this.refreshSubagents();
 				this.lastError = undefined;
-				if (!prompt) return { cancelled: false, sessionId: childId, ...draft };
 				// Hooks may have started work or changed sessions. Dispatch only into the identified, idle child.
 				const current = await this.readNativeState(client);
 				if (current.sessionId !== childId) {
 					this.applyState(current, { emit: true, allowReload: true });
 					throw staleSelection();
 				}
-				this.assertRewindIdle(current);
-				if (cmd.type === "resend_message" && row) {
-					assertRestoredContext(sourceTranscript, row.index, this.transcript);
-					this.rpcPromptText(cmd.text, true);
-				}
+				this.assertResendIdle(current);
+				assertRestoredContext(sourceTranscript, row.index, this.transcript);
+				this.rpcPromptText(cmd.text, true);
 			} catch (err) {
-				const historyError = `Rewind committed, but ${prompt ? "the edit could not be sent" : "the new history could not be loaded"}: ${errorMessage(err)}`;
+				const historyError = `Branch created, but the edit could not be sent: ${errorMessage(err)}`;
 				this.lastError = historyError;
 				if (this.record.identityUnconfirmed) this.emitEvent({ kind: "reset" });
 				this.emitEvent({ kind: "notice", level: "warning", message: historyError });
 				this.hooks.notifyChanged();
-				if (prompt) return { status: "not_sent", reason: historyError };
-				return this.record.identityUnconfirmed ? { cancelled: false, historyError, ...draft }
-					: { cancelled: false, sessionId: this.record.ompSessionId, historyError, ...draft };
+				return { status: "not_sent", reason: historyError };
 			}
 			try {
 				await this.dispatchPrompt(client, prompt);
@@ -895,7 +861,7 @@ export class WorkspaceSession implements SessionHandle {
 				throw new WorkspaceError(`Lost the prompt acknowledgement: ${errorMessage(err)}. Check the branch; do not resend automatically.`, "rewind_unknown");
 			}
 		} finally {
-			if (switching) this.rewinding = false;
+			if (sending) this.resending = false;
 		}
 	}
 
@@ -911,7 +877,7 @@ export class WorkspaceSession implements SessionHandle {
 		return data;
 	}
 
-	private async runCommand(cmd: Exclude<ClientCommand, HistoryCommand>): Promise<unknown> {
+	private async runCommand(cmd: Exclude<ClientCommand, EditCommand>): Promise<unknown> {
 		const client = this.requireClient();
 		switch (cmd.type) {
 			case "reload_history": {

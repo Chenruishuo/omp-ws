@@ -5,11 +5,12 @@ import type { DisplayMessage, SessionSnapshot } from "../../src/shared/protocol.
 import { isRecord } from "../../src/shared/messages.ts";
 import { useApp } from "../lib/hooks.ts";
 import { app } from "../lib/store.ts";
-import type { MessageEdit } from "../lib/message-edit.ts";
+import { historyRecoveryFor, type MessageEdit } from "../lib/message-edit.ts";
 import { buildTranscript } from "../lib/transcript.ts";
 import { Composer } from "./composer.tsx";
 import { TranscriptItemView } from "./messages.tsx";
 import { MessageEditor } from "./message-editor.tsx";
+import { HistoryRecovery } from "./history-recovery.tsx";
 import { QuickPick } from "./quick-pick.tsx";
 import { ModelPicker } from "./model-picker.tsx";
 import { PendingUi } from "./pending-ui.tsx";
@@ -131,11 +132,18 @@ export function Chat() {
 			</div>
 		);
 	}
+	const edit = state.messageEdits.get(state.currentId);
+	const current = snapshot?.summary ?? summary;
+	// The original row can disappear after a branch. Keep its outcome and read-only recovery reachable.
+	const inlineEdit = !!edit && !edit.needsHistoryReview && edit.atSource;
+	const mode = historyRecoveryFor(current?.historyRecovery, edit);
+	const recovery = mode ? <HistoryRecovery key={state.currentId} id={state.currentId} mode={mode} /> : null;
+	const editPanel = edit && !inlineEdit ? <div class="detached-edit"><MessageEditor edit={edit} atSource={false} pending={!!snapshot?.pendingUi.length}
+		onClose={() => edit.close()}>{recovery}</MessageEditor></div> : recovery;
 	if (!snapshot) {
 		return (
 			<div class="chat-empty">
-				<span class="spinner" />
-				<p>{summary?.status === "dormant" ? "Waking session…" : "Loading session…"}</p>
+				{editPanel ?? <><span class="spinner" /><p>{summary?.status === "dormant" ? "Waking session…" : "Loading session…"}</p></>}
 			</div>
 		);
 	}
@@ -147,9 +155,6 @@ export function Chat() {
 	const goal = goalText(st?.goal);
 	const status = snapshot.summary.status;
 	const modal = state.modal;
-	const edit = state.messageEdits.get(snapshot.summary.id);
-	// The original row can be missing or offscreen after a branch. Pin terminal outcomes outside the scroller.
-	const inlineEdit = edit?.phase !== "not_sent" && edit?.phase !== "unknown" && (edit?.atSource ?? false);
 	const closeModal = () => { if (app.modal === modal) app.setModal(null); };
 
 	return (
@@ -162,7 +167,6 @@ export function Chat() {
 					<span class={`status-pill st-${status}`}>{status}</span>
 				</div>
 				<div class="chat-tools">
-					<button type="button" class="btn-ghost" title="Rewind conversation (not files) · /rewind or /branch" onClick={() => app.openRewind()}>Rewind</button>
 					{goal && (
 						<span class="goal-chip" title={goal}>
 							◎ {goal}
@@ -196,11 +200,8 @@ export function Chat() {
 				</div>
 			</header>
 			<Transcript snapshot={snapshot} edit={edit} atSource={inlineEdit} />
-			{edit && !inlineEdit && <div class="detached-edit"><MessageEditor edit={edit} atSource={false} pending={!!snapshot.pendingUi.length} onClose={() => edit.close()} /></div>}
+			{editPanel}
 			{st?.todoPhases && st.todoPhases.length > 0 && <TodoPanel phases={st.todoPhases} />}
-			{modal?.kind === "rewind" && modal.view.phase === "applying" && snapshot.pendingUi.length > 0 && (
-				<div id="rewind-pending" class="ui-message" role="status" tabIndex={-1}>Rewind paused for an omp request. Answer below to continue.</div>
-			)}
 			<PendingUi requests={snapshot.pendingUi} />
 			<Composer key={snapshot.summary.id} snapshot={snapshot} />
 			{modal?.kind === "model" && <ModelPicker sessionId={snapshot.summary.id} initialQuery={modal.query} onClose={closeModal} />}

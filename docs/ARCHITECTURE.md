@@ -47,7 +47,7 @@ The wire contract is code: `src/shared/protocol.ts` (browser/server/Feishu types
   `get_state` → `get_available_commands` → `get_subagents` → load history with
   `get_messages_page` (cursor loop; on `session_busy` or `stale_cursor` fall back to `get_messages`).
 - A bare `/clear` uses RPC `clear_context`, not an agent prompt. Same-session history refreshes notify the browser without ending an unrelated Feishu turn.
-- `ompSessionId` tracks the child’s current native file. Rewind uses `branch` for a user request (return text/images to the initiating editor) and `fork` for another message. Both switch the child to a new file without changing the workspace URL. The original remains independently resumable. `/tree` navigation within the same file is a different operation.
+- **Edit → Send** is the workspace's history-editing entry point. Opening the editor only reads the selected message. Sending uses native `branch` at that user entry and submits the edited text and original attachments after verifying the child context. `ompSessionId` changes, the workspace URL does not, and the source stays available through Resume. This matches the session-file behavior of CLI `/branch` (alias `/rewind`), not the same-file navigation performed by `/tree`.
 - Processes are spawned **lazily**: sessions restored from `state.json` start as
   `dormant` and spawn on first `snapshot()` / `command()`. A process that exits
   unexpectedly turns the session `exited`; the next snapshot/command respawns it

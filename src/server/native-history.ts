@@ -10,7 +10,7 @@ export function staleSelection(): WorkspaceError {
 	return new WorkspaceError("This message is no longer an unambiguous target on the current branch. Reopen it from the conversation.", "stale_rewind");
 }
 
-export function imageBlock(value: unknown): value is ImageContent {
+function imageBlock(value: unknown): value is ImageContent {
 	return isRecord(value) && value.type === "image" && typeof value.mimeType === "string" && typeof value.data === "string";
 }
 
@@ -73,7 +73,7 @@ export function assertRestoredContext(source: DisplayMessage[], cut: number, chi
 
 /** Native append-history includes abandoned siblings, bookkeeping, and ancestors before /clear. */
 export class NativeHistory {
-	readonly leafId: string | null;
+	private readonly leafId: string | null;
 	private readonly byId = new Map<string, Entry>();
 
 	constructor(tree: unknown) {
@@ -87,28 +87,14 @@ export class NativeHistory {
 		}
 	}
 
-	private *active(stopAtReset = false): Generator<Entry> {
+	private *active(): Generator<Entry> {
 		let id: unknown = this.leafId;
 		for (let n = 0; id !== null; n++) {
 			const e = typeof id === "string" ? this.byId.get(id) : undefined;
 			if (!e || n >= this.byId.size) throw new RpcError("Broken native history path");
-			if (stopAtReset && e.type === "reset_boundary") return;
+			if (e.type === "reset_boundary") return;
 			if (e.type === "message" || e.type === "custom_message") yield e;
 			id = e.parentId;
-		}
-	}
-
-	/** The existing Rewind picker also accepts assistant/tool entries via native fork. */
-	*rewindChoices(id?: string) {
-		for (const e of this.active()) {
-			if (id !== undefined && e.id !== id) continue;
-			const custom = e.type === "custom_message";
-			const m = custom ? e : e.message;
-			if (!isRecord(m)) continue;
-			const invoked = (custom || m.role === "custom") && m.attribution === "user" && (m.customType === "skill-prompt" || m.customType === "collab-prompt");
-			const role = invoked ? "user" : m.role;
-			if ((custom && !invoked) || typeof role !== "string") continue;
-			yield { entryId: e.id, role, content: m.content, label: (invoked ? skillPromptText(m) : undefined) ?? m.content ?? m.command };
 		}
 	}
 
@@ -130,7 +116,7 @@ export class NativeHistory {
 				if (other !== row && other.editKey && matches(other, match)) throw staleSelection();
 			}
 		}
-		if (match) for (const e of this.active(true)) {
+		if (match) for (const e of this.active()) {
 			if (e !== match) continue;
 			const m = (e.type === "custom_message" ? e : e.message) as JsonRecord;
 			let text = typeof m.content === "string" ? m.content : "";

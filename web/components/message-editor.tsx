@@ -1,14 +1,14 @@
+import type { ComponentChildren } from "preact";
 import { useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { MessageEdit } from "../lib/message-edit.ts";
-import { ReloadHistory } from "./reload-history.tsx";
 
-export function MessageEditor({ edit, atSource, pending, onClose }: { edit: MessageEdit; atSource: boolean; pending: boolean; onClose: () => void }) {
+export function MessageEditor({ edit, atSource, pending, onClose, children }: { edit: MessageEdit; atSource: boolean; pending: boolean; onClose: () => void; children?: ComponentChildren }) {
 	const root = useRef<HTMLElement>(null);
 	const input = useRef<HTMLTextAreaElement>(null);
 	const [, redraw] = useState(0);
 	const { phase, source } = edit;
 	const ready = atSource && phase === "editing";
-	const terminal = phase === "unknown" || phase === "not_sent";
+	const terminal = edit.needsHistoryReview;
 	const waitReason = ready ? edit.waitReason : "";
 	const images = useMemo(() => source?.images.map((img, i) => (
 		<img key={i} class="user-thumb" src={`data:${img.mimeType};base64,${img.data}`} alt={`Original attachment ${i + 1}`} />
@@ -36,7 +36,7 @@ export function MessageEditor({ edit, atSource, pending, onClose }: { edit: Mess
 			{phase === "loading" && <div role="status">Loading original message…</div>}
 			{phase === "sending" && <div role="status">{pending ? "Waiting for the omp request below. Answer it to continue." : "Branching and sending…"}</div>}
 			{edit.message && <div class="form-error" role="alert">{edit.message}</div>}
-			{terminal && <ReloadHistory key={edit.workspaceId} workspaceId={edit.workspaceId} />}
+			{children}
 			{!atSource && !terminal && phase !== "sending" && <div role="status">The original message is no longer displayed, or history is refreshing. Nothing will be sent.</div>}
 			{source && <>
 				<label class="edit-label" for="message-edit-text">{terminal || !atSource ? "Your edited message" : "Edit message"}</label>

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hub } from "../../src/server/hub.ts";
 import { isRecord } from "../../src/shared/messages.ts";
+import type { MessageEditSource } from "../../src/shared/protocol.ts";
 
 const FAKE_OMP = new URL("../fixtures/fake-omp.ts", import.meta.url).pathname;
 
@@ -60,8 +61,8 @@ describe("Hub", () => {
 		expect((await hub.create({ cwd: dir, resumeSessionId: id })).summary().cwd).toBe(cwd);
 	});
 
-	test("resuming a rewound source never replaces the child at its stable workspace URL", async () => {
-		const dir = tempDir("omp-ws-rewind-adopt-");
+	test("resuming an edit's source never replaces the child at its stable workspace URL", async () => {
+		const dir = tempDir("omp-ws-edit-adopt-");
 		const bucket = join(dir, "no-omp-store", "project");
 		mkdirSync(bucket, { recursive: true });
 		const sourceSessionId = crypto.randomUUID();
@@ -73,7 +74,9 @@ describe("Hub", () => {
 		await child.command({ type: "prompt", text: "SAY source" });
 		await settled;
 		unsubscribe();
-		await child.command({ type: "rewind", sourceSessionId, entryId: "e1" });
+		const row = (await child.snapshot()).messages[0]!;
+		const { entryId } = await child.command({ type: "edit_message", sourceSessionId, index: row.index, editKey: row.editKey! }) as MessageEditSource;
+		expect(await child.command({ type: "resend_message", sourceSessionId, entryId, text: "SAY revised" })).toEqual({ status: "sent" });
 		const childId = child.summary().ompSessionId;
 		expect(childId).not.toBe(sourceSessionId);
 		expect((await hub.resumableSessions()).map(s => s.id)).toContain(sourceSessionId);
@@ -82,6 +85,26 @@ describe("Hub", () => {
 		expect(original.summary().ompSessionId).toBe(sourceSessionId);
 		expect(hub.get(child.id)?.summary().ompSessionId).toBe(childId);
 		await expect(hub.create({ cwd: dir, resumeSessionId: sourceSessionId })).rejects.toMatchObject({ code: "conflict" });
+	});
+
+	test("a fresh registry advertises recovery without opening an unconfirmed source session", async () => {
+		const dir = tempDir("omp-ws-unknown-branch-");
+		const id = crypto.randomUUID();
+		await Bun.write(join(dir, "state.json"), JSON.stringify({ version: 1, sessions: [{ id, cwd: dir, ompSessionId: id, identityUnconfirmed: true }] }));
+		const hub = await makeHub(dir);
+		expect(hub.list()).toMatchObject([{ id, status: "dormant", historyRecovery: "resume" }]);
+		await expect(hub.get(id)!.snapshot()).rejects.toMatchObject({ code: "stale_session" });
+		expect((await hub.create({ cwd: dir, resumeSessionId: id })).id).not.toBe(id);
+	});
+
+	test("a known branch with a missing transcript can be reloaded after restart", async () => {
+		const dir = tempDir("omp-ws-known-branch-");
+		const id = crypto.randomUUID(), ompSessionId = crypto.randomUUID();
+		await Bun.write(join(dir, "state.json"), JSON.stringify({ version: 1, sessions: [{ id, ompSessionId, cwd: dir, branchHistoryPending: true }] }));
+		const hub = await makeHub(dir);
+		expect(hub.list()).toMatchObject([{ id, ompSessionId, status: "dormant", historyRecovery: "reload" }]);
+		expect(await hub.get(id)!.command({ type: "reload_history" })).toEqual({ sessionId: ompSessionId });
+		expect(hub.get(id)!.summary().historyRecovery).toBeUndefined();
 	});
 
 	test("persists state.json and restores sessions as dormant; lazy respawn works", async () => {

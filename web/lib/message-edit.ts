@@ -1,12 +1,25 @@
 // An edit belongs to a workspace, not to the bubble (which may disappear during the branch).
 import type { DisplayMessage, MessageEditSource, SessionSnapshot } from "../../src/shared/protocol.ts";
 import { isRecord } from "../../src/shared/messages.ts";
-import { RewindOutcomeUnknown } from "./rewind.ts";
 import type { App } from "./store.ts";
 
 type EditSnapshot = Pick<SessionSnapshot, "messages" | "pendingUi"> & { summary: Pick<SessionSnapshot["summary"], "status" | "queued"> };
 type Owner = Pick<App, "cmd" | "touch" | "isDisplayedSession" | "messageEdits"> & { snapshot: EditSnapshot | null };
 type Phase = "loading" | "load_error" | "editing" | "sending" | "not_sent" | "unknown";
+type Recovery = SessionSnapshot["summary"]["historyRecovery"];
+
+/** A pending send owns the branch. Once it settles, the server knows whether its child can be reloaded. */
+export function historyRecoveryFor(requested: Recovery, edit?: MessageEdit): Recovery {
+	if (edit?.phase === "sending") return undefined;
+	return requested ?? (edit?.needsHistoryReview ? "reload" : undefined);
+}
+
+/** An edited send was dispatched, but neither success nor failure was confirmed. */
+export class EditOutcomeUnknown extends Error {
+	constructor(detail: string) {
+		super(`Edited send outcome is unknown: ${detail}. Inspect the current conversation before trying again.`);
+	}
+}
 
 export class MessageEdit {
 	phase: Phase = "loading";
@@ -23,6 +36,10 @@ export class MessageEdit {
 
 	get atSource(): boolean {
 		return this.app.isDisplayedSession(this.workspaceId, this.sourceSessionId) && !!this.app.snapshot?.messages.some(row => this.matches(row));
+	}
+
+	get needsHistoryReview(): boolean {
+		return this.phase === "unknown" || this.phase === "not_sent";
 	}
 
 	get waitReason(): string {
@@ -85,11 +102,11 @@ export class MessageEdit {
 				this.phase = "not_sent";
 				this.message = `The branch was created, but your message was not sent: ${result.reason}. Copy your edit before closing.`;
 			} else {
-				throw new RewindOutcomeUnknown("The server did not confirm whether the edit was sent. Inspect the conversation before sending anything again.");
+				throw new EditOutcomeUnknown("the server did not confirm whether the edit was sent");
 			}
 		} catch (err) {
 			if (!this.owned) return;
-			this.phase = err instanceof RewindOutcomeUnknown ? "unknown" : "editing";
+			this.phase = err instanceof EditOutcomeUnknown ? "unknown" : "editing";
 			this.message = err instanceof Error ? err.message : String(err);
 		}
 		this.app.touch();

@@ -5,11 +5,8 @@ import type { ImageContent, SessionSnapshot, SlashCommandInfo } from "../../src/
 import { isRecord } from "../../src/shared/messages.ts";
 import { useApp } from "../lib/hooks.ts";
 import { app } from "../lib/store.ts";
-import { RewindDialog } from "./rewind-dialog.tsx";
 
 const sessionSelectors: SlashCommandInfo[] = [
-	{ name: "branch", description: "Rewind the conversation; keep the original and files" },
-	{ name: "rewind", description: "Rewind the conversation (alias of /branch)" },
 	{ name: "new", description: "Open the new session dialog" },
 	{ name: "resume", description: "Choose a past conversation to resume" },
 ];
@@ -114,8 +111,7 @@ export function Composer({ snapshot }: { snapshot: SessionSnapshot }) {
 				app.toast("warning", `Use /${name} without arguments or attachments. Nothing was sent.`);
 				return "keep";
 			}
-			if (name === "new" || name === "resume") app.setModal({ kind: "new-session", resumeOnly: name === "resume" });
-			else app.openRewind();
+			app.setModal({ kind: "new-session", resumeOnly: name === "resume" });
 			return "consume";
 		}
 		if (images.length || (cmd?.source && cmd.source !== "builtin")) return false;
@@ -174,7 +170,6 @@ export function Composer({ snapshot }: { snapshot: SessionSnapshot }) {
 
 	const onKeyDown = (event: KeyboardEvent) => {
 		if (event.isComposing || event.keyCode === 229) return;
-		// Selecting a user target returns focus here. Holding Enter must not send its restored draft.
 		if (event.key === "Enter" && event.repeat && !event.shiftKey) {
 			event.preventDefault();
 			return;
@@ -316,7 +311,6 @@ export function Composer({ snapshot }: { snapshot: SessionSnapshot }) {
 					)}
 				</div>
 			</div>
-			{state.modal?.kind === "rewind" && <RewindDialog picker={state.modal} hasDraft={!!(text || images.length)} suspended={state.modal.view.phase === "applying" && snapshot.pendingUi.length > 0} />}
 		</div>
 	);
 }

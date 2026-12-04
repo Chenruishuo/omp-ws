@@ -276,7 +276,7 @@ function handleCommand(cmd: Json): void {
 			respond(cmd, { commands: [
 				{ name: "model", aliases: ["models"], source: "builtin", description: "Switch model" },
 				{ name: "branch:custom", source: "extension" }, { name: "skill:review", source: "skill" },
-				...(process.env.FAKE_REGISTERED_REWIND ? [{ name: "rewind", source: "extension" }] : []),
+				...(process.env.FAKE_REGISTERED_REWIND ? [{ name: "rewind", aliases: ["branch"], source: "extension" }] : []),
 			] });
 			return;
 		case "get_subagents":
@@ -296,11 +296,10 @@ function handleCommand(cmd: Json): void {
 			} else respond(cmd, { entries, leafId });
 			return;
 		}
-		case "branch":
-		case "fork": {
+		case "branch": {
 			const index = messages.findIndex((_, i) => `e${beforeClear.length + i + 1}` === cmd.entryId);
 			const selected = messages[index];
-			if (!selected || (cmd.type === "branch" && selected.role !== "user" && selected.role !== "custom") || (cmd.type === "fork" && selected.role === "custom")) {
+			if (!selected || (selected.role !== "user" && selected.role !== "custom")) {
 				respondError(cmd, "Invalid target"); return;
 			}
 			const finish = (answer?: Json) => {
@@ -308,18 +307,18 @@ function handleCommand(cmd: Json): void {
 				if (process.env.FAKE_BRANCH_CONTEXT === "unchanged") hookContext = [...messages];
 				if (process.env.FAKE_BRANCH_CONTEXT === "retained_suffix") hookContext = [...messages.slice(0, index), ...messages.slice(index + 1)];
 				if (process.env.FAKE_BRANCH_CONTEXT === "new_notice") hookContext = [...messages.slice(0, index), { role: "custom", content: "Independent branch notice", timestamp: Date.now() }];
-				messages.length = index + (cmd.type === "fork" ? 1 : 0);
+				messages.length = index;
 				sessionId = crypto.randomUUID();
-				if (process.env.FAKE_REWIND_DISCONNECT) process.exit(3);
-				if (process.env.FAKE_AFTER_REWIND_FAIL === "branch") { respondError(cmd, "Post-switch branch hook failed"); return; }
-				failNextRead = process.env.FAKE_AFTER_REWIND_FAIL;
+				if (process.env.FAKE_BRANCH_DISCONNECT) process.exit(3);
+				if (process.env.FAKE_AFTER_BRANCH_FAIL === "branch") { respondError(cmd, "Post-switch branch hook failed"); return; }
+				failNextRead = process.env.FAKE_AFTER_BRANCH_FAIL;
 				const text = (selected.details as Json | undefined)?.prompt ?? (Array.isArray(selected.content) ? selected.content.filter(b => b.type === "text").map(b => b.text).join("") : selected.content);
-				respond(cmd, cmd.type === "branch" ? { cancelled: false, text } : { cancelled: false });
+				respond(cmd, { cancelled: false, text });
 			};
-			if (process.env.FAKE_REWIND_CONFIRM) {
+			if (process.env.FAKE_BRANCH_CONFIRM) {
 				const id = `ui_${++uiSeq}`;
 				pendingUiWaits.set(id, finish);
-				out({ type: "extension_ui_request", id, method: "confirm", title: "Rewind?", message: "Allow the transition?" });
+				out({ type: "extension_ui_request", id, method: "confirm", title: "Branch?", message: "Allow the transition?" });
 			} else finish();
 			return;
 		}

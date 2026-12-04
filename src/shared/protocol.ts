@@ -176,10 +176,12 @@ export type SessionStatus =
 	| "error"; // failed to start (see `error`)
 
 export interface SessionSummary {
-	/** Stable workspace URL key; re-adopting a rewind source can require a distinct ID. */
+	/** Stable workspace URL key; re-adopting a branch's source can require a distinct ID. */
 	id: string;
 	/** Current omp session id (changes after /new, /fork, switch inside omp). */
 	ompSessionId: string;
+	/** Reload the child read-only, or resume a saved session if its native identity was lost with the process. */
+	historyRecovery?: "reload" | "resume";
 	title: string;
 	cwd: string;
 	preset?: string;
@@ -247,18 +249,6 @@ export interface SessionSnapshot {
 // Commands (browser -> server via WS `cmd`, Feishu bridge -> SessionHandle.command)
 // ---------------------------------------------------------------------------
 
-/** Durable native entry IDs on one session's active path, newest first. */
-export interface RewindTargets {
-	sourceSessionId: string;
-	targets: { entryId: string; role: string; preview: string }[];
-}
-
-/** A native commit is not undone by a history refresh failure. Never bind an unidentified draft to a session. */
-export type RewindResult = { cancelled: true } | ({ cancelled: false; text?: string; images?: ImageContent[] } & (
-	| { sessionId: string; unchanged?: true; historyError?: string }
-	| { sessionId?: undefined; unchanged?: undefined; historyError: string }
-));
-
 export interface MessageEditSource {
 	entryId: string;
 	text: string;
@@ -286,8 +276,6 @@ export type ClientCommand =
 	/** Result: omp `get_model_picker` data `{ rows, recent, total }`. */
 	| { type: "model_picker"; query?: string; limit?: number }
 	| { type: "compact"; instructions?: string }
-	| { type: "rewind_targets" }
-	| { type: "rewind"; sourceSessionId: string; entryId: string }
 	/** Read-only: resolves the displayed row to one durable active entry and returns MessageEditSource. */
 	| { type: "edit_message"; sourceSessionId: string; index: number; editKey: string }
 	/** Branch before the opened entry, then submit once with its original images. Returns ResendResult. */
