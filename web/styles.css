@@ -1259,8 +1259,11 @@ a {
 	display: flex;
 	gap: 12px;
 }
+.resume-filter {
+	margin-bottom: 6px;
+}
 .resume-list {
-	max-height: 180px;
+	max-height: 240px;
 	overflow-y: auto;
 	border: 1px solid var(--line);
 	border-radius: 7px;

@@ -220,7 +220,7 @@ export function startHttpServer(options: HttpServerOptions): HttpServer {
 		if (method === "GET" && pathname === "/api/presets") return json(await hub.presets());
 		if (method === "GET" && pathname === "/api/omp-sessions") {
 			const adopted = new Set(hub.list().map(s => s.ompSessionId));
-			return json((await listOmpSessions(30)).filter(s => !adopted.has(s.id)));
+			return json((await listOmpSessions()).filter(s => !adopted.has(s.id)));
 		}
 		if (method === "GET" && pathname === "/api/fs/list") return await handleFsList(url.searchParams.get("path"));
 		if (method === "GET" && pathname === "/api/fs/read") return await handleFsRead(url.searchParams.get("path"));

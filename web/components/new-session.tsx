@@ -21,6 +21,7 @@ export function NewSessionDialog() {
 	const [thinking, setThinking] = useState("");
 	const [resume, setResume] = useState("");
 	const [past, setPast] = useState<OmpSessionInfo[]>([]);
+	const [filter, setFilter] = useState("");
 	const [name, setName] = useState("");
 	const [busy, setBusy] = useState(false);
 	const [error, setError] = useState("");
@@ -66,6 +67,9 @@ export function NewSessionDialog() {
 	};
 
 	const selectedPreset = presets?.presets.find(p => p.name === preset);
+
+	const needle = filter.trim().toLowerCase();
+	const shown = needle ? past.filter(s => `${s.title} ${s.cwd} ${s.id}`.toLowerCase().includes(needle)) : past;
 
 	return (
 		<div class="overlay" onClick={e => e.target === e.currentTarget && close()}>
@@ -119,9 +123,15 @@ export function NewSessionDialog() {
 				</label>
 				{past.length > 0 && (
 					<div class="field">
-						<span>Resume a past conversation</span>
+						<span>Resume a past conversation ({past.length})</span>
+						<input
+							class="resume-filter"
+							value={filter}
+							onInput={e => setFilter((e.target as HTMLInputElement).value)}
+							placeholder="search title / directory / id"
+						/>
 						<div class="resume-list">
-							{past.map(s => (
+							{shown.map(s => (
 								<button
 									key={s.id}
 									type="button"

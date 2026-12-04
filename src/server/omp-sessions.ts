@@ -7,8 +7,12 @@ import { isRecord } from "../shared/messages.ts";
 import type { OmpSessionInfo } from "../shared/protocol.ts";
 
 const SESSION_FILE = /_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/;
-/** Newest files parsed per listing; keeps one listing to a few dozen file reads. */
-const SCAN_CAP = 120;
+
+/** The `type:"session"` header record of a transcript file. */
+interface SessionHeader {
+	cwd?: string;
+	title?: string;
+}
 
 export interface OmpSessionStoreOptions {
 	/** Session store root; default `~/.omp/agent/sessions`. */
@@ -18,7 +22,7 @@ export interface OmpSessionStoreOptions {
 	ompPath?: string;
 }
 
-async function readHeader(file: string): Promise<{ cwd?: string; title?: string; parent?: boolean } | null> {
+async function readHeader(file: string): Promise<SessionHeader | null> {
 	// The header is a `type:"session"` record within the first few lines
 	// (an auto-title record may precede it).
 	const handle = Bun.file(file);
@@ -35,7 +39,6 @@ async function readHeader(file: string): Promise<{ cwd?: string; title?: string;
 		return {
 			...(typeof record.cwd === "string" ? { cwd: record.cwd } : {}),
 			...(typeof record.title === "string" && record.title ? { title: record.title } : {}),
-			parent: typeof record.parentSession === "string",
 		};
 	}
 	return null;
@@ -61,11 +64,17 @@ async function defaultProbeLeases(ompPath: string, ids: string[]): Promise<Set<s
 	return new Set();
 }
 
-/** Newest omp sessions across every project directory, newest first. */
-export async function listOmpSessions(limit: number, options: OmpSessionStoreOptions = {}): Promise<OmpSessionInfo[]> {
+/**
+ * Session headers are immutable once written; cache them keyed by file + size
+ * so repeat listings skip re-reading every transcript head (slow on NFS).
+ */
+const headerCache = new Map<string, { size: number; header: SessionHeader | null }>();
+
+/** Every omp session across every project directory, newest first. */
+export async function listOmpSessions(limit = Infinity, options: OmpSessionStoreOptions = {}): Promise<OmpSessionInfo[]> {
 	const root = options.root ?? join(homedir(), ".omp", "agent", "sessions");
 	const projects = await readdir(root, { withFileTypes: true }).catch(() => []);
-	const files: { file: string; id: string; mtimeMs: number }[] = [];
+	const files: { file: string; id: string; mtimeMs: number; size: number }[] = [];
 	for (const project of projects) {
 		if (!project.isDirectory()) continue;
 		const dir = join(root, project.name);
@@ -75,14 +84,16 @@ export async function listOmpSessions(limit: number, options: OmpSessionStoreOpt
 			if (!match) continue;
 			const file = join(dir, name);
 			const st = await stat(file).catch(() => null);
-			if (st) files.push({ file, id: match[1]!, mtimeMs: st.mtimeMs });
+			if (st) files.push({ file, id: match[1]!, mtimeMs: st.mtimeMs, size: st.size });
 		}
 	}
 	files.sort((a, b) => b.mtimeMs - a.mtimeMs);
 
 	const picked: OmpSessionInfo[] = [];
-	for (const candidate of files.slice(0, SCAN_CAP)) {
-		const header = await readHeader(candidate.file);
+	for (const candidate of files) {
+		const cached = headerCache.get(candidate.file);
+		const header = cached && cached.size === candidate.size ? cached.header : await readHeader(candidate.file);
+		if (!cached || cached.size !== candidate.size) headerCache.set(candidate.file, { size: candidate.size, header });
 		if (!header?.cwd) continue; // unreadable or headerless (foreign file)
 		picked.push({
 			id: candidate.id,
