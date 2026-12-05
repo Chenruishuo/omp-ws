@@ -5,7 +5,7 @@ import { isRecord } from "../shared/messages.ts";
 import { MAX_WS_COMMAND_BYTES, WS_PATH, type ClientFrame, type CreateSessionRequest, type ServerFrame } from "../shared/protocol.ts";
 import { WorkspaceError } from "./hub-types.ts";
 import type { Auth } from "./auth.ts";
-import { handleFsList, handleFsRaw, handleFsRead, handleGitDiff, handleGitStatus } from "./fs-api.ts";
+import { handleFsDirs, handleFsList, handleFsRaw, handleFsRead, handleGitDiff, handleGitStatus } from "./fs-api.ts";
 import type { Hub } from "./hub.ts";
 import type { LogFn } from "./rpc-client.ts";
 
@@ -87,6 +87,7 @@ export function startHttpServer(options: HttpServerOptions): HttpServer {
 	};
 
 	const subscribeSession = (ws: Bun.ServerWebSocket<WsData>, sessionId: string): void => {
+		const wasSubscribed = ws.data.subs.has(sessionId);
 		ws.data.subs.get(sessionId)?.(); // a second subscribe explicitly requests a fresh snapshot
 		const handle = hub.get(sessionId);
 		if (!handle) {
@@ -94,12 +95,17 @@ export function startHttpServer(options: HttpServerOptions): HttpServer {
 			return;
 		}
 		let live = false;
+		let publishedFinal = false;
+		let notifiedError = false;
 		const publish = () => {
 			if (ws.data.subs.get(sessionId) !== unsub) return;
-			send(ws, { t: "snapshot", sessionId, snapshot: handle.currentSnapshot() });
+			const snap = handle.currentSnapshot();
+			if (["idle", "waiting", "running"].includes(snap.summary.status)) publishedFinal = true;
+			send(ws, { t: "snapshot", sessionId, snapshot: snap });
 			live = true;
 		};
 		const unsub = handle.subscribe(event => {
+			if (event.kind === "notice" && event.level === "error") notifiedError = true;
 			if (!live) {
 				if (event.kind === "ui_pending" && event.pendingUi.length) publish();
 				else if (event.kind === "notice" || (event.kind === "omp" && event.frame.type === "extension_ui_request")) {
@@ -112,14 +118,17 @@ export function startHttpServer(options: HttpServerOptions): HttpServer {
 		});
 		ws.data.subs.set(sessionId, unsub);
 		const summary = handle.summary();
-		if (["idle", "waiting", "running"].includes(summary.status)) { publish(); return; }
+		if (["idle", "waiting", "running"].includes(summary.status) || (wasSubscribed && summary.status === "error")) { publish(); return; }
 		if (summary.pendingUi > 0) publish(); // attaching to a blocked session_start hook
-		void handle.ensureStarted().then(publish).catch((err: unknown) => {
+		void handle.ensureStarted().then(() => {
+			if (!publishedFinal) publish();
+		}).catch((err: unknown) => {
 			if (ws.data.subs.get(sessionId) !== unsub) return;
-			unsub();
-			ws.data.subs.delete(sessionId);
-			const message = err instanceof Error ? err.message : String(err);
-			send(ws, { t: "event", sessionId, event: { kind: "notice", level: "error", message } });
+			if (!live) publish();
+			if (!notifiedError) {
+				const message = err instanceof Error ? err.message : String(err);
+				send(ws, { t: "event", sessionId, event: { kind: "notice", level: "error", message } });
+			}
 		});
 	};
 
@@ -256,6 +265,7 @@ export function startHttpServer(options: HttpServerOptions): HttpServer {
 		if (method === "GET" && pathname === "/api/presets") return json(await hub.presets());
 		if (method === "GET" && pathname === "/api/omp-sessions") return json(await hub.resumableSessions());
 		if (method === "GET" && pathname === "/api/fs/list") return await handleFsList(url.searchParams.get("path"));
+		if (method === "GET" && pathname === "/api/fs/dirs") return await handleFsDirs(url.searchParams.get("path"), url.searchParams.get("limit"));
 		if (method === "GET" && pathname === "/api/fs/read") return await handleFsRead(url.searchParams.get("path"));
 		if (method === "GET" && pathname === "/api/fs/raw") {
 			return await handleFsRaw(url.searchParams.get("path"), url.searchParams.get("render") === "1", url.searchParams.get("download") === "1");
@@ -314,7 +324,7 @@ export function startHttpServer(options: HttpServerOptions): HttpServer {
 			closeOnBackpressureLimit: true, // a dropped delta requires reconnect + fresh snapshot
 			open(ws) {
 				sockets.add(ws);
-				send(ws, { t: "hello", version: options.version, user: { authenticated: true, passwordRequired: auth.passwordRequired } });
+				send(ws, { t: "hello", version: options.version, user: { authenticated: true, passwordRequired: auth.passwordRequired }, serverNow: Date.now() });
 				send(ws, { t: "sessions", sessions: hub.list() });
 			},
 			message(ws, raw) {

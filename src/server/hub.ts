@@ -134,14 +134,30 @@ export class Hub implements SessionHub {
 	}
 
 	async create(request: CreateSessionRequest): Promise<SessionHandle> {
-		let cwd = expandHome(request.cwd.trim());
+		const rawCwd = expandHome(request.cwd);
+		const trimmedCwd = expandHome(request.cwd.trim());
+		let cwd = rawCwd;
+		if (!cwd.startsWith("/")) cwd = trimmedCwd;
 		if (!cwd.startsWith("/")) throw new WorkspaceError("cwd must be an absolute path", "bad_request");
+		let st = await stat(cwd).catch(() => null);
+		if (!st?.isDirectory() && cwd !== trimmedCwd && trimmedCwd.startsWith("/")) {
+			const trimmedStat = await stat(trimmedCwd).catch(() => null);
+			if (trimmedStat?.isDirectory()) {
+				cwd = trimmedCwd;
+				st = trimmedStat;
+			}
+		}
 		if (request.resumeSessionId && SESSION_ID.test(request.resumeSessionId)) {
 			// omp adopts an existing project's recorded cwd even for an id pasted from another project.
 			const stored = (await this.sessionStore.sessions()).find(s => s.id === request.resumeSessionId);
-			if (stored && stored.cwd !== cwd && (await stat(stored.cwd).catch(() => null))?.isDirectory()) cwd = stored.cwd;
+			if (stored && stored.cwd !== cwd) {
+				const storedStat = await stat(stored.cwd).catch(() => null);
+				if (storedStat?.isDirectory()) {
+					cwd = stored.cwd;
+					st = storedStat;
+				}
+			}
 		}
-		const st = await stat(cwd).catch(() => null);
 		if (!st?.isDirectory()) throw new WorkspaceError(`Not a directory: ${cwd}`, "bad_request");
 		const ompSessionId = request.resumeSessionId ?? randomUUID();
 		if (!SESSION_ID.test(ompSessionId)) throw new WorkspaceError("Session ID must be a lowercase UUID", "bad_request");

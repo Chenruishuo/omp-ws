@@ -1,12 +1,14 @@
 // Chat pane: header (status, model chip, context, goal), transcript with
 // auto-scroll + load-older, todo phases, pending UI, composer.
 import { useEffect, useLayoutEffect, useMemo, useRef } from "preact/hooks";
-import type { SessionSnapshot } from "../../src/shared/protocol.ts";
+import type { RunningTool, SessionSnapshot, SessionSummary } from "../../src/shared/protocol.ts";
 import { isRecord } from "../../src/shared/messages.ts";
-import { useApp } from "../lib/hooks.ts";
+import { useApp, useClock } from "../lib/hooks.ts";
 import { app } from "../lib/store.ts";
+import { fmtDuration } from "../lib/time.ts";
 import { historyRecoveryFor, type MessageEdit } from "../lib/message-edit.ts";
 import { prepareTranscript, projectToolGroups, toolContinuation } from "../lib/transcript.ts";
+import { BtwDrawer } from "./btw-drawer.tsx";
 import { Composer } from "./composer.tsx";
 import { TranscriptItemView } from "./messages.tsx";
 import { MessageEditor } from "./message-editor.tsx";
@@ -26,6 +28,64 @@ function goalText(goal: unknown): string {
 		}
 	}
 	return "";
+}
+
+const QUIET_SHOW_MS = 5_000;
+const QUIET_SLOW_MS = 15_000;
+const QUIET_STALLED_MS = 45_000;
+
+function RunTelemetry({ summary, runningTools }: { summary: SessionSummary; runningTools: RunningTool[] }) {
+	useClock(1000);
+	const now = app.serverNow();
+	const active = summary.status === "running" || summary.status === "waiting";
+	if (!active) return null;
+	const elapsedMs = summary.runStartedAt !== undefined ? Math.max(0, now - summary.runStartedAt) : null;
+	const quietMs = summary.lastProgressAt !== undefined ? Math.max(0, now - summary.lastProgressAt) : null;
+	if (elapsedMs === null && quietMs === null) return null;
+	const waiting = summary.status === "waiting";
+	const hasTool = runningTools.length > 0;
+	const level = waiting
+		? "wait"
+		: quietMs !== null && quietMs >= QUIET_STALLED_MS
+			? "stalled"
+			: quietMs !== null && quietMs >= QUIET_SLOW_MS
+				? "slow"
+				: "live";
+	const quietLabel = quietMs !== null ? (hasTool ? `tool quiet ${fmtDuration(quietMs)}` : `quiet ${fmtDuration(quietMs)}`) : "";
+	const tooltip = waiting
+		? `Waiting for your input${elapsedMs !== null ? ` (${fmtDuration(elapsedMs)} elapsed)` : ""}`
+		: `${elapsedMs !== null ? `Running for ${fmtDuration(elapsedMs)}` : "Running"}${quietMs !== null ? ` · Last model/tool activity ${fmtDuration(quietMs)} ago` : ""}${quietMs !== null && quietMs >= QUIET_STALLED_MS ? " (may be stalled)" : ""}`;
+	return (
+		<span class={`run-telemetry rt-${level}`} title={tooltip}>
+			<span class="rt-dot" aria-hidden="true" />
+			{elapsedMs !== null && <span class="rt-elapsed">{fmtDuration(elapsedMs)}</span>}
+			{!waiting && quietMs !== null && quietMs >= QUIET_SHOW_MS && (
+				<>
+					{elapsedMs !== null && <span class="rt-sep">·</span>}
+					<span class="rt-quiet">{quietLabel}</span>
+				</>
+			)}
+		</span>
+	);
+}
+
+function WorkingBanner({ summary }: { summary: SessionSummary }) {
+	useClock(1000);
+	const now = app.serverNow();
+	const elapsedMs = summary.runStartedAt !== undefined ? Math.max(0, now - summary.runStartedAt) : null;
+	const quietMs = summary.lastProgressAt !== undefined ? Math.max(0, now - summary.lastProgressAt) : null;
+	const stalled = quietMs !== null && quietMs >= QUIET_STALLED_MS;
+	const slow = quietMs !== null && quietMs >= QUIET_SLOW_MS;
+	return (
+		<div class={`working-note ${stalled ? "wn-stalled" : slow ? "wn-slow" : ""}`}>
+			<span class="spinner" />
+			<span>{stalled ? "no response — may be stalled" : "thinking…"}</span>
+			{elapsedMs !== null && elapsedMs >= 1000 && <span class="working-timer">{fmtDuration(elapsedMs)}</span>}
+			{quietMs !== null && quietMs >= QUIET_SHOW_MS && (
+				<span class="working-quiet">· quiet {fmtDuration(quietMs)}</span>
+			)}
+		</div>
+	);
 }
 
 function Transcript({ snapshot, edit, atSource }: { snapshot: SessionSnapshot; edit?: MessageEdit; atSource: boolean }) {
@@ -125,11 +185,7 @@ function Transcript({ snapshot, edit, atSource }: { snapshot: SessionSnapshot; e
 			)}
 			{committed}
 			{live.map((item, i) => i === 0 && continuation ? null : <TranscriptItemView key={item.key} item={item} cwd={cwd} />)}
-			{working && (
-				<div class="working-note">
-					<span class="spinner" /> working…
-				</div>
-			)}
+			{working && <WorkingBanner summary={snapshot.summary} />}
 		</div>
 	);
 }
@@ -181,6 +237,9 @@ export function Chat() {
 						{snapshot.summary.title || "untitled"}
 					</span>
 					<span class={`status-pill st-${status}`}>{status}</span>
+					{(status === "running" || status === "waiting") && (
+						<RunTelemetry summary={snapshot.summary} runningTools={snapshot.runningTools} />
+					)}
 				</div>
 				<div class="chat-tools">
 					{goal && (
@@ -205,6 +264,13 @@ export function Chat() {
 							))}
 						</select>
 					)}
+					<button
+						class={`btn-ghost ${(snapshot.btw ?? []).some(r => (r.followUps?.length ? r.followUps[r.followUps.length - 1]!.status : r.status) === "running") ? "btw-btn-active" : ""}`}
+						title="Side questions (/btw) — ask without interrupting this turn"
+						onClick={() => app.setModal({ kind: "btw" })}
+					>
+						btw{(snapshot.btw?.length ?? 0) > 0 ? ` (${snapshot.btw!.length})` : ""}
+					</button>
 					<button class="btn-ghost" title="Compact the conversation" onClick={() => history && app.historyOf(snapshot) === history && app.run({ type: "compact" }, history.workspaceId)} disabled={!history || st?.isCompacting}>
 						{st?.isCompacting ? "compacting…" : "compact"}
 					</button>
@@ -223,6 +289,7 @@ export function Chat() {
 			{modal?.kind === "model" && <ModelPicker sessionId={snapshot.summary.id} initialQuery={modal.query} onClose={closeModal} />}
 			{(modal?.kind === "preset" || modal?.kind === "effort") && <QuickPick choice={modal} snapshot={snapshot} onClose={closeModal} />}
 			{modal?.kind === "agents" && <SubagentsDrawer snapshot={snapshot} selectedId={modal.selected} />}
+			{modal?.kind === "btw" && <BtwDrawer snapshot={snapshot} selectedId={modal.selected} />}
 		</div>
 	);
 }

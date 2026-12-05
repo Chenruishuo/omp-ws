@@ -46,7 +46,7 @@ The wire contract is code: `src/shared/protocol.ts` (browser/server/Feishu types
   `set_subagent_subscription {level:"progress"}` → `set_host_tools [canvas_show]` →
   `get_state` → `get_available_commands` → `get_subagents` → load history with
   `get_messages_page` (cursor loop; on `session_busy` or `stale_cursor` fall back to `get_messages`).
-- A bare `/clear` uses RPC `clear_context`, not an agent prompt. Same-session history refreshes notify the browser without ending an unrelated Feishu turn.
+- A bare `/clear` uses RPC `clear_context`, not an agent prompt. `/restart` (or `{type:"restart"}`) gracefully stops the session's `omp` child over stdin EOF (when settled and idle) and respawns it in place with `--session-id <ompSessionId>`, preserving the workspace session, Feishu link, and canvas. Same-session history refreshes notify the browser without ending an unrelated Feishu turn.
 - **Edit → Send** uses `navigate_tree` at the selected user entry without requesting a summary, then sends the edited text and original attachments in that same session. Opening the editor is read-only. The old continuation remains in the native tree but is not input to the new turn. Browser and Feishu prompts bind to the native session ID **and** an opaque history token so an input prepared before a workspace edit cannot slip onto its new path.
 - Processes are spawned **lazily**: sessions restored from `state.json` start as
   `dormant` and spawn on first `snapshot()` / `command()`. A process that exits
@@ -192,7 +192,7 @@ in p2p or group chats.
   code valid 10 min (`Send "/link ABC123" to the omp-ws bot in Feishu`). Sending
   `/link ABC123` to the bot binds that chat to the session (one session per chat;
   re-linking moves it). `/unlink` in either place removes the link.
-- Bot commands: `/link <code>`, `/unlink`, `/status`, `/abort`, `/sessions`
+- Bot commands: `/link <code>`, `/unlink`, `/status`, `/abort`, `/restart`, `/sessions`
   (list with titles/status). Other text → `prompt` (steer while running), images
   attached to the message are downloaded and passed as `images`.
 - Output: one interactive card per turn (user prompt, streaming reply Markdown,

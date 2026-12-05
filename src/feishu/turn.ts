@@ -112,9 +112,14 @@ export class TurnTracker {
 			case "reset": {
 				const ended = this.open;
 				this.open = false;
-				this.streaming = null;
+				const hadPendingUi = this.pendingUi.length > 0;
 				this.pendingUi = [];
-				return { changed: ended, turnStarted: false, turnEnded: ended };
+				if (ended) {
+					this.foldStreaming();
+					for (const tool of this.tools) if (tool.state === "running") tool.state = "error";
+					if (!this.outcome) this.outcome = "error";
+				}
+				return { changed: ended || hadPendingUi, turnStarted: false, turnEnded: ended };
 			}
 			default:
 				return NO_UPDATE;
@@ -173,6 +178,18 @@ export class TurnTracker {
 		const text = messageText(this.streaming);
 		if (text) this.finalText = this.finalText ? `${this.finalText}\n\n${text}` : text;
 		this.streaming = null;
+	}
+
+	/** Drops previous-turn card content once its final card has been retired. */
+	clearDisplay(): void {
+		this.active = false;
+		this.prompt = "";
+		this.finalText = "";
+		this.streaming = null;
+		this.tools = [];
+		this.pendingUi = [];
+		this.outcome = null;
+		this.note = undefined;
 	}
 
 	private markTool(toolCallId: string, isError: boolean): TurnUpdate {

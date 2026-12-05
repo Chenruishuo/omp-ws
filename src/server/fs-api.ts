@@ -1,7 +1,7 @@
 // `/api/fs/*` and `/api/git/*` handlers. No shell: git runs via Bun.spawn argv.
 import { readdir, stat } from "node:fs/promises";
-import { basename, extname, join } from "node:path";
-import type { DirEntry, DirListing, FileContent, GitDiff, GitStatus } from "../shared/protocol.ts";
+import { basename, dirname, extname, join } from "node:path";
+import type { DirEntry, DirListing, DirSuggestResponse, FileContent, GitDiff, GitStatus } from "../shared/protocol.ts";
 import { CANVAS_CSP } from "./canvas.ts";
 import { expandHome } from "./hub.ts";
 
@@ -116,6 +116,75 @@ export async function handleFsList(rawPath: string | null): Promise<Response> {
 	return json(listing);
 }
 
+/** Fast directory-only suggestions for the new-session path picker (avoids stat() on regular files). */
+export async function handleFsDirs(rawPath: string | null, limitRaw: string | null = null): Promise<Response> {
+	if (rawPath === null || rawPath === "") return errorResponse("Missing path", 400);
+	const rawTrailingSlash = rawPath.length > 1 && rawPath.endsWith("/");
+	const dotFilter = !rawTrailingSlash && (rawPath === "/." || rawPath === "~/." || rawPath.endsWith("/."));
+	const expandedRaw = expandHome(dotFilter && rawPath === "~/." ? "~" : rawPath);
+	if (!expandedRaw.startsWith("/")) return errorResponse("Path must be absolute (or ~-relative)", 400);
+	const expanded = expandedRaw.replace(/\/+/g, "/");
+	const limit = Math.max(1, Math.min(Number(limitRaw) || 50, 200));
+	const trailingSlash = expanded.length > 1 && expanded.endsWith("/");
+	const clean = trailingSlash ? expanded.slice(0, -1) : expanded;
+	const st = dotFilter ? null : await stat(clean).catch(() => null);
+	const isDir = !dotFilter && !!st?.isDirectory();
+	const base = dotFilter
+		? (rawPath === "~/." ? clean : (clean.slice(0, -2) || "/"))
+		: isDir
+			? clean
+			: dirname(clean);
+	const prefix = dotFilter ? "." : isDir ? "" : basename(clean);
+	const showHidden = prefix.startsWith(".");
+	let dirents: { name: string; isDirectory(): boolean; isSymbolicLink(): boolean }[];
+	try {
+		dirents = await readdir(base, { withFileTypes: true });
+	} catch (err) {
+		return errorResponse(err instanceof Error ? err.message : String(err), 404);
+	}
+	const needle = prefix.toLowerCase();
+	const matched: { name: string; path: string; exactPrefix: boolean; hidden: boolean }[] = [];
+	const symlinks: { name: string; exactPrefix: boolean; hidden: boolean }[] = [];
+	for (const d of dirents) {
+		const hidden = d.name.startsWith(".");
+		if (hidden && !showHidden) continue;
+		const lower = d.name.toLowerCase();
+		if (needle && !lower.includes(needle)) continue;
+		const exactPrefix = !needle || lower.startsWith(needle);
+		if (d.isDirectory()) {
+			matched.push({ name: d.name, path: base === "/" ? `/${d.name}` : `${base}/${d.name}`, exactPrefix, hidden });
+		} else if (d.isSymbolicLink()) {
+			symlinks.push({ name: d.name, exactPrefix, hidden });
+		}
+	}
+	const SYMLINK_BATCH = 32;
+	for (let i = 0; i < symlinks.length; i += SYMLINK_BATCH) {
+		const batch = symlinks.slice(i, i + SYMLINK_BATCH);
+		const resolved = await Promise.all(
+			batch.map(async s => {
+				const full = base === "/" ? `/${s.name}` : `${base}/${s.name}`;
+				const target = await stat(full).catch(() => null);
+				return target?.isDirectory() ? { name: s.name, path: full, exactPrefix: s.exactPrefix, hidden: s.hidden } : null;
+			}),
+		);
+		for (const item of resolved) if (item) matched.push(item);
+	}
+	matched.sort((a, b) => {
+		if (a.exactPrefix !== b.exactPrefix) return a.exactPrefix ? -1 : 1;
+		if (a.hidden !== b.hidden) return a.hidden ? 1 : -1;
+		return a.name.localeCompare(b.name);
+	});
+	const parent = base !== "/" ? dirname(base) : undefined;
+	const result: DirSuggestResponse = {
+		base,
+		resolved: clean,
+		isDir,
+		...(parent !== undefined ? { parent } : {}),
+		dirs: matched.slice(0, limit).map(({ name, path }) => ({ name, path })),
+	};
+	return json(result);
+}
+
 export async function handleFsRead(rawPath: string | null): Promise<Response> {
 	const path = resolveAbsolute(rawPath);
 	if (path instanceof Response) return path;
@@ -188,11 +257,13 @@ export async function handleGitStatus(rawCwd: string | null): Promise<Response> 
 	const root = await git(cwd, ["rev-parse", "--show-toplevel"]);
 	if (!root.ok) return errorResponse("Not a git repository", 404);
 	const status: GitStatus = { root: root.stdout.trim(), files: [] };
-	const branch = await git(cwd, ["rev-parse", "--abbrev-ref", "HEAD"]);
+	const [branch, head, porcelain] = await Promise.all([
+		git(cwd, ["rev-parse", "--abbrev-ref", "HEAD"]),
+		git(cwd, ["rev-parse", "HEAD"]),
+		git(cwd, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]),
+	]);
 	if (branch.ok) status.branch = branch.stdout.trim();
-	const head = await git(cwd, ["rev-parse", "HEAD"]);
 	if (head.ok) status.head = head.stdout.trim();
-	const porcelain = await git(cwd, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
 	if (!porcelain.ok) return errorResponse(porcelain.stderr.trim() || "git status failed", 400);
 	{
 		const records = porcelain.stdout.split("\0");

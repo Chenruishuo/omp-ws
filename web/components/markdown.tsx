@@ -1,5 +1,5 @@
 // Rendered Markdown with workspace link handling.
-import { useMemo } from "preact/hooks";
+import { useEffect, useMemo, useRef } from "preact/hooks";
 import { parseLink } from "../lib/links.ts";
 import { renderMarkdown } from "../lib/markdown.ts";
 import { app } from "../lib/store.ts";
@@ -23,7 +23,44 @@ export function openLink(href: string, cwd: string): boolean {
 }
 
 export function Md({ text, cwd, className }: { text: string; cwd: string; className?: string }) {
+	const hostRef = useRef<HTMLDivElement>(null);
 	const html = useMemo(() => renderMarkdown(text, cwd), [text, cwd]);
+
+	useEffect(() => {
+		const root = hostRef.current;
+		if (!root) return;
+		for (const pre of root.querySelectorAll("pre")) {
+			const codeEl = pre.querySelector(":scope > code");
+			if (!codeEl || pre.querySelector(":scope > .code-copy")) continue;
+			const btn = document.createElement("button");
+			btn.type = "button";
+			btn.className = "code-copy";
+			btn.textContent = "copy";
+			btn.setAttribute("aria-label", "Copy code block");
+			btn.addEventListener("click", ev => {
+				ev.stopPropagation();
+				const code = codeEl.textContent ?? "";
+				const showStatus = (label: string, ok: boolean) => {
+					btn.textContent = label;
+					btn.classList.toggle("copied", ok);
+					setTimeout(() => {
+						btn.textContent = "copy";
+						btn.classList.remove("copied");
+					}, 1500);
+				};
+				if (!navigator.clipboard?.writeText) {
+					showStatus("unavailable", false);
+					return;
+				}
+				void navigator.clipboard.writeText(code).then(
+					() => showStatus("copied", true),
+					() => showStatus("failed", false),
+				);
+			});
+			pre.appendChild(btn);
+		}
+	}, [html]);
+
 	const onClick = (event: MouseEvent) => {
 		const el = event.target instanceof Element ? event.target.closest("a") : null;
 		if (!el) return;
@@ -31,5 +68,5 @@ export function Md({ text, cwd, className }: { text: string; cwd: string; classN
 		if (openLink(href, cwd)) event.preventDefault();
 	};
 	// eslint-disable-next-line react/no-danger
-	return <div class={`md ${className ?? ""}`} onClick={onClick} dangerouslySetInnerHTML={{ __html: html }} />;
+	return <div ref={hostRef} class={`md ${className ?? ""}`} onClick={onClick} dangerouslySetInnerHTML={{ __html: html }} />;
 }

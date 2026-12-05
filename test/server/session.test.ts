@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CanvasManager } from "../../src/server/canvas.ts";
@@ -744,5 +744,324 @@ describe("WorkspaceSession", () => {
 		expect(snapshot.summary.status).toBe("idle");
 		expect(snapshot.messages).toHaveLength(2);
 		expect(snapshot.summary.ompSessionId).toBe(h.session.record.ompSessionId);
+	});
+
+	test("restart stops the old omp child cleanly, reloads persisted history, and respawns in place without an error notice", async () => {
+		const spawnLog = join(tmpdir(), `omp-ws-restart-${crypto.randomUUID()}.log`);
+		try {
+			const h = makeHarness({ env: { FAKE_PERSIST_TREE: "1", FAKE_DELAY_MS: "0", FAKE_SPAWN_LOG: spawnLog } });
+			const before = await h.session.snapshot();
+			await h.session.command({ type: "prompt", text: "SAY unique persisted reply" });
+			await h.waitForEvent(e => e.kind === "omp" && e.frame.type === "session_settled");
+			expect(readFileSync(spawnLog, "utf8").trim().split("\n")).toHaveLength(1);
+
+			const preRestart = h.session.currentSnapshot();
+			const res = await h.session.command({ type: "restart" });
+			expect(res).toEqual({ sessionId: preRestart.summary.ompSessionId });
+
+			const pids = readFileSync(spawnLog, "utf8").trim().split("\n");
+			expect(pids).toHaveLength(2);
+			expect(pids[1]).not.toBe(pids[0]);
+
+			const after = h.session.currentSnapshot();
+			expect(after.summary.status).toBe("idle");
+			expect(after.summary.ompSessionId).toBe(before.summary.ompSessionId);
+			expect(after.summary.historyToken).not.toBe(preRestart.summary.historyToken);
+			expect(after.summary.historyRecovery).toBeUndefined();
+			expect(after.messages.map(m => m.message.content)).toEqual([
+				[{ type: "text", text: "SAY unique persisted reply" }],
+				[{ type: "text", text: "unique persisted reply" }],
+			]);
+			expect(h.events.some(e => e.kind === "reset")).toBe(true);
+			expect(h.events.some(e => e.kind === "notice" && e.level === "info" && e.message === "Session restarted.")).toBe(true);
+			expect(h.events.some(e => e.kind === "notice" && e.level === "error")).toBe(false);
+		} finally {
+			rmSync(spawnLog, { force: true });
+		}
+	});
+
+	test("bare /restart prompt restarts the session and cannot be resent as an edited message", async () => {
+		const spawnLog = join(tmpdir(), `omp-ws-restart-prompt-${crypto.randomUUID()}.log`);
+		try {
+			const h = makeHarness({ env: { FAKE_HISTORY_COUNT: "1", FAKE_DELAY_MS: "0", FAKE_SPAWN_LOG: spawnLog } });
+			const before = await h.session.snapshot();
+			const edit = await openEdit(h, before.messages[0]!);
+			await expect(
+				h.session.command({ type: "resend_message", ...editGuard(before.summary), entryId: edit.entryId, text: "/restart" }),
+			).rejects.toMatchObject({ code: "unsupported_command" });
+
+			await h.session.command({ type: "prompt", text: "/restart" });
+			expect(readFileSync(spawnLog, "utf8").trim().split("\n")).toHaveLength(2);
+			expect(h.session.summary().status).toBe("idle");
+		} finally {
+			rmSync(spawnLog, { force: true });
+		}
+	});
+
+	test("restart rejects while the session is busy and keeps the running child intact", async () => {
+		const spawnLog = join(tmpdir(), `omp-ws-restart-busy-${crypto.randomUUID()}.log`);
+		try {
+			const h = makeHarness({ env: { FAKE_DELAY_MS: "0", FAKE_SPAWN_LOG: spawnLog } });
+			await h.session.snapshot();
+			await h.session.command({ type: "prompt", text: "UI confirm" });
+			const uiEvent = await h.waitForEvent(e => e.kind === "ui_pending" && e.pendingUi.length > 0);
+			const uiId = uiEvent.kind === "ui_pending" ? uiEvent.pendingUi[0]!.id : "";
+
+			await expect(h.session.command({ type: "restart" })).rejects.toMatchObject({ code: "session_busy" });
+			expect(readFileSync(spawnLog, "utf8").trim().split("\n")).toHaveLength(1);
+			expect(h.session.summary().status).toBe("waiting");
+
+			await h.session.command({ type: "ui_response", response: { id: uiId, confirmed: true } });
+			await h.waitForEvent(e => e.kind === "omp" && e.frame.type === "session_settled");
+			expect(h.session.summary().status).toBe("idle");
+		} finally {
+			rmSync(spawnLog, { force: true });
+		}
+	});
+
+	test("restart recovers an exited session with a single respawn", async () => {
+		const spawnLog = join(tmpdir(), `omp-ws-restart-exited-${crypto.randomUUID()}.log`);
+		try {
+			const h = makeHarness({ env: { FAKE_HISTORY_COUNT: "1", FAKE_DELAY_MS: "0", FAKE_SPAWN_LOG: spawnLog } });
+			await h.session.snapshot();
+			await expect(h.session.command({ type: "prompt", text: "CRASH" })).rejects.toBeInstanceOf(WorkspaceError);
+			await h.waitForEvent(e => e.kind === "reset");
+			expect(h.session.summary().status).toBe("exited");
+
+			await h.session.command({ type: "restart" });
+			expect(readFileSync(spawnLog, "utf8").trim().split("\n")).toHaveLength(2);
+			expect(h.session.summary().status).toBe("idle");
+			expect(h.session.summary().historyRecovery).toBeUndefined();
+		} finally {
+			rmSync(spawnLog, { force: true });
+		}
+	});
+
+	test("concurrent snapshot during restart shares the respawn and close during drain spawns nothing", async () => {
+		const spawnLog1 = join(tmpdir(), `omp-ws-restart-share-${crypto.randomUUID()}.log`);
+		const spawnLog2 = join(tmpdir(), `omp-ws-restart-close-${crypto.randomUUID()}.log`);
+		try {
+			const h1 = makeHarness({ env: { FAKE_HISTORY_COUNT: "1", FAKE_DELAY_MS: "0", FAKE_EXIT_DELAY_MS: "120", FAKE_SPAWN_LOG: spawnLog1 } });
+			await h1.session.snapshot();
+			const restarting = h1.session.command({ type: "restart" });
+			await h1.waitForEvent(e => e.kind === "reset");
+			const [res, snap] = await Promise.all([restarting, h1.session.snapshot()]);
+			expect(res).toEqual({ sessionId: h1.session.record.ompSessionId });
+			expect(snap.summary.status).toBe("idle");
+			expect(readFileSync(spawnLog1, "utf8").trim().split("\n")).toHaveLength(2);
+			await h1.cleanup();
+			active = null;
+
+			const h2 = makeHarness({ env: { FAKE_DELAY_MS: "0", FAKE_EXIT_DELAY_MS: "120", FAKE_SPAWN_LOG: spawnLog2 } });
+			await h2.session.snapshot();
+			const closingRestart = h2.session.command({ type: "restart" });
+			await h2.waitForEvent(e => e.kind === "reset");
+			await h2.session.close();
+			await expect(closingRestart).rejects.toMatchObject({ code: "session_closed" });
+			expect(readFileSync(spawnLog2, "utf8").trim().split("\n")).toHaveLength(1);
+		} finally {
+			rmSync(spawnLog1, { force: true });
+			rmSync(spawnLog2, { force: true });
+		}
+	});
+
+	test("restart surfaces EOF persistence failure and does not claim success", async () => {
+		const spawnLog = join(tmpdir(), `omp-ws-restart-eof-fail-${crypto.randomUUID()}.log`);
+		try {
+			const h = makeHarness({ env: { FAKE_DELAY_MS: "0", FAKE_SPAWN_LOG: spawnLog, FAKE_EOF_FAIL: "disk full while saving" } });
+			await h.session.snapshot();
+			await expect(h.session.command({ type: "restart" })).rejects.toMatchObject({
+				code: "restart_failed",
+				message: expect.stringContaining("disk full while saving"),
+			});
+			expect(h.session.summary().status).toBe("error");
+			expect(readFileSync(spawnLog, "utf8").trim().split("\n")).toHaveLength(1);
+			expect(h.events.some(e => e.kind === "notice" && e.level === "info" && e.message === "Session restarted.")).toBe(false);
+			expect(h.events.some(e => e.kind === "notice" && e.level === "error" && e.message.includes("disk full while saving"))).toBe(true);
+		} finally {
+			rmSync(spawnLog, { force: true });
+		}
+	});
+
+	test("restart fails when the replacement child crashes during startup history load", async () => {
+		const spawnLog = join(tmpdir(), `omp-ws-restart-load-crash-${crypto.randomUUID()}.log`);
+		try {
+			const h = makeHarness({ env: { FAKE_HISTORY_COUNT: "2", FAKE_DELAY_MS: "0", FAKE_SPAWN_LOG: spawnLog, FAKE_PAGE_FAIL: "crash_second" } });
+			await h.session.snapshot();
+			await expect(h.session.command({ type: "restart" })).rejects.toMatchObject({ code: "spawn_failed" });
+			expect(h.session.summary().status).toBe("error");
+			expect(h.events.some(e => e.kind === "notice" && e.level === "info" && e.message === "Session restarted.")).toBe(false);
+		} finally {
+			rmSync(spawnLog, { force: true });
+		}
+	});
+
+	test("partial startup failure clears stale runtime flags so a subsequent restart succeeds", async () => {
+		const spawnLog = join(tmpdir(), `omp-ws-restart-partial-${crypto.randomUUID()}.log`);
+		try {
+			const h = makeHarness({ env: { FAKE_DELAY_MS: "0", FAKE_SPAWN_LOG: spawnLog, FAKE_PARTIAL_STARTUP_FAIL: "1" } });
+			await expect(h.session.snapshot()).rejects.toMatchObject({ code: "spawn_failed" });
+			expect(h.session.summary().status).toBe("error");
+
+			await h.session.command({ type: "restart" });
+			expect(h.session.summary().status).toBe("idle");
+			expect(readFileSync(spawnLog, "utf8").trim().split("\n")).toHaveLength(2);
+		} finally {
+			rmSync(spawnLog, { force: true });
+		}
+	});
+
+	test("preflight crash during restart does not double-spawn when a listener requests snapshot on reset", async () => {
+		const spawnLog = join(tmpdir(), `omp-ws-restart-preflight-${crypto.randomUUID()}.log`);
+		try {
+			const h = makeHarness({ env: { FAKE_HISTORY_COUNT: "1", FAKE_DELAY_MS: "0", FAKE_SPAWN_LOG: spawnLog, FAKE_CRASH_ON_STATE_READ: "2" } });
+			await h.session.snapshot();
+			let listenerSnap: Promise<unknown> | undefined;
+			h.session.subscribe(event => {
+				if (event.kind === "reset" && !listenerSnap) listenerSnap = h.session.snapshot();
+			});
+			const res = await h.session.command({ type: "restart" });
+			expect(res).toEqual({ sessionId: h.session.record.ompSessionId });
+			expect(listenerSnap).toBeDefined();
+			await listenerSnap;
+			expect(readFileSync(spawnLog, "utf8").trim().split("\n")).toHaveLength(2);
+			expect(h.session.summary().status).toBe("idle");
+		} finally {
+			rmSync(spawnLog, { force: true });
+		}
+	});
+
+	test("guarded /restart prompt rejects stale native session identity and spawns once when dormant", async () => {
+		const spawnLog = join(tmpdir(), `omp-ws-restart-guard-${crypto.randomUUID()}.log`);
+		try {
+			const h = makeHarness({ env: { FAKE_HISTORY_COUNT: "1", FAKE_DELAY_MS: "0", FAKE_EXTERNAL_SWITCH: "1" } });
+			const before = await h.session.snapshot();
+			await expect(
+				h.session.command(
+					{ type: "prompt", text: "/restart", expectedSessionId: before.summary.ompSessionId, expectedHistoryToken: before.summary.historyToken },
+					{ kind: "web" },
+				),
+			).rejects.toMatchObject({ code: "stale_session" });
+			await h.cleanup();
+			active = null;
+
+			const h2 = makeHarness({ record: { identityUnconfirmed: true } });
+			await expect(h2.session.command({ type: "restart" })).rejects.toMatchObject({
+				code: "stale_session",
+				message: expect.stringContaining("Resume the saved branch separately"),
+			});
+			await h2.cleanup();
+			active = null;
+
+			const h3 = makeHarness({ env: { FAKE_DELAY_MS: "0", FAKE_SPAWN_LOG: spawnLog } });
+			const dormant = h3.session.summary();
+			await h3.session.command(
+				{ type: "prompt", text: "/restart", expectedSessionId: dormant.ompSessionId, expectedHistoryToken: dormant.historyToken },
+				{ kind: "web" },
+			);
+			expect(readFileSync(spawnLog, "utf8").trim().split("\n")).toHaveLength(1);
+		} finally {
+			rmSync(spawnLog, { force: true });
+		}
+	});
+
+	test("restart rejects native-only busy state and warns without failing on recovered EOF error", async () => {
+		const spawnLog = join(tmpdir(), `omp-ws-restart-native-${crypto.randomUUID()}.log`);
+		try {
+			const h = makeHarness({ env: { FAKE_DELAY_MS: "0", FAKE_NATIVE_BUSY: "1" } });
+			await h.session.snapshot();
+			await expect(h.session.command({ type: "restart" })).rejects.toMatchObject({ code: "session_busy" });
+			await h.cleanup();
+			active = null;
+
+			const h2 = makeHarness({ env: { FAKE_DELAY_MS: "0", FAKE_SPAWN_LOG: spawnLog, FAKE_EOF_WARN: "transient save retry" } });
+			await h2.session.snapshot();
+			await h2.session.command({ type: "restart" });
+			expect(readFileSync(spawnLog, "utf8").trim().split("\n")).toHaveLength(2);
+			expect(h2.session.summary().status).toBe("idle");
+			expect(h2.events.some(e => e.kind === "notice" && e.level === "warning" && e.message.includes("transient save retry"))).toBe(true);
+		} finally {
+			rmSync(spawnLog, { force: true });
+		}
+	});
+
+	test("runStartedAt and lastProgressAt track active turns and clear when idle", async () => {
+		const h = makeHarness({ env: { FAKE_DELAY_MS: "25" } });
+		const before = await h.session.snapshot();
+		expect(before.summary.runStartedAt).toBeUndefined();
+		expect(before.summary.lastProgressAt).toBeUndefined();
+
+		await h.session.command({ type: "prompt", text: "telemetry check" });
+		await h.waitForEvent(e => e.kind === "omp" && e.frame.type === "message_update");
+		const mid = h.session.currentSnapshot().summary;
+		expect(mid.status).toBe("running");
+		expect(typeof mid.runStartedAt).toBe("number");
+		expect(typeof mid.lastProgressAt).toBe("number");
+		expect(mid.lastProgressAt!).toBeGreaterThanOrEqual(mid.runStartedAt!);
+
+		await h.waitForEvent(e => e.kind === "omp" && e.frame.type === "agent_end");
+		await h.waitForEvent(e => e.kind === "state" && !e.state.isStreaming);
+		const after = h.session.currentSnapshot().summary;
+		expect(after.status).toBe("idle");
+		expect(after.runStartedAt).toBeUndefined();
+		expect(after.lastProgressAt).toBeUndefined();
+	});
+
+	test("/btw streams side answers, supports follow-ups, targeted cancel, blocks restart while active, and rejects Feishu origin", async () => {
+		const h = makeHarness({ env: { FAKE_DELAY_MS: "15" } });
+		const snap = await h.session.snapshot();
+
+		// Start a main turn AND ask a /btw side question concurrently.
+		const mainDone = h.waitForEvent(e => e.kind === "omp" && e.frame.type === "agent_end");
+		const btwDone = h.waitForEvent(e => e.kind === "btw_record" && e.record.status === "complete");
+		const deltas: string[] = [];
+		h.session.subscribe(e => { if (e.kind === "btw_delta") deltas.push(e.delta); });
+		await h.session.command({ type: "prompt", text: "main turn task" });
+		await h.session.command({
+			type: "btw",
+			question: "what does this lock do?",
+			expectedSessionId: snap.summary.ompSessionId,
+			expectedHistoryToken: snap.summary.historyToken,
+		});
+		const finished = await btwDone;
+		await mainDone;
+		expect(finished.kind).toBe("btw_record");
+		let recordId = "";
+		if (finished.kind === "btw_record") {
+			recordId = finished.record.id;
+			expect(finished.record.answer).toBe("Answer to: what does this lock do?");
+		}
+		expect(deltas.join("")).toBe("Answer to: what does this lock do?");
+
+		// Follow-up in the same topic via recordId.
+		const followDone = h.waitForEvent(
+			e => e.kind === "btw_record" && e.record.id === recordId && (e.record.followUps?.length ?? 0) === 1 && e.record.followUps![0]!.status === "complete",
+		);
+		await h.session.command({ type: "btw", recordId, question: "and who releases it?" });
+		await followDone;
+
+		// Stale identity guard on btw is rejected.
+		await expect(
+			h.session.command({ type: "btw", question: "stale?", expectedSessionId: "00000000-0000-0000-0000-000000000000", expectedHistoryToken: "bad" }),
+		).rejects.toMatchObject({ code: "stale_session" });
+
+		// Feishu origin /btw prompt is rejected rather than silently consuming a model call.
+		await expect(
+			h.session.command(
+				{ type: "prompt", text: "/btw from feishu", expectedSessionId: snap.summary.ompSessionId, expectedHistoryToken: snap.summary.historyToken },
+				{ kind: "feishu", chatId: "oc_1" },
+			),
+		).rejects.toMatchObject({ code: "unsupported_origin" });
+
+		// In-flight /btw blocks restart, ignores wrong-id cancel, and cancels with matching id.
+		const started = h.waitForEvent(e => e.kind === "btw_record" && e.record.question === "HOLD_BTW" && e.record.status === "running");
+		await h.session.command({ type: "prompt", text: "/btw HOLD_BTW" });
+		const startedEv = await started;
+		const holdId = startedEv.kind === "btw_record" ? startedEv.record.id : "";
+		await expect(h.session.command({ type: "restart" })).rejects.toMatchObject({ code: "session_busy" });
+		expect(await h.session.command({ type: "btw_cancel", recordId: "other-id" })).toEqual({ cancelled: false });
+		const cancelled = h.waitForEvent(e => e.kind === "btw_record" && e.record.id === holdId && e.record.status === "cancelled");
+		expect(await h.session.command({ type: "btw_cancel", recordId: holdId })).toEqual({ cancelled: true });
+		await cancelled;
 	});
 });

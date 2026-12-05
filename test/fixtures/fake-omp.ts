@@ -20,7 +20,7 @@
 // get_messages_page with session_busy), FAKE_ECHO_COMMANDS=1 (emit a
 // fake_received frame for prompt/steer/follow_up/abort commands).
 
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 type Json = Record<string, unknown>;
@@ -32,6 +32,11 @@ for (let i = 0; i < argv.length; i++) {
 	if (argv[i] === "--session-id" && argv[i + 1] !== undefined) sessionId = argv[i + 1] as string;
 }
 
+let spawnNumber = 1;
+if (process.env.FAKE_SPAWN_LOG) {
+	appendFileSync(process.env.FAKE_SPAWN_LOG, `${process.pid}\n`);
+	spawnNumber = readFileSync(process.env.FAKE_SPAWN_LOG, "utf8").trim().split("\n").length;
+}
 const MAX_FRAME = Number(process.env.FAKE_MAX_FRAME ?? 1048576);
 const DELAY_MS = Number(process.env.FAKE_DELAY_MS ?? 2);
 const ECHO_COMMANDS = process.env.FAKE_ECHO_COMMANDS === "1";
@@ -49,6 +54,9 @@ let releaseEntries: (() => void) | undefined;
 let heldTicket: unknown;
 let delayHistory = false;
 let releaseHistory: (() => void) | undefined;
+const btwRecords: Json[] = [];
+let btwSeq = 0;
+let activeBtw: { id: string; cancel: () => void } | null = null;
 
 let messages: Json[] = process.env.FAKE_HISTORY_JSON ? JSON.parse(process.env.FAKE_HISTORY_JSON) : [];
 const entries = new Map<string, Entry>();
@@ -172,8 +180,8 @@ function stateData(): Json {
 		thinkingLevels: ["off", "low", "high"],
 		isStreaming: streaming,
 		isCompacting: false,
-		isSettled: !streaming,
-		hasPendingAsyncWork: false,
+		isSettled: process.env.FAKE_NATIVE_BUSY === "1" ? false : !streaming,
+		hasPendingAsyncWork: process.env.FAKE_NATIVE_BUSY === "1",
 		sessionId,
 		sessionFile: process.env.FAKE_EXTERNAL_FILE && stateReads >= 2 ? `/tmp/fake-omp/copied/${sessionId}.jsonl` : treeFile ?? `/tmp/fake-omp/${sessionId}.jsonl`,
 		...(sessionName !== undefined ? { sessionName } : {}),
@@ -334,10 +342,17 @@ function handleCommand(cmd: Json): void {
 			return;
 		}
 		case "get_state":
-			if (++stateReads === 2 && process.env.FAKE_EXTERNAL_SWITCH) sessionId = crypto.randomUUID();
+			++stateReads;
+			if (process.env.FAKE_CRASH_ON_STATE_READ && stateReads === Number(process.env.FAKE_CRASH_ON_STATE_READ) && spawnNumber === 1) process.exit(3);
+			if (stateReads === 2 && process.env.FAKE_EXTERNAL_SWITCH) sessionId = crypto.randomUUID();
 			respond(cmd, stateData());
 			return;
 		case "get_available_commands":
+			if (process.env.FAKE_PARTIAL_STARTUP_FAIL && spawnNumber === 1) {
+				out({ type: "agent_start" });
+				respondError(cmd, "partial startup failure");
+				return;
+			}
 			respond(cmd, { commands: [
 				{ name: "model", aliases: ["models"], source: "builtin", description: "Switch model" },
 				{ name: "branch:custom", source: "extension" }, { name: "skill:review", source: "skill" },
@@ -424,6 +439,7 @@ function handleCommand(cmd: Json): void {
 			return;
 		}
 		case "get_messages_page": {
+			if (process.env.FAKE_PAGE_FAIL === "crash_second" && spawnNumber === 2) process.exit(3);
 			if (process.env.FAKE_PAGE_FAIL === "busy") {
 				respondError(cmd, "Session is busy", "session_busy");
 				return;
@@ -543,6 +559,71 @@ function handleCommand(cmd: Json): void {
 			turnChain = turnChain.then(() => runTurn(cmd, text));
 			return;
 		}
+		case "get_btw_history":
+			respond(cmd, { records: [...btwRecords] });
+			return;
+		case "btw": {
+			if (activeBtw) { respondError(cmd, "A /btw question is already running", "btw_busy"); return; }
+			const question = String(cmd.question ?? "");
+			const now = Date.now();
+			let rec: Json;
+			let turn: Json;
+			if (typeof cmd.recordId === "string") {
+				const existing = btwRecords.find(r => r.id === cmd.recordId);
+				if (!existing) { respondError(cmd, `Unknown btw record: ${cmd.recordId}`, "btw_not_found"); return; }
+				const followUps = Array.isArray(existing.followUps) ? existing.followUps as Json[] : [];
+				turn = { question, answer: "", status: "running", createdAt: now, updatedAt: now };
+				followUps.push(turn);
+				existing.followUps = followUps;
+				rec = existing;
+			} else {
+				rec = { id: `btw-${++btwSeq}`, leafId, question, answer: "", status: "running", createdAt: now, updatedAt: now };
+				turn = rec;
+				btwRecords.unshift(rec);
+			}
+			out({ type: "btw_record", record: structuredClone(rec) });
+			respond(cmd, { record: structuredClone(rec) });
+			let cancelled = false;
+			const hold = question === "HOLD_BTW";
+			const recId = String(rec.id);
+			const finish = (status: string, answerText?: string) => {
+				if (activeBtw?.id === recId) activeBtw = null;
+				if (answerText !== undefined) turn.answer = answerText;
+				turn.status = status;
+				turn.updatedAt = Date.now();
+				out({ type: "btw_record", record: structuredClone(rec) });
+			};
+			const cancelFn = () => {
+				if (cancelled) return;
+				cancelled = true;
+				finish("cancelled");
+			};
+			activeBtw = { id: recId, cancel: cancelFn };
+			if (!hold) {
+				void (async () => {
+					const pieces = [`Answer to: `, question];
+					for (const piece of pieces) {
+						await sleep(Math.max(DELAY_MS, 5));
+						if (cancelled) return;
+						turn.answer = `${String(turn.answer)}${piece}`;
+						turn.updatedAt = Date.now();
+						out({ type: "btw_delta", recordId: rec.id, delta: piece });
+					}
+					if (!cancelled) finish("complete");
+				})();
+			}
+			return;
+		}
+		case "btw_cancel": {
+			if (!activeBtw) { respond(cmd, { cancelled: false }); return; }
+			if (typeof cmd.recordId === "string" && cmd.recordId !== activeBtw.id) {
+				respond(cmd, { cancelled: false });
+				return;
+			}
+			activeBtw.cancel();
+			respond(cmd, { cancelled: true });
+			return;
+		}
 		case "never_respond":
 			return; // intentionally silent
 		default:
@@ -605,6 +686,13 @@ for await (const chunk of process.stdin) {
 }
 // stdin EOF: drain scripted work, then exit 0 like omp.
 await turnChain;
+if (process.env.FAKE_EXIT_DELAY_MS) await sleep(Number(process.env.FAKE_EXIT_DELAY_MS));
+if (process.env.FAKE_EOF_WARN && spawnNumber === 1) {
+	out({ type: "error", source: "session-persistence", message: process.env.FAKE_EOF_WARN });
+}
+if (process.env.FAKE_EOF_FAIL) {
+	out({ type: "error", source: "session-persistence", message: process.env.FAKE_EOF_FAIL });
+	process.exit(1);
+}
 process.exit(0);
-
 export {};

@@ -141,6 +141,7 @@ export interface RpcReadyInfo {
 export interface RpcExitInfo {
 	code: number | null;
 	stderrTail: string;
+	forced?: boolean;
 }
 
 export interface HostToolDefinition {
@@ -195,6 +196,9 @@ export class OmpRpcClient {
 
 	private proc: Bun.Subprocess<"pipe", "pipe", "pipe"> | null = null;
 	private readonly assembler = new RpcChunkAssembler();
+	private terminated = false;
+	private stdoutReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+	private stderrReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
 	private readonly pending = new Map<string, PendingRequest>();
 	private readonly frameListeners = new Set<(frame: OmpFrame) => void>();
 	private readonly exitListeners = new Set<(info: RpcExitInfo) => void>();
@@ -208,6 +212,10 @@ export class OmpRpcClient {
 	private readyResolve: ((info: RpcReadyInfo) => void) | null = null;
 	private closing = false;
 	private hasExited = false;
+	private forcedKill = false;
+	private exitDone: Promise<RpcExitInfo> | null = null;
+	private exitInfo: RpcExitInfo | null = null;
+	private closePromise: Promise<RpcExitInfo | null> | null = null;
 	protocolVersion = 1;
 
 	constructor(options: OmpRpcClientOptions = {}) {
@@ -267,8 +275,27 @@ export class OmpRpcClient {
 			readyReject(new RpcError(`omp exited before ready (code ${code}): ${this.stderrTail.join("\n")}`, "spawn_failed"));
 		});
 		const stdoutDone = this.readStdout();
-		void this.readStderr();
-		void Promise.allSettled([stdoutDone, this.proc.exited]).then(() => this.finishExit());
+		const stderrDone = this.readStderr();
+		const drainStreams = async () => {
+			await this.proc!.exited;
+			const { promise: limit, resolve: done } = Promise.withResolvers<boolean>();
+			const timer = setTimeout(() => done(true), 500);
+			timer.unref();
+			try {
+				const timedOut = await Promise.race([Promise.allSettled([stdoutDone, stderrDone]).then(() => false), limit]);
+				if (timedOut) {
+					this.terminated = true;
+					void this.stdoutReader?.cancel().catch(() => {});
+					void this.stderrReader?.cancel().catch(() => {});
+				}
+			} finally {
+				clearTimeout(timer);
+			}
+		};
+		this.exitDone = drainStreams().then(() => {
+			this.terminated = true;
+			return this.finishExit();
+		});
 		const ready = await readyPromise.finally(() => clearTimeout(readyTimer));
 		if (typeof ready.maxReassembledFrameBytes === "number" && ready.maxReassembledFrameBytes > 0) {
 			this.assembler.setLimit(ready.maxReassembledFrameBytes, ready.maxFrameBytes);
@@ -328,31 +355,41 @@ export class OmpRpcClient {
 	}
 
 	/** Graceful shutdown: end stdin, wait up to 10 s, then SIGTERM. */
-	async close(): Promise<void> {
+	async close(): Promise<RpcExitInfo | null> {
+		if (this.closePromise) return this.closePromise;
 		const proc = this.proc;
-		if (!proc) return;
+		if (!proc) return this.exitInfo;
 		this.closing = true;
-		try {
-			proc.stdin.end();
-		} catch {
-			// stdin already closed
-		}
-		const exitedWithin = async (ms: number): Promise<boolean> => {
-			const { promise, resolve } = Promise.withResolvers<boolean>();
-			const timer = setTimeout(() => resolve(false), ms);
-			timer.unref();
-			try { return await Promise.race([proc.exited.then(() => true), promise]); }
-			finally { clearTimeout(timer); }
-		};
-		if (!await exitedWithin(10_000)) {
-			this.log("warn", "omp did not exit within 10s after stdin EOF; sending SIGTERM");
+		const run = (async (): Promise<RpcExitInfo | null> => {
 			try {
-				proc.kill("SIGTERM");
+				proc.stdin.end();
 			} catch {
-				// already gone
+				// stdin already closed
 			}
-			if (!await exitedWithin(5_000)) { proc.kill("SIGKILL"); await proc.exited; }
-		}
+			const exitedWithin = async (ms: number): Promise<boolean> => {
+				const { promise, resolve } = Promise.withResolvers<boolean>();
+				const timer = setTimeout(() => resolve(false), ms);
+				timer.unref();
+				try { return await Promise.race([proc.exited.then(() => true), promise]); }
+				finally { clearTimeout(timer); }
+			};
+			if (!await exitedWithin(10_000)) {
+				this.forcedKill = true;
+				this.log("warn", "omp did not exit within 10s after stdin EOF; sending SIGTERM");
+				try {
+					proc.kill("SIGTERM");
+				} catch {
+					// already gone
+				}
+				if (!await exitedWithin(5_000)) {
+					try { proc.kill("SIGKILL"); } catch { /* already gone */ }
+					await proc.exited;
+				}
+			}
+			return this.exitDone ? await this.exitDone : this.exitInfo;
+		})();
+		this.closePromise = run;
+		return run;
 	}
 
 	// -- internals ------------------------------------------------------------
@@ -380,11 +417,16 @@ export class OmpRpcClient {
 	private async readStdout(): Promise<void> {
 		const proc = this.proc;
 		if (!proc) return;
+		const reader = proc.stdout.getReader();
+		this.stdoutReader = reader;
 		let parts: Buffer[] = [], buffered = 0;
 		try {
-			for await (const chunk of proc.stdout) {
+			while (!this.terminated) {
+				const { done, value: chunk } = await reader.read();
+				if (done || this.terminated) break;
 				const buf = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
 				for (let pos = 0; pos < buf.length;) {
+					if (this.terminated) return;
 					const end = buf.indexOf(10, pos);
 					const part = buf.subarray(pos, end < 0 ? buf.length : end);
 					buffered += part.length;
@@ -399,20 +441,29 @@ export class OmpRpcClient {
 					pos = end + 1;
 				}
 			}
-			if (buffered || this.assembler.pending) throw new RpcError("Incomplete RPC frame on stdout EOF");
+			if (!this.terminated && (buffered || this.assembler.pending)) throw new RpcError("Incomplete RPC frame on stdout EOF");
 		} catch (err) {
-			this.log("error", `omp stdout transport failed: ${errorMessage(err)}`);
-			proc.kill("SIGKILL"); // correlation is no longer possible; reject pending requests on exit
+			if (!this.terminated) {
+				this.log("error", `omp stdout transport failed: ${errorMessage(err)}`);
+				proc.kill("SIGKILL"); // correlation is no longer possible; reject pending requests on exit
+			}
+		} finally {
+			if (this.stdoutReader === reader) this.stdoutReader = null;
+			try { reader.releaseLock(); } catch { /* cancelled */ }
 		}
 	}
 
 	private async readStderr(): Promise<void> {
 		const proc = this.proc;
 		if (!proc) return;
+		const reader = proc.stderr.getReader();
+		this.stderrReader = reader;
 		try {
 			let tail = "";
 			const decoder = new TextDecoder();
-			for await (const chunk of proc.stderr) {
+			while (!this.terminated) {
+				const { done, value: chunk } = await reader.read();
+				if (done || this.terminated) break;
 				tail += decoder.decode(chunk, { stream: true });
 				const lines = tail.split("\n");
 				tail = lines.pop() ?? "";
@@ -421,6 +472,9 @@ export class OmpRpcClient {
 			if (tail) this.pushStderrLine(tail);
 		} catch {
 			// child gone
+		} finally {
+			if (this.stderrReader === reader) this.stderrReader = null;
+			try { reader.releaseLock(); } catch { /* cancelled */ }
 		}
 	}
 
@@ -431,7 +485,7 @@ export class OmpRpcClient {
 	}
 
 	private processLine(bytes: Buffer): void {
-		if (bytes.byteLength === 0) return;
+		if (this.terminated || bytes.byteLength === 0) return;
 		let frame: unknown;
 		try {
 			frame = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
@@ -459,6 +513,7 @@ export class OmpRpcClient {
 	}
 
 	private dispatch(frame: JsonRecord & { type: string }, logicalBytes: number): void {
+		if (this.terminated) return;
 		switch (frame.type) {
 			case "ready": {
 				if (typeof frame.maxFrameBytes === "number" && frame.maxFrameBytes > 0) this.maxPhysicalBytes = Math.min(MAX_PHYSICAL_BYTES, frame.maxFrameBytes);
@@ -542,8 +597,8 @@ export class OmpRpcClient {
 		return { content: [{ type: "text", text: JSON.stringify(result ?? null) }] };
 	}
 
-	private finishExit(): void {
-		if (this.hasExited) return;
+	private finishExit(): RpcExitInfo {
+		if (this.hasExited) return this.exitInfo ?? { code: this.proc?.exitCode ?? null, stderrTail: this.stderrTail.join("\n") };
 		this.hasExited = true;
 		const code = this.proc?.exitCode ?? null;
 		for (const [, entry] of this.pending) {
@@ -553,7 +608,12 @@ export class OmpRpcClient {
 		this.pending.clear();
 		for (const [, controller] of this.hostCalls) controller.abort();
 		this.hostCalls.clear();
-		const info: RpcExitInfo = { code, stderrTail: this.stderrTail.join("\n") };
+		const info: RpcExitInfo = {
+			code,
+			stderrTail: this.stderrTail.join("\n"),
+			...(this.forcedKill ? { forced: true } : {}),
+		};
+		this.exitInfo = info;
 		if (!this.closing && code !== 0) this.log("warn", `omp exited unexpectedly with code ${code}`);
 		for (const listener of this.exitListeners) {
 			try {
@@ -562,5 +622,6 @@ export class OmpRpcClient {
 				this.log("error", `exit listener failed: ${errorMessage(err)}`);
 			}
 		}
+		return info;
 	}
 }

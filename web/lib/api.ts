@@ -2,6 +2,7 @@
 import type {
 	CreateSessionRequest,
 	DirListing,
+	DirSuggestResponse,
 	FileContent,
 	GitDiff,
 	GitStatus,
@@ -19,11 +20,12 @@ export class ApiError extends Error {
 	}
 }
 
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+async function request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
 	const res = await fetch(path, {
 		method,
 		...(method === "GET" ? {} : { headers: { "Content-Type": "application/json" } }),
 		...(body === undefined ? {} : { body: JSON.stringify(body) }),
+		...(signal ? { signal } : {}),
 	});
 	if (!res.ok) {
 		let message = `${res.status} ${res.statusText}`;
@@ -48,6 +50,8 @@ export const api = {
 	presets: () => request<PresetsResponse>("GET", "/api/presets"),
 	ompSessions: () => request<OmpSessionInfo[]>("GET", "/api/omp-sessions"),
 	fsList: (path: string) => request<DirListing>("GET", `/api/fs/list?path=${encodeURIComponent(path)}`),
+	fsDirs: (path: string, limit = 50, signal?: AbortSignal) =>
+		request<DirSuggestResponse>("GET", `/api/fs/dirs?path=${encodeURIComponent(path)}&limit=${limit}`, undefined, signal),
 	fsRead: (path: string) => request<FileContent>("GET", `/api/fs/read?path=${encodeURIComponent(path)}`),
 	gitStatus: (cwd: string) => request<GitStatus>("GET", `/api/git/status?cwd=${encodeURIComponent(cwd)}`),
 	gitDiff: (cwd: string, rev?: string, path?: string) => {

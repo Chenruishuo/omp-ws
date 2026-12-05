@@ -39,7 +39,7 @@ const HELP_TEXT = [
 	"/link ABC123",
 ].join("\n");
 
-const LINKED_HELP = "Commands: /link <code>, /unlink, /status, /abort, /sessions. Anything else is sent to the session as a prompt.";
+const LINKED_HELP = "Commands: /link <code>, /unlink, /status, /abort, /restart, /sessions. Anything else is sent to the session as a prompt.";
 
 /** One linked chat: session subscription, turn tracking, throttled card updates. */
 class ChatStream {
@@ -97,6 +97,17 @@ class ChatStream {
 		if (this.closed) return;
 		const update = this.tracker.handle(event);
 		if (update.turnStarted) this.turnCard = { id: null };
+		if (event.kind === "reset") {
+			if (update.changed || this.dirty) this.flushNow();
+			if (this.timer !== null) {
+				this.clock.clearTimeout(this.timer);
+				this.timer = null;
+			}
+			this.dirty = false;
+			this.tracker.clearDisplay();
+			this.turnCard = { id: null };
+			return;
+		}
 		if (update.turnEnded) {
 			this.flushNow();
 			return;
@@ -334,6 +345,24 @@ export class FeishuBridge {
 			} catch (err) {
 				await this.sendTextSafe(msg.chatId, `⚠ ${errorMessage(err)}`);
 			}
+			return;
+		}
+		const restartMatch = /^\/restart(?:\s+([\s\S]*))?$/i.exec(trimmed);
+		if (restartMatch) {
+			if (restartMatch[1]?.trim() || imageKeys.length > 0) {
+				await this.sendTextSafe(msg.chatId, "Use /restart without arguments or attachments.");
+				return;
+			}
+			try {
+				await session.command({ type: "restart" }, origin);
+				await this.sendTextSafe(msg.chatId, "Session restarted.");
+			} catch (err) {
+				await this.sendTextSafe(msg.chatId, `⚠ ${errorMessage(err)}`);
+			}
+			return;
+		}
+		if (/^\/btw(?:\s|$)/i.test(trimmed)) {
+			await this.sendTextSafe(msg.chatId, "Side questions (/btw) are only available in the web workspace.");
 			return;
 		}
 		if (trimmed === "/help") {

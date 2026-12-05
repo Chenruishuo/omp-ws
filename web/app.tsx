@@ -82,7 +82,8 @@ function Toasts() {
 		<div class="toasts">
 			{state.toasts.map(toast => (
 				<div key={toast.id} class={`toast toast-${toast.level}`}>
-					{toast.message}
+					<span class="toast-msg">{toast.message}</span>
+					<button type="button" class="toast-x" aria-label="Dismiss notification" onClick={() => app.dismissToast(toast.id)}>×</button>
 				</div>
 			))}
 		</div>
@@ -108,6 +109,11 @@ export function App() {
 	return (
 		<div class={`app ${narrow ? "narrow" : ""}`}>
 			{!narrow && <Sidebar />}
+			{!narrow && state.sidebarCollapsed && (
+				<button type="button" class="sidebar-expand-rail" title="Show sidebar" aria-label="Show sidebar" onClick={() => app.toggleSidebar()}>
+					›
+				</button>
+			)}
 			{narrow && (
 				<header class="phone-header">
 					<button class="btn-ghost" onClick={() => ((app.phoneSidebar = !app.phoneSidebar), app.touch())}>
@@ -128,7 +134,7 @@ export function App() {
 			)}
 			{narrow && state.phoneSidebar && (
 				<div class="phone-sidebar-overlay" onClick={e => e.target === e.currentTarget && ((app.phoneSidebar = false), app.touch())}>
-					<Sidebar />
+					<Sidebar mobile />
 				</div>
 			)}
 			<div ref={mainRef} class="main-area">

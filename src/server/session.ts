@@ -7,6 +7,8 @@ import type {
 	AgentMessage,
 	AssistantDeltaEvent,
 	AssistantMessage,
+	BtwHistoryRecord,
+	BtwHistoryTurn,
 	ClientCommand,
 	DisplayMessage,
 	MessageEditSource,
@@ -97,14 +99,22 @@ function clampTitle(text: string): string {
 	return one.length > 60 ? `${one.slice(0, 59)}…` : one;
 }
 
+function isBtwTurn(v: unknown): v is BtwHistoryTurn {
+	return isRecord(v) && typeof v.question === "string" && typeof v.answer === "string" && typeof v.status === "string";
+}
+
+function isBtwRecord(v: unknown): v is BtwHistoryRecord {
+	return isRecord(v) && typeof v.id === "string" && isBtwTurn(v);
+}
+
 type EditCommand = Extract<ClientCommand, { type: "edit_message" | "resend_message" }>;
 
 // Reject unknown wire commands before they can even start a dormant session.
 const COMMANDS = {
 	prompt: true, abort: true, abort_and_restore_queue: true, remove_queued: true, promote_queued: true,
 	ui_response: true, set_model: true, set_thinking: true, model_picker: true, compact: true,
-	edit_message: true, resend_message: true, reload_history: true, rename: true, older_messages: true,
-	steer_subagent: true, cancel_subagent: true, subagent_messages: true,
+	edit_message: true, resend_message: true, reload_history: true, restart: true, rename: true, older_messages: true,
+	steer_subagent: true, cancel_subagent: true, subagent_messages: true, btw: true, btw_cancel: true,
 } satisfies Record<ClientCommand["type"], true>;
 
 export class WorkspaceSession implements SessionHandle {
@@ -118,6 +128,8 @@ export class WorkspaceSession implements SessionHandle {
 	private client: OmpRpcClient | null = null;
 	private phase: "dormant" | "starting" | "ready" | "exited" | "error" = "dormant";
 	private startPromise: Promise<void> | null = null;
+	private closingClient: Promise<void> | null = null;
+	private restartGate: Promise<void> | null = null;
 	/** Apply requested launch overrides only on the first successful start after registration. */
 	private fresh: boolean;
 	private closed = false;
@@ -138,6 +150,9 @@ export class WorkspaceSession implements SessionHandle {
 	private state: SlimState | null = null;
 	private subagents: SubagentInfo[] = [];
 	private commands: SlashCommandInfo[] = [];
+	private btw: BtwHistoryRecord[] = [];
+	private runStartedAt: number | undefined;
+	private lastProgressAt: number | undefined;
 	private agentActive = false;
 	private changingHistory = false;
 	private inFlightCommands = 0;
@@ -190,6 +205,10 @@ export class WorkspaceSession implements SessionHandle {
 		if (thinkingLevel !== undefined) summary.thinkingLevel = thinkingLevel;
 		if (this.lastError !== undefined) summary.error = this.lastError;
 		if (this.record.lastAssistantAt !== undefined) summary.lastAssistantAt = this.record.lastAssistantAt;
+		if (summary.status === "running" || summary.status === "waiting") {
+			if (this.runStartedAt !== undefined) summary.runStartedAt = this.runStartedAt;
+			if (this.lastProgressAt !== undefined) summary.lastProgressAt = this.lastProgressAt;
+		}
 		const percent = state?.contextUsage?.percent;
 		if (typeof percent === "number") summary.contextPercent = percent;
 		if (this.feishuLinked) summary.feishuLinked = true;
@@ -214,6 +233,7 @@ export class WorkspaceSession implements SessionHandle {
 			subagents: this.subagents,
 			canvas: this.canvas.info(),
 			commands: this.commands,
+			btw: this.btw,
 		};
 	}
 
@@ -226,15 +246,24 @@ export class WorkspaceSession implements SessionHandle {
 		try {
 			if (!Object.hasOwn(COMMANDS, cmd.type)) throw new WorkspaceError(`Unknown command: ${cmd.type}`, "unknown_command");
 			if (this.changingHistory && cmd.type !== "ui_response") throw new WorkspaceError("Conversation history is changing", "session_busy");
-			if (this.extensionCommandId && (cmd.type === "resend_message" || cmd.type === "reload_history")) {
+			if (this.extensionCommandId && (cmd.type === "resend_message" || cmd.type === "reload_history" || cmd.type === "restart" || cmd.type === "btw")) {
 				throw new WorkspaceError("A native extension command is still changing or checking the conversation", "session_busy");
 			}
 			if ((cmd.type === "edit_message" || cmd.type === "resend_message") &&
 				(cmd.sourceSessionId !== this.record.ompSessionId || cmd.sourceHistoryToken !== this.historyToken || this.record.historyPending)) throw staleSelection();
+			if (cmd.type === "restart") {
+				const guarded = cmd.expectedSessionId !== undefined || cmd.expectedHistoryToken !== undefined;
+				return await this.restart(guarded ? { expectedSessionId: cmd.expectedSessionId, expectedHistoryToken: cmd.expectedHistoryToken, requireGuard: false } : undefined);
+			}
 			if (this.record.identityUnconfirmed && cmd.type !== "reload_history" && cmd.type !== "ui_response" && cmd.type !== "abort") {
 				throw new WorkspaceError("Reload history to identify the current native session before continuing.", "stale_session");
 			}
+			const isBareRestartPrompt = cmd.type === "prompt" && /^\/restart$/i.test(cmd.text.trim()) && !cmd.images?.length;
 			if (cmd.type === "prompt") {
+				if (isBareRestartPrompt) {
+					const guarded = origin !== undefined || cmd.expectedSessionId !== undefined || cmd.expectedHistoryToken !== undefined;
+					return await this.restart(guarded ? { expectedSessionId: cmd.expectedSessionId, expectedHistoryToken: cmd.expectedHistoryToken, requireGuard: origin !== undefined } : undefined);
+				}
 				this.assertPromptSession(cmd, origin !== undefined);
 				if (cmd.expectedSessionId === undefined) {
 					const intercepted = this.tryWorkspaceCommand(cmd.text, origin);
@@ -244,6 +273,9 @@ export class WorkspaceSession implements SessionHandle {
 					}
 				}
 			}
+			if (cmd.type === "btw" && (cmd.expectedSessionId !== undefined || cmd.expectedHistoryToken !== undefined)) {
+				this.assertPromptSession({ type: "prompt", text: `/btw ${cmd.question}`, expectedSessionId: cmd.expectedSessionId, expectedHistoryToken: cmd.expectedHistoryToken }, false);
+			}
 			if (cmd.type === "older_messages") return this.olderMessages(cmd.before, cmd.limit);
 			// session_start hooks may be waiting for this reply before negotiation can finish.
 			if (cmd.type === "ui_response" && this.client && !this.closed) return await this.runCommand(cmd);
@@ -252,17 +284,22 @@ export class WorkspaceSession implements SessionHandle {
 			if (cmd.type === "edit_message" || cmd.type === "resend_message") return await this.runEdit(cmd);
 			this.inFlightCommands++;
 			try {
-				if (cmd.type === "prompt" && cmd.expectedSessionId !== undefined) {
-					this.assertPromptSession(cmd);
+				if ((cmd.type === "prompt" || cmd.type === "btw") && cmd.expectedSessionId !== undefined) {
+					const guardPrompt = cmd.type === "prompt"
+						? cmd
+						: { type: "prompt" as const, text: `/btw ${cmd.question}`, expectedSessionId: cmd.expectedSessionId, expectedHistoryToken: cmd.expectedHistoryToken };
+					this.assertPromptSession(guardPrompt);
 					const state = await this.readNativeState(this.requireClient());
 					if (this.nativeIdentityChanged(state.sessionId, state.sessionFile)) this.applyState(state, { emit: true, allowReload: true });
 					// A completed local slash handler may have moved the leaf without changing the native ID.
 					while (this.localHistoryCheck) await this.localHistoryCheck;
-					this.assertPromptSession(cmd);
-					const intercepted = this.tryWorkspaceCommand(cmd.text, origin);
-					if (intercepted) return await intercepted;
+					this.assertPromptSession(guardPrompt);
+					if (cmd.type === "prompt") {
+						const intercepted = this.tryWorkspaceCommand(cmd.text, origin);
+						if (intercepted) return await intercepted;
+					}
 				}
-				return await this.runCommand(cmd);
+				return await this.runCommand(cmd, origin);
 			}
 			finally { this.inFlightCommands--; }
 		} catch (err) {
@@ -288,25 +325,73 @@ export class WorkspaceSession implements SessionHandle {
 	async close(): Promise<void> {
 		this.closed = true;
 		clearTimeout(this.stateTimer);
+		this.stateTimer = undefined;
 		this.canvas.dispose();
 		const client = this.client;
 		this.client = null;
-		if (client) await client.close();
+		if (client) void this.closeClient(client);
+		while (this.closingClient) await this.closingClient;
+	}
+
+	private closeClient(client: OmpRpcClient): Promise<RpcExitInfo | null> {
+		const run = client.close();
+		const prev = this.closingClient;
+		const tracked = Promise.allSettled([prev, run]).then(() => {});
+		this.closingClient = tracked;
+		void tracked.finally(() => {
+			if (this.closingClient === tracked) this.closingClient = null;
+		});
+		return run;
+	}
+
+	private resetRuntimeState(): void {
+		this.admittedPrompts.clear();
+		this.extensionCommandId = undefined;
+		this.streaming = null;
+		this.runningTools.clear();
+		this.agentActive = false;
+		this.compacting = false;
+		this.runStartedAt = undefined;
+		this.lastProgressAt = undefined;
+		if (this.pendingUi.size > 0) {
+			this.pendingUi.clear();
+			this.emitEvent({ kind: "ui_pending", pendingUi: [] });
+		}
+	}
+
+	private touchProgress(startRun = false): void {
+		const now = Date.now();
+		if (startRun && this.runStartedAt === undefined) this.runStartedAt = now;
+		this.lastProgressAt = now;
+	}
+
+	private maybeClearRunTelemetry(): void {
+		const st = this.deriveStatus();
+		if (st !== "running" && st !== "waiting") {
+			this.runStartedAt = undefined;
+			this.lastProgressAt = undefined;
+		}
 	}
 
 	// -- spawning ---------------------------------------------------------------
 
 	async ensureStarted(): Promise<void> {
+		while (this.restartGate) await this.restartGate;
 		if (this.closed) throw new WorkspaceError("Session is closed", "session_closed");
+		if (this.startPromise) return this.startPromise;
 		if (this.phase === "ready" && this.client && !this.client.exited) return;
 		if (this.record.identityUnconfirmed) throw new WorkspaceError("Native identity was lost after branching. Resume the saved branch separately.", "stale_session");
-		this.startPromise ??= this.spawn().finally(() => {
-			this.startPromise = null;
+		const run = this.spawn().finally(() => {
+			if (this.startPromise === run) this.startPromise = null;
 		});
-		return this.startPromise;
+		this.startPromise = run;
+		return run;
 	}
 
 	private async spawn(): Promise<void> {
+		while (this.closingClient) await this.closingClient;
+		if (this.closed) throw new WorkspaceError("Session is closed", "session_closed");
+		const wasError = this.phase === "error";
 		this.phase = "starting";
 		this.lastError = undefined;
 		this.hooks.notifyChanged();
@@ -334,36 +419,60 @@ export class WorkspaceSession implements SessionHandle {
 		this.smallNativeHistory = false; // a respawn can open a different durable path
 		try {
 			await client.start();
-			await client.request({ type: "set_event_filter", events: null, messageUpdates: "delta" });
-			await client.request({ type: "set_ask_dialog", enabled: true }).catch((err: unknown) => {
-				if (!(err instanceof RpcError) || client.exited) throw err;
-				this.hooks.log("warn", "omp ask dialog unavailable; using select/editor dialogs");
-			});
-			await client.request({ type: "set_subagent_subscription", level: "progress" });
-			await client.sendHostTools();
-			this.applyState(await client.request({ type: "get_state" }), { emit: false, allowReload: false });
-			await client.request({ type: "get_available_commands" }, { onData: data => {
-				if (isRecord(data) && Array.isArray(data.commands)) {
-					this.commands = data.commands.filter((c): c is SlashCommandInfo => isRecord(c) && typeof c.name === "string");
+			// Pipeline independent startup requests to minimize IPC round-trip latency.
+			this.btw = [];
+			await Promise.all([
+				client.request({ type: "set_event_filter", events: null, messageUpdates: "delta" }),
+				client.request({ type: "set_ask_dialog", enabled: true }).catch((err: unknown) => {
+					if (!(err instanceof RpcError) || client.exited) throw err;
+					this.hooks.log("warn", "omp ask dialog unavailable; using select/editor dialogs");
+				}),
+				client.request({ type: "set_subagent_subscription", level: "progress" }),
+				client.sendHostTools(),
+				client.request({ type: "get_state" }, { onData: data => {
+					if (this.client === client) this.applyState(data, { emit: false, allowReload: false });
+				} }),
+				client.request({ type: "get_available_commands" }, { onData: data => {
+					if (this.client === client && isRecord(data) && Array.isArray(data.commands)) {
+						this.commands = data.commands.filter((c): c is SlashCommandInfo => isRecord(c) && typeof c.name === "string");
+					}
+				} }),
+				client.request({ type: "get_subagents" }, { onData: data => {
+					if (this.client === client && isRecord(data) && Array.isArray(data.subagents)) {
+						this.subagents = data.subagents.filter((s): s is SubagentInfo => isRecord(s) && typeof s.id === "string");
+					}
+				} }),
+				client.request({ type: "get_btw_history" }, { onData: data => {
+					if (this.client === client && isRecord(data) && Array.isArray(data.records)) this.btw = data.records.filter(isBtwRecord);
+				} }).catch((err: unknown) => {
+					if (!(err instanceof RpcError) || client.exited) throw err;
+					if (!/unknown command/i.test(err.message) && err.code !== "unknown_command") {
+						this.hooks.log("warn", `get_btw_history failed during startup: ${err.message}`);
+					}
+					return null;
+				}),
+			]);
+			const loaded = await this.loadHistory();
+			if (this.closed) throw new WorkspaceError("Session is closed", "session_closed");
+			if (this.client !== client || client.exited) throw new RpcError("omp exited during startup", "process_exited");
+			if (!loaded && this.record.historyPending) {
+				if (!await this.loadHistory() || this.client !== client || client.exited) {
+					throw new RpcError("omp exited during startup", "process_exited");
 				}
-			} });
-			const subagentsData = await client.request({ type: "get_subagents" });
-			if (isRecord(subagentsData) && Array.isArray(subagentsData.subagents)) {
-				this.subagents = subagentsData.subagents.filter((s): s is SubagentInfo => isRecord(s) && typeof s.id === "string");
 			}
-			await this.loadHistory();
 			this.phase = "ready";
 			this.fresh = false;
 			delete this.record.launchPending;
 			this.hooks.notifyChanged();
+			if (wasError) this.emitEvent({ kind: "history" });
 		} catch (err) {
 			const msg = errorMessage(err);
+			if (this.client === client) this.client = null;
+			void this.closeClient(client);
+			if (this.closed) throw new WorkspaceError("Session is closed", "session_closed");
 			this.phase = "error";
-			this.pendingUi.clear();
-			this.emitEvent({ kind: "ui_pending", pendingUi: [] });
+			this.resetRuntimeState();
 			this.lastError = msg;
-			this.client = null;
-			void client.close();
 			this.hooks.notifyChanged();
 			this.emitEvent({ kind: "notice", level: "error", message: `Failed to start omp: ${msg}` });
 			throw new WorkspaceError(`Failed to start omp: ${msg}`, "spawn_failed");
@@ -375,16 +484,7 @@ export class WorkspaceSession implements SessionHandle {
 		this.client = null;
 		if (this.phase === "starting" || this.phase === "error") return; // spawn() reports this failure
 		this.phase = "exited";
-		this.admittedPrompts.clear();
-		this.extensionCommandId = undefined;
-		this.streaming = null;
-		this.runningTools.clear();
-		this.agentActive = false;
-		this.compacting = false;
-		if (this.pendingUi.size > 0) {
-			this.pendingUi.clear();
-			this.emitEvent({ kind: "ui_pending", pendingUi: [] });
-		}
+		this.resetRuntimeState();
 		// Even the same file may reopen on a different durable leaf after an exit.
 		this.invalidateHistory();
 		const tail = info.stderrTail ? `\n${info.stderrTail}` : "";
@@ -504,13 +604,16 @@ export class WorkspaceSession implements SessionHandle {
 	private handleFrame(frame: OmpFrame): void {
 		switch (frame.type) {
 			case "message_update":
+				this.touchProgress(true);
 				this.applyMessageUpdate(frame);
 				this.forward(frame);
 				return;
 			case "message_end":
+				this.touchProgress();
 				this.commitMessage(frame);
 				return;
 			case "message_start": {
+				this.touchProgress(true);
 				const message = frame.message;
 				const messageId = typeof frame.messageId === "string" ? frame.messageId : "";
 				if (messageId && isRecord(message) && message.role === "assistant" && Array.isArray(message.content) && this.streaming?.messageId !== messageId) {
@@ -520,6 +623,7 @@ export class WorkspaceSession implements SessionHandle {
 				return;
 			}
 			case "tool_execution_start": {
+				this.touchProgress(true);
 				const toolCallId = typeof frame.toolCallId === "string" ? frame.toolCallId : "";
 				if (toolCallId) {
 					this.runningTools.set(toolCallId, {
@@ -534,6 +638,7 @@ export class WorkspaceSession implements SessionHandle {
 				return;
 			}
 			case "tool_execution_update": {
+				this.touchProgress(true);
 				const slimmed = slimFrame(frame);
 				const toolCallId = typeof frame.toolCallId === "string" ? frame.toolCallId : "";
 				const tool = this.runningTools.get(toolCallId);
@@ -542,30 +647,41 @@ export class WorkspaceSession implements SessionHandle {
 				return;
 			}
 			case "tool_execution_end": {
+				this.touchProgress();
 				const toolCallId = typeof frame.toolCallId === "string" ? frame.toolCallId : "";
 				this.runningTools.delete(toolCallId);
 				this.forward(frame);
 				const toolName = typeof frame.toolName === "string" ? frame.toolName : "";
 				if (toolName.toLowerCase().includes("todo")) this.scheduleStateRefresh();
+				this.maybeClearRunTelemetry();
 				this.hooks.notifyChanged();
 				return;
 			}
 			case "agent_start":
 				this.agentActive = true;
+				this.touchProgress(true);
 				this.forward(frame);
 				this.hooks.notifyChanged();
 				return;
 			case "agent_end":
 				if (frame.isTerminal !== false) this.agentActive = false;
+				this.touchProgress();
+				this.maybeClearRunTelemetry();
 				this.forward(frame);
 				this.scheduleStateRefresh();
 				this.hooks.notifyChanged();
 				return;
+			case "turn_start":
+				this.touchProgress(true);
+				this.forward(frame);
+				return;
 			case "turn_end":
+				this.touchProgress();
 				this.forward(frame);
 				this.scheduleStateRefresh();
 				return;
 			case "session_settled":
+				this.maybeClearRunTelemetry();
 				this.forward(frame);
 				this.scheduleStateRefresh();
 				return;
@@ -588,12 +704,15 @@ export class WorkspaceSession implements SessionHandle {
 			case "auto_compaction_start":
 			case "manual_compaction_start":
 				this.compacting = true;
+				this.touchProgress(true);
 				this.forward(frame);
 				this.hooks.notifyChanged();
 				return;
 			case "auto_compaction_end":
 			case "manual_compaction_end":
 				this.compacting = false;
+				this.touchProgress();
+				this.maybeClearRunTelemetry();
 				this.forward(frame);
 				this.scheduleStateRefresh();
 				this.hooks.notifyChanged();
@@ -607,13 +726,48 @@ export class WorkspaceSession implements SessionHandle {
 			case "extension_ui_request":
 				this.handleUiRequest(frame);
 				return;
+			case "tool_stream_update":
+			case "subagent_progress":
+				this.touchProgress(true);
+				this.forward(frame);
+				return;
 			case "subagent_lifecycle":
+				this.touchProgress(true);
 				this.forward(frame);
 				void this.refreshSubagents();
 				return;
+			case "btw_record": {
+				if (isBtwRecord(frame.record)) {
+					this.upsertBtwRecord(frame.record);
+					this.emitEvent({ kind: "btw_record", record: frame.record });
+				}
+				return;
+			}
+			case "btw_delta": {
+				if (typeof frame.recordId === "string" && typeof frame.delta === "string") {
+					this.applyBtwDelta(frame.recordId, frame.delta);
+					this.emitEvent({ kind: "btw_delta", recordId: frame.recordId, delta: frame.delta });
+				}
+				return;
+			}
 			default:
 				this.forward(frame);
 		}
+	}
+
+	private upsertBtwRecord(record: BtwHistoryRecord): void {
+		const copy = structuredClone(record);
+		const idx = this.btw.findIndex(r => r.id === copy.id);
+		if (idx >= 0) this.btw.splice(idx, 1);
+		this.btw.unshift(copy);
+	}
+
+	private applyBtwDelta(recordId: string, delta: string): void {
+		const rec = this.btw.find(r => r.id === recordId);
+		if (!rec) return;
+		const target = rec.followUps?.length ? rec.followUps[rec.followUps.length - 1]! : rec;
+		target.answer += delta;
+		target.updatedAt = Date.now();
 	}
 
 	private forward(frame: OmpFrame): void {
@@ -702,6 +856,7 @@ export class WorkspaceSession implements SessionHandle {
 		this.state = null;
 		this.installHistory([]);
 		this.subagents = [];
+		this.btw = [];
 		this.emitEvent({ kind: "reset" });
 		this.hooks.notifyChanged();
 	}
@@ -711,6 +866,9 @@ export class WorkspaceSession implements SessionHandle {
 		this.historyToken = crypto.randomUUID();
 		delete this.record.historyPending;
 		this.hooks.notifyChanged();
+		// Startup reads the sidecar in its RPC pipeline. In-place recovery needs a fresh read
+		// after rotating the token, including after /clear and edited-message navigation.
+		if (this.phase === "ready") void this.refreshBtwHistory();
 	}
 
 	private async readNativeState(client: OmpRpcClient): Promise<SlimState & { sessionId: string }> {
@@ -739,8 +897,31 @@ export class WorkspaceSession implements SessionHandle {
 			}
 		}
 		this.state = slim;
+		if (slim.isStreaming || slim.isCompacting || slim.isSettled === false) {
+			if (this.runStartedAt === undefined) this.touchProgress(true);
+		} else {
+			this.maybeClearRunTelemetry();
+		}
 		if (opts.emit) this.emitEvent({ kind: "state", state: slim });
 		this.hooks.notifyChanged();
+	}
+
+	private async refreshBtwHistory(): Promise<void> {
+		const client = this.client;
+		if (!client || client.exited) return;
+		const epoch = this.historyToken;
+		try {
+			await client.request({ type: "get_btw_history" }, { onData: data => {
+				if (client === this.client && epoch === this.historyToken && isRecord(data) && Array.isArray(data.records)) {
+					this.btw = data.records.filter(isBtwRecord);
+					this.emitEvent({ kind: "btw_history", records: this.btw });
+				}
+			} });
+		} catch (err) {
+			if (!(err instanceof RpcError) || (!/unknown command/i.test(err.message) && err.code !== "unknown_command")) {
+				this.hooks.log("warn", `get_btw_history refresh failed: ${errorMessage(err)}`);
+			}
+		}
 	}
 
 	private async refreshSubagents(): Promise<void> {
@@ -826,7 +1007,7 @@ export class WorkspaceSession implements SessionHandle {
 		const trimmed = text.trimStart();
 		const token = /^\/(\S+)/.exec(trimmed)?.[1];
 		if (!token) return undefined;
-		if (editing && (token === "clear" || token === "queue" || this.hooks.resolveWorkspaceCommand(token))) {
+		if (editing && (token === "clear" || token === "queue" || token.toLowerCase() === "restart" || this.hooks.resolveWorkspaceCommand(token))) {
 			throw new WorkspaceError("Workspace commands cannot be sent as an edited message.", "unsupported_command");
 		}
 		const base = token.split(":", 1)[0]!;
@@ -844,11 +1025,130 @@ export class WorkspaceSession implements SessionHandle {
 		throw new WorkspaceError(`/${token} is not an available omp RPC command; nothing was sent.${hint}`, "unsupported_command");
 	}
 
-	private assertResendIdle(state?: SlimState | null): void {
+	private assertIdle(message: string, state?: SlimState | null): void {
 		const q = state?.queuedMessages;
 		if (this.extensionCommandId || this.inFlightCommands || this.admittedPrompts.size || this.agentActive || this.compacting || this.runningTools.size || this.pendingUi.size ||
 			state?.isStreaming || state?.isCompacting || state?.isSettled === false || state?.hasPendingAsyncWork || q?.steering.length || q?.followUp.length) {
-			throw new WorkspaceError("Sending an edited message requires a settled session with no pending input", "session_busy");
+			throw new WorkspaceError(message, "session_busy");
+		}
+	}
+
+	private assertResendIdle(state?: SlimState | null): void {
+		this.assertIdle("Sending an edited message requires a settled session with no pending input", state);
+	}
+
+	private hasRunningBtw(): boolean {
+		return this.btw.some(r => (r.followUps?.length ? r.followUps[r.followUps.length - 1]!.status : r.status) === "running");
+	}
+
+	private assertRestartIdle(state?: SlimState | null): void {
+		this.assertIdle("Wait for the session to finish or stop it before restarting.", state);
+		if (this.hasRunningBtw()) throw new WorkspaceError("Stop the active /btw side question before restarting.", "session_busy");
+	}
+	private async restart(guard?: { expectedSessionId?: string; expectedHistoryToken?: string; requireGuard: boolean }): Promise<{ sessionId: string }> {
+		if (this.closed) throw new WorkspaceError("Session is closed", "session_closed");
+		if (this.record.identityUnconfirmed) throw new WorkspaceError("Native identity was lost after branching. Resume the saved branch separately.", "stale_session");
+		if (guard) this.assertPromptSession({ type: "prompt", text: "/restart", expectedSessionId: guard.expectedSessionId, expectedHistoryToken: guard.expectedHistoryToken }, guard.requireGuard);
+		if (this.changingHistory || this.startPromise || this.restartGate || this.phase === "starting") {
+			throw new WorkspaceError("Session is already restarting or busy.", "session_busy");
+		}
+		if (this.client && !this.client.exited) this.assertRestartIdle();
+		this.changingHistory = true;
+		const { promise: gate, resolve: releaseGate } = Promise.withResolvers<void>();
+		this.restartGate = gate;
+		const clearGate = () => {
+			if (this.restartGate === gate) {
+				this.restartGate = null;
+				releaseGate();
+			}
+		};
+		try {
+			while (this.localHistoryCheck) await this.localHistoryCheck;
+			if (this.closed) throw new WorkspaceError("Session is closed", "session_closed");
+			if (guard) this.assertPromptSession({ type: "prompt", text: "/restart", expectedSessionId: guard.expectedSessionId, expectedHistoryToken: guard.expectedHistoryToken }, guard.requireGuard);
+			const preflightClient = this.client && !this.client.exited ? this.client : null;
+			if (preflightClient) {
+				this.assertRestartIdle();
+				let state: (SlimState & { sessionId: string }) | undefined;
+				try {
+					state = await this.readNativeState(preflightClient);
+				} catch (err) {
+					if (this.closed) throw new WorkspaceError("Session is closed", "session_closed");
+					if (preflightClient === this.client && !preflightClient.exited) throw err;
+				}
+				if (state) {
+					if (this.closed) throw new WorkspaceError("Session is closed", "session_closed");
+					this.assertRestartIdle(state);
+					if (this.nativeIdentityChanged(state.sessionId, state.sessionFile)) {
+						if (guard) {
+							this.applyState(state, { emit: true, allowReload: true });
+							this.assertPromptSession({ type: "prompt", text: "/restart", expectedSessionId: guard.expectedSessionId, expectedHistoryToken: guard.expectedHistoryToken }, guard.requireGuard);
+						} else {
+							this.smallNativeHistory = false;
+							this.record.ompSessionId = state.sessionId;
+						}
+					}
+				}
+			}
+			const oldClient = preflightClient && this.client === preflightClient && !preflightClient.exited ? preflightClient : null;
+			if (oldClient) this.client = null;
+			clearTimeout(this.stateTimer);
+			this.stateTimer = undefined;
+			this.phase = "starting";
+			this.lastError = undefined;
+			this.resetRuntimeState();
+			const restartRun = (async () => {
+				if (oldClient) {
+					const shutdownErrors: string[] = [];
+					const offFrame = oldClient.onFrame(frame => {
+						if (frame.type === "error" || (frame.type === "notice" && frame.level === "error")) {
+							const msg = typeof frame.message === "string" ? frame.message : typeof frame.error === "string" ? frame.error : "";
+							shutdownErrors.push(msg || JSON.stringify(frame));
+						} else if (frame.type === "response" && frame.success === false) {
+							const msg = typeof frame.error === "string" ? frame.error : "";
+							shutdownErrors.push(msg || JSON.stringify(frame));
+						}
+					});
+					let exitInfo: RpcExitInfo | null;
+					try {
+						exitInfo = await this.closeClient(oldClient);
+					} finally {
+						offFrame();
+					}
+					if (this.closed) throw new WorkspaceError("Session is closed", "session_closed");
+					if (exitInfo?.forced || (exitInfo !== null && exitInfo.code !== 0)) {
+						const reason = shutdownErrors.length > 0
+							? shutdownErrors.join("; ")
+							: exitInfo?.forced
+								? "omp did not exit cleanly before restart (terminated)"
+								: `omp exited with code ${exitInfo?.code ?? "?"} before restart`;
+						const tail = exitInfo?.stderrTail ? `\n${exitInfo.stderrTail}` : "";
+						const detail = `Failed to stop omp cleanly: ${reason}${tail}`;
+						this.phase = "error";
+						this.lastError = detail;
+						this.hooks.notifyChanged();
+						this.emitEvent({ kind: "notice", level: "error", message: detail });
+						throw new WorkspaceError(detail, "restart_failed");
+					}
+					if (shutdownErrors.length > 0) {
+						this.emitEvent({ kind: "notice", level: "warning", message: `omp reported an error before exiting: ${shutdownErrors.join("; ")}` });
+					}
+				}
+				if (this.closed) throw new WorkspaceError("Session is closed", "session_closed");
+				await this.spawn();
+			})().finally(() => {
+				if (this.startPromise === restartRun) this.startPromise = null;
+			});
+			this.startPromise = restartRun;
+			clearGate();
+			this.invalidateHistory();
+			await restartRun;
+			if (this.closed) throw new WorkspaceError("Session is closed", "session_closed");
+			this.emitEvent({ kind: "notice", level: "info", message: "Session restarted." });
+			return { sessionId: this.record.ompSessionId };
+		} finally {
+			clearGate();
+			this.changingHistory = false;
 		}
 	}
 
@@ -991,17 +1291,19 @@ export class WorkspaceSession implements SessionHandle {
 		}
 	}
 
-	private async runCommand(cmd: Exclude<ClientCommand, EditCommand>): Promise<unknown> {
+	private async runCommand(cmd: Exclude<ClientCommand, EditCommand | { type: "restart" }>, origin?: CommandOrigin): Promise<unknown> {
 		const client = this.requireClient();
 		switch (cmd.type) {
 			case "reload_history": {
 				const state = await this.readNativeState(client);
 				this.applyState(state, { emit: true, allowReload: false });
+				const recovering = this.record.historyPending;
 				if (!await this.loadHistory()) throw staleSelection();
 				this.lastError = undefined;
 				this.hooks.notifyChanged();
 				this.emitEvent({ kind: "history" });
 				void this.refreshSubagents();
+				if (!recovering) void this.refreshBtwHistory();
 				return { sessionId: state.sessionId };
 			}
 			case "prompt": {
@@ -1023,6 +1325,13 @@ export class WorkspaceSession implements SessionHandle {
 					} finally {
 						this.changingHistory = false;
 					}
+				}
+				const btwMatch = /^\/btw(?:\s+([\s\S]*))?$/i.exec(trimmed);
+				if (btwMatch && !cmd.images?.length) {
+					if (origin?.kind === "feishu") throw new WorkspaceError("Side questions (/btw) are only available in the web workspace.", "unsupported_origin");
+					const question = (btwMatch[1] ?? "").trim();
+					if (!question) throw new WorkspaceError("Enter a question after /btw.", "invalid_message");
+					return await client.request({ type: "btw", question });
 				}
 				const queueMatch = /^\/queue\s+([\s\S]+)$/.exec(trimmed);
 				const text = queueMatch?.[1] ?? cmd.text;
@@ -1102,6 +1411,18 @@ export class WorkspaceSession implements SessionHandle {
 					};
 				}
 				return data;
+			}
+			case "btw": {
+				const question = cmd.question.trim();
+				if (!question) throw new WorkspaceError("Enter a question for /btw.", "invalid_message");
+				const payload: JsonRecord = { type: "btw", question };
+				if (cmd.recordId !== undefined) payload.recordId = cmd.recordId;
+				return await client.request(payload);
+			}
+			case "btw_cancel": {
+				const payload: JsonRecord = { type: "btw_cancel" };
+				if (cmd.recordId !== undefined) payload.recordId = cmd.recordId;
+				return await client.request(payload);
 			}
 			case "older_messages":
 				// handled before spawn in command(); kept for exhaustiveness

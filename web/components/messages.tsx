@@ -2,8 +2,9 @@
 import { useState } from "preact/hooks";
 import type { ContentBlock, UserMessage } from "../../src/shared/protocol.ts";
 import { isRecord } from "../../src/shared/messages.ts";
-import type { ToolRow, TranscriptItem } from "../lib/transcript.ts";
-import { toolResultText } from "../lib/transcript.ts";
+import { useClock } from "../lib/hooks.ts";
+import { fmtDuration } from "../lib/time.ts";
+import { toolResultText, type ToolRow, type TranscriptItem } from "../lib/transcript.ts";
 import { Md } from "./markdown.tsx";
 
 function UserBubble({ message, cwd }: { message: UserMessage; cwd: string }) {
@@ -38,6 +39,11 @@ function argsPreview(args: unknown): string {
 	}
 }
 
+function ToolElapsed({ startedAt }: { startedAt: number }) {
+	const now = useClock(1000);
+	return <span class="tool-elapsed">{fmtDuration(now - startedAt)}</span>;
+}
+
 function ToolRowView({ row }: { row: ToolRow }) {
 	const [open, setOpen] = useState(false);
 	const resultText = open ? toolResultText(row) : "";
@@ -48,6 +54,7 @@ function ToolRowView({ row }: { row: ToolRow }) {
 					{row.status === "running" ? <span class="spinner" /> : row.status === "ok" ? "✓" : row.status === "error" ? "✗" : "·"}
 				</span>
 				<span class="tool-label">{row.label}</span>
+				{row.status === "running" && row.startedAt !== undefined && <ToolElapsed startedAt={row.startedAt} />}
 				<span class="tool-caret">{open ? "▾" : "▸"}</span>
 			</button>
 			{open && (
@@ -99,11 +106,15 @@ function ThinkingBlock({ text, streaming }: { text: string; streaming: boolean }
 
 function Divider({ role, text }: { role: string; text: string }) {
 	const [open, setOpen] = useState(false);
+	const label = role.replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase();
 	return (
 		<div class="divider-item">
-			<button class="divider-head" onClick={() => setOpen(v => !v)}>
+			<button class="divider-head" onClick={() => text && setOpen(v => !v)} disabled={!text}>
 				<span class="divider-line" />
-				<span class="divider-role">{role.replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase()}</span>
+				<span class="divider-role">
+					{text ? `${open ? "▾ " : "▸ "}` : ""}
+					{label}
+				</span>
 				<span class="divider-line" />
 			</button>
 			{open && text && <pre class="divider-body">{text}</pre>}

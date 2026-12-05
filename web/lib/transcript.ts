@@ -25,6 +25,7 @@ export interface ToolRow {
 	status: ToolStatus;
 	result?: ToolResultMessage;
 	partial?: unknown;
+	startedAt?: number;
 }
 
 export type TranscriptItem =
@@ -101,6 +102,7 @@ export function prepareTranscript(messages: DisplayMessage[]) {
 					status,
 					...(result ? { result } : {}),
 					...(tool ? { partial: tool.partial } : {}),
+					...(tool ? { startedAt: tool.startedAt } : {}),
 				});
 			}
 		});
@@ -141,8 +143,9 @@ export function prepareTranscript(messages: DisplayMessage[]) {
 			emitAssistant(items, message, key, false);
 			continue;
 		}
+		if (message.role === "custom" && message.display === false) continue;
 		const text = messageText(message) || summarizeOther(message);
-		items.push({ kind: "divider", key, role: message.role, text });
+		items.push({ kind: "divider", key, role: dividerRole(message), text });
 	}
 
 	return {
@@ -170,7 +173,7 @@ export function projectToolGroups(items: TranscriptItem[], running: ReadonlyMap<
 				const tool = running.get(row.toolCallId);
 				if (!tool) continue;
 				if (rows === group.rows) rows = rows.slice();
-				rows[j] = { ...row, status: row.result ? row.status : "running", partial: tool.partial };
+				rows[j] = { ...row, status: row.result ? row.status : "running", partial: tool.partial, startedAt: tool.startedAt };
 			}
 		}
 		if (continuation && i === items.length - 1) rows = rows.concat(continuation.rows);
@@ -219,4 +222,15 @@ export function toolResultText(row: ToolRow): string {
 		}
 	}
 	return "";
+}
+
+function dividerRole(message: AgentMessage): string {
+	if (message.role === "custom" && typeof message.customType === "string" && message.customType.trim()) {
+		const customType = message.customType.trim();
+		if (customType === "async-result") return "background result";
+		if (customType === "async-notify") return "background update";
+		if (customType === "irc:incoming") return "subagent message";
+		return customType.replace(/[:_-]+/g, " ").trim();
+	}
+	return message.role;
 }

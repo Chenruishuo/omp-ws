@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Auth } from "../../src/server/auth.ts";
@@ -335,5 +335,148 @@ describe("http server", () => {
 		const logout = await fetch(`${s.base}/api/logout`, { method: "POST", headers: { cookie, "Content-Type": "application/json" } });
 		expect(logout.status).toBe(200);
 		expect((await fetch(`${s.base}/api/sessions`, { headers: { cookie } })).status).toBe(401);
+	});
+
+	test("WS subscription survives startup failure and receives reset/snapshot once on external restart", async () => {
+		const stateDir = tempDir("omp-ws-http-restart-");
+		const wrapper = join(stateDir, "toggle-omp.sh");
+		const flag = join(stateDir, "fail-once");
+		writeFileSync(flag, "1");
+		writeFileSync(wrapper, `#!/bin/sh\nif [ -f "${flag}" ]; then rm -f "${flag}"; echo "boot boom" >&2; exit 2; fi\nexec "${process.execPath}" "${FAKE_OMP}" "$@"\n`);
+		chmodSync(wrapper, 0o755);
+		const hub = await Hub.load({ stateDir, ompPath: wrapper, sessionStoreRoot: join(stateDir, "sessions"), log: () => {} });
+		const auth = new Auth({ listenHost: "127.0.0.1" });
+		const http = startHttpServer({ hub, auth, hostname: "127.0.0.1", port: 0, version: "test", distDir: join(stateDir, "no-dist"), log: () => {} });
+		cleanups.push(async () => {
+			await http.stop();
+			await hub.stop();
+		});
+
+		const created = await hub.create({ cwd: stateDir });
+		const ws = openWs(`ws://127.0.0.1:${http.port}/ws`, { origin: `http://127.0.0.1:${http.port}` });
+		await ws.opened;
+		await ws.waitForFrame(f => f.t === "hello");
+		const flushWs = async () => {
+			const start = ws.frames.length;
+			ws.ws.send(JSON.stringify({ t: "ping" }));
+			await ws.waitForFrame(f => ws.frames.indexOf(f, start) >= start && f.t === "pong");
+		};
+		ws.ws.send(JSON.stringify({ t: "subscribe", sessionId: created.id }));
+
+		await ws.waitForFrame(f => f.t === "event" && f.event.kind === "notice" && f.event.level === "error");
+		await flushWs();
+		const errNotices = ws.frames.filter(f => f.t === "event" && f.event.kind === "notice" && f.event.level === "error");
+		expect(errNotices).toHaveLength(1);
+
+		const beforeCount = ws.frames.length;
+		// Simulate an external restart (e.g. from Feishu or another browser tab).
+		const restartPromise = created.command({ type: "restart" }, { kind: "feishu", chatId: "oc_1" });
+		await ws.waitForFrame(f => ws.frames.indexOf(f, beforeCount) >= beforeCount && f.t === "event" && f.event.kind === "reset");
+		ws.ws.send(JSON.stringify({ t: "subscribe", sessionId: created.id }));
+		await restartPromise;
+
+		await ws.waitForFrame(f => ws.frames.indexOf(f, beforeCount) >= beforeCount && f.t === "event" && f.event.kind === "notice" && f.event.message === "Session restarted.");
+		await flushWs();
+		const afterFrames = ws.frames.slice(beforeCount);
+		const idleSnaps = afterFrames.filter(f => f.t === "snapshot" && f.snapshot.summary.status === "idle");
+		expect(idleSnaps).toHaveLength(1);
+		ws.ws.close();
+	});
+
+	test("refreshing an errored subscription does not auto-respawn, and ordinary external recovery syncs history", async () => {
+		const stateDir = tempDir("omp-ws-http-err-");
+		const wrapper = join(stateDir, "toggle-omp.sh");
+		const flag = join(stateDir, "fail-once");
+		const spawnLog = join(stateDir, "spawns.log");
+		writeFileSync(flag, "1");
+		writeFileSync(wrapper, `#!/bin/sh\necho "$$" >> "${spawnLog}"\nif [ -f "${flag}" ]; then rm -f "${flag}"; echo "boot boom" >&2; exit 2; fi\nexec "${process.execPath}" "${FAKE_OMP}" "$@"\n`);
+		chmodSync(wrapper, 0o755);
+		const hub = await Hub.load({ stateDir, ompPath: wrapper, sessionStoreRoot: join(stateDir, "sessions"), log: () => {} });
+		const auth = new Auth({ listenHost: "127.0.0.1" });
+		const http = startHttpServer({ hub, auth, hostname: "127.0.0.1", port: 0, version: "test", distDir: join(stateDir, "no-dist"), log: () => {} });
+		cleanups.push(async () => {
+			await http.stop();
+			await hub.stop();
+		});
+
+		const created = await hub.create({ cwd: stateDir });
+		const ws = openWs(`ws://127.0.0.1:${http.port}/ws`, { origin: `http://127.0.0.1:${http.port}` });
+		await ws.opened;
+		await ws.waitForFrame(f => f.t === "hello");
+		const flushWs = async () => {
+			const start = ws.frames.length;
+			ws.ws.send(JSON.stringify({ t: "ping" }));
+			await ws.waitForFrame(f => ws.frames.indexOf(f, start) >= start && f.t === "pong");
+		};
+		ws.ws.send(JSON.stringify({ t: "subscribe", sessionId: created.id }));
+		await ws.waitForFrame(f => f.t === "event" && f.event.kind === "notice" && f.event.level === "error");
+		await flushWs();
+
+		// Re-subscribing while already subscribed to an errored session must not auto-respawn.
+		const beforeRefresh = ws.frames.length;
+		ws.ws.send(JSON.stringify({ t: "subscribe", sessionId: created.id }));
+		await ws.waitForFrame(f => ws.frames.indexOf(f, beforeRefresh) >= beforeRefresh && f.t === "snapshot" && f.snapshot.summary.status === "error");
+		expect((await Bun.file(spawnLog).text()).trim().split("\n")).toHaveLength(1);
+
+		// An ordinary external snapshot() recovery notifies the still-subscribed tab via history.
+		const beforeRecover = ws.frames.length;
+		await created.snapshot();
+		await ws.waitForFrame(f => ws.frames.indexOf(f, beforeRecover) >= beforeRecover && f.t === "event" && f.event.kind === "history");
+		ws.ws.send(JSON.stringify({ t: "subscribe", sessionId: created.id }));
+		await ws.waitForFrame(f => ws.frames.indexOf(f, beforeRecover) >= beforeRecover && f.t === "snapshot" && f.snapshot.summary.status === "idle");
+		ws.ws.close();
+	});
+
+	test("GET /api/fs/dirs lists downstream subfolders, filters prefixes, hides dotfiles by default, and resolves directory symlinks", async () => {
+		const s = await makeStack();
+		const root = tempDir("omp-ws-dirs-");
+		mkdirSync(join(root, "alpha"));
+		mkdirSync(join(root, "alpine"));
+		mkdirSync(join(root, "beta"));
+		mkdirSync(join(root, ".secret"));
+		writeFileSync(join(root, "readme.md"), "not a dir");
+		symlinkSync(join(root, "beta"), join(root, "beta-link"));
+
+		// Existing dir -> lists all visible child dirs (including dir symlinks), excludes files & hidden dirs.
+		const res1 = await fetch(`${s.base}/api/fs/dirs?path=${encodeURIComponent(root)}`);
+		expect(res1.status).toBe(200);
+		const data1 = await res1.json() as { base: string; isDir: boolean; dirs: { name: string; path: string }[]; parent?: string };
+		expect(data1.isDir).toBe(true);
+		expect(data1.base).toBe(root);
+		expect(data1.parent).toBeTruthy();
+		expect(data1.dirs.map(d => d.name)).toEqual(["alpha", "alpine", "beta", "beta-link"]);
+
+		// Partial prefix -> filters siblings in parent.
+		const res2 = await fetch(`${s.base}/api/fs/dirs?path=${encodeURIComponent(join(root, "alp"))}`);
+		expect(res2.status).toBe(200);
+		const data2 = await res2.json() as { isDir: boolean; dirs: { name: string }[] };
+		expect(data2.isDir).toBe(false);
+		expect(data2.dirs.map(d => d.name)).toEqual(["alpha", "alpine"]);
+
+		// Dot prefix -> includes hidden dirs; repeated slashes normalize cleanly; >64 dir symlinks all resolved.
+		const res3 = await fetch(`${s.base}/api/fs/dirs?path=${encodeURIComponent(`${root}/.`)}`);
+		expect(res3.status).toBe(200);
+		const data3 = await res3.json() as { isDir: boolean; dirs: { name: string }[] };
+		expect(data3.isDir).toBe(false);
+		expect(data3.dirs.map(d => d.name)).toContain(".secret");
+
+		const resSlash = await fetch(`${s.base}/api/fs/dirs?path=${encodeURIComponent("///")}`);
+		expect(resSlash.status).toBe(200);
+		const dataSlash = await resSlash.json() as { base: string; parent?: string };
+		expect(dataSlash.base).toBe("/");
+		expect(dataSlash.parent).toBeUndefined();
+
+		const manyDir = tempDir("omp-ws-symlinks-");
+		const targetDir = join(manyDir, "_target");
+		mkdirSync(targetDir);
+		for (let i = 0; i < 66; i++) symlinkSync(targetDir, join(manyDir, `link-${String(i).padStart(2, "0")}`));
+		const resMany = await fetch(`${s.base}/api/fs/dirs?path=${encodeURIComponent(manyDir)}&limit=100`);
+		expect(resMany.status).toBe(200);
+		const dataMany = await resMany.json() as { dirs: { name: string }[] };
+		expect(dataMany.dirs.length).toBe(67);
+
+		// Non-existent parent -> 404.
+		const res4 = await fetch(`${s.base}/api/fs/dirs?path=${encodeURIComponent(join(root, "missing", "child"))}`);
+		expect(res4.status).toBe(404);
 	});
 });

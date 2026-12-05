@@ -571,6 +571,38 @@ const server = Bun.serve<SocketData, never>({
 						sendFrame(ws, { t: "event", sessionId: frame.sessionId, event: { kind: "history" } });
 						return ok();
 					}
+					case "restart": {
+						if (fixture) {
+							if (fixture.pendingUi.length > 0 || fixture.summary.status === "running" || fixture.summary.status === "waiting") {
+								return fail("Wait for the session to finish or stop it before restarting.");
+							}
+							const reload = ws.data.reload?.get(frame.sessionId);
+							if (reload) {
+								ws.data.reload?.delete(frame.sessionId);
+								fixture.messages = reload;
+							}
+							delete fixture.summary.historyRecovery;
+							fixture.summary.status = "idle";
+							fixture.summary.historyToken = crypto.randomUUID();
+							sendFrame(ws, { t: "event", sessionId: frame.sessionId, event: { kind: "summary", summary: fixture.summary } });
+							sendFrame(ws, { t: "event", sessionId: frame.sessionId, event: { kind: "reset" } });
+							sendFrame(ws, { t: "event", sessionId: frame.sessionId, event: { kind: "notice", level: "info", message: "Session restarted." } });
+							return ok({ sessionId: fixture.summary.ompSessionId });
+						}
+						if (frame.sessionId === "sess-demo") {
+							return fail("Wait for the session to finish or stop it before restarting.");
+						}
+						const other = OTHER_SESSIONS.find(s => s.id === frame.sessionId);
+						if (other) {
+							other.status = "idle";
+							delete other.error;
+							other.historyToken = crypto.randomUUID();
+							sendFrame(ws, { t: "event", sessionId: frame.sessionId, event: { kind: "summary", summary: other } });
+						}
+						sendFrame(ws, { t: "event", sessionId: frame.sessionId, event: { kind: "reset" } });
+						sendFrame(ws, { t: "event", sessionId: frame.sessionId, event: { kind: "notice", level: "info", message: "Session restarted." } });
+						return ok({ sessionId: frame.sessionId });
+					}
 					case "model_picker":
 						ok({ rows: PICKER_ROWS.filter(r => !cmd.query || `${r.provider}/${r.id} ${r.name}`.includes(cmd.query)), recent: 2, total: PICKER_ROWS.length });
 						return;
@@ -600,7 +632,10 @@ const server = Bun.serve<SocketData, never>({
 						sendEvent(ws, { kind: "notice", level: "info", message: "Form answered — deploy continues." });
 						return;
 					case "prompt": {
-						if (cmd.expectedSessionId !== (fixture?.summary.ompSessionId ?? frame.sessionId) || cmd.expectedHistoryToken !== (fixture?.summary.historyToken ?? "initial-history")) return fail("Expected the displayed native session and history path; nothing was sent.");
+						const other = OTHER_SESSIONS.find(s => s.id === frame.sessionId);
+						const expectedToken = fixture?.summary.historyToken ?? other?.historyToken ?? "initial-history";
+						const expectedNative = fixture?.summary.ompSessionId ?? other?.ompSessionId ?? frame.sessionId;
+						if (cmd.expectedSessionId !== expectedNative || cmd.expectedHistoryToken !== expectedToken) return fail("Expected the displayed native session and history path; nothing was sent.");
 						ok();
 						if (fixture) {
 							const message: DisplayMessage = { index: fixture.messages.length, editKey: crypto.randomUUID(), message: { role: "user", content: cmd.images?.length ? [{ type: "text", text: cmd.text }, ...cmd.images] : cmd.text } };

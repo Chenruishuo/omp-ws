@@ -103,17 +103,30 @@ function SessionRow({ summary, active }: { summary: SessionSummary; active: bool
 	);
 }
 
-export function Sidebar() {
+export function Sidebar({ mobile = false }: { mobile?: boolean }) {
 	const state = useApp();
+	const closeOrCollapse = () => {
+		if (mobile) {
+			app.phoneSidebar = false;
+			app.touch();
+		} else {
+			app.toggleSidebar();
+		}
+	};
 	return (
-		<aside class={`sidebar ${state.sidebarCollapsed ? "collapsed" : ""}`}>
+		<aside class={`sidebar ${!mobile && state.sidebarCollapsed ? "collapsed" : ""}`}>
 			<div class="sidebar-head">
 				<span class="brand">
 					omp<span class="brand-accent">·</span>ws
 				</span>
-				<button class="btn-ghost new-session-btn" title="New session (n)" onClick={() => app.setModal({ kind: "new-session" })}>
-					+ new
-				</button>
+				<div class="sidebar-head-actions">
+					<button class="btn-ghost new-session-btn" title="New session" onClick={() => app.setModal({ kind: "new-session" })}>
+						+ new
+					</button>
+					<button class="btn-ghost sidebar-toggle-btn" title={mobile ? "Close sidebar" : "Collapse sidebar"} aria-label={mobile ? "Close sidebar" : "Collapse sidebar"} onClick={closeOrCollapse}>
+						‹
+					</button>
+				</div>
 			</div>
 			<div class="session-list">
 				{state.sessions.map(s => (

@@ -223,6 +223,74 @@ describe("feishu bridge messages", () => {
 		expect(s.transport.lastText()).toContain("Abort");
 	});
 
+	test("/restart handles case-insensitivity, rejects args/attachments, and surfaces errors", async () => {
+		const s = await setup();
+		await linkChat(s, "oc_1");
+		await s.transport.text("oc_1", "/RESTART");
+		expect(s.session.commands.filter((c) => c.cmd.type === "restart")).toHaveLength(1);
+		expect(s.transport.lastText()).toBe("Session restarted.");
+
+		await s.transport.text("oc_1", "/restart extra");
+		expect(s.session.commands.filter((c) => c.cmd.type === "restart")).toHaveLength(1);
+		expect(s.transport.lastText()).toContain("without arguments or attachments");
+
+		await s.transport.message({
+			chatId: "oc_1",
+			messageType: "post",
+			content: JSON.stringify({
+				content: [[{ tag: "text", text: "/restart" }, { tag: "img", image_key: "img_k1" }]],
+			}),
+		});
+		expect(s.session.commands.filter((c) => c.cmd.type === "restart")).toHaveLength(1);
+		expect(s.transport.imageRequests).toHaveLength(0);
+		expect(s.transport.lastText()).toContain("without arguments or attachments");
+
+		s.session.commandError = new Error("Wait for the session to finish or stop it before restarting.");
+		await s.transport.text("oc_1", "/restart");
+		expect(s.transport.lastText()).toContain("Wait for the session to finish");
+	});
+
+	test("reset after a completed turn retires the old card so post-restart dialogs open a new card", async () => {
+		const s = await setup();
+		await linkChat(s, "oc_1");
+		s.session.emit({ kind: "omp", frame: { type: "agent_start" } });
+		s.session.emit({ kind: "message", message: { index: 0, message: { role: "assistant", content: [{ type: "text", text: "done" }] } } });
+		s.session.emit({ kind: "omp", frame: { type: "agent_end", isTerminal: true } });
+		await settle();
+		expect(s.transport.sentCards).toHaveLength(1);
+		const firstCardId = s.transport.sentCards[0]!.messageId;
+
+		s.session.emit({ kind: "reset" });
+		s.session.emit({ kind: "ui_pending", pendingUi: [{ id: "startup_1", method: "confirm", title: "Startup hook" }] });
+		s.clock.advance(1000);
+		await settle();
+		expect(s.transport.sentCards).toHaveLength(2);
+		expect(s.transport.sentCards[1]!.messageId).not.toBe(firstCardId);
+		expect(s.transport.patches).toHaveLength(0);
+	});
+
+	test("reset mid-turn preserves partial text on the old card and clears display before post-restart dialogs", async () => {
+		const s = await setup();
+		await linkChat(s, "oc_1");
+		s.session.emit({ kind: "omp", frame: { type: "agent_start" } });
+		s.session.emit({ kind: "message", message: { index: 0, message: { role: "user", content: "old question" } } });
+		s.session.emit({
+			kind: "omp",
+			frame: { type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "partial answer" } },
+		});
+		s.session.emit({ kind: "reset" });
+		await settle();
+		expect(s.transport.sentCards).toHaveLength(1);
+		expect(JSON.stringify(s.transport.sentCards[0]!.card)).toContain("partial answer");
+
+		s.session.emit({ kind: "ui_pending", pendingUi: [{ id: "startup_2", method: "confirm", title: "Fresh dialog" }] });
+		s.clock.advance(1000);
+		await settle();
+		expect(s.transport.sentCards).toHaveLength(2);
+		expect(JSON.stringify(s.transport.sentCards[1]!.card)).not.toContain("old question");
+		expect(JSON.stringify(s.transport.sentCards[1]!.card)).toContain("Fresh dialog");
+	});
+
 	test("/status reports the session summary", async () => {
 		const s = await setup();
 		await linkChat(s, "oc_1");

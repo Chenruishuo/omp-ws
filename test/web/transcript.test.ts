@@ -116,7 +116,24 @@ describe("buildTranscript", () => {
 		const [first, second, readonly] = buildTranscript({ messages: [{ ...skill, editKey: "a" }, { ...collab, editKey: "b" }, { ...skill, index: 12 }] });
 		expect(first?.kind === "user" && first.message.content).toEqual([{ type: "text", text: "/skill:review inspect" }, image]);
 		expect(second?.kind === "user" && second.message.content).toBe("compare the two results");
-		expect(readonly?.kind).toBe("divider");
+		expect(readonly?.kind === "divider" && readonly.role).toBe("skill prompt");
+	});
+
+	test("hides custom messages with display:false and labels visible custom events by customType", () => {
+		const items = buildTranscript({
+			messages: [
+				dm(0, { role: "custom", customType: "eval-state-context", display: false, content: "<system-reminder>state</system-reminder>" }),
+				dm(1, { role: "custom", customType: "mid-run-todo-nudge", display: false, content: "<system-reminder>todo</system-reminder>" }),
+				dm(2, { role: "custom", customType: "async-result", display: true, content: "Background job finished" }),
+				dm(3, { role: "custom", customType: "irc:incoming", display: true, content: "hello from subagent" }),
+				dm(4, { role: "custom", customType: "custom-plugin:notice", display: true, content: "plugin info" }),
+			],
+		});
+		expect(items).toEqual([
+			{ kind: "divider", key: "m2", role: "background result", text: "Background job finished" },
+			{ kind: "divider", key: "m3", role: "subagent message", text: "hello from subagent" },
+			{ kind: "divider", key: "m4", role: "custom plugin notice", text: "plugin info" },
+		]);
 	});
 
 	test("streaming message appends live items and marks the last block streaming", () => {

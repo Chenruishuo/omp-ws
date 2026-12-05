@@ -162,6 +162,23 @@ export interface SlashCommandInfo {
 	input?: { hint?: string };
 }
 
+export type BtwStatus = "running" | "complete" | "cancelled" | "error" | "interrupted";
+
+export interface BtwHistoryTurn {
+	question: string;
+	answer: string;
+	status: BtwStatus;
+	createdAt: number;
+	updatedAt: number;
+	error?: string;
+}
+
+export interface BtwHistoryRecord extends BtwHistoryTurn {
+	id: string;
+	leafId: string | null;
+	followUps?: BtwHistoryTurn[];
+}
+
 // ---------------------------------------------------------------------------
 // Workspace model
 // ---------------------------------------------------------------------------
@@ -196,6 +213,10 @@ export interface SessionSummary {
 	lastActivityAt: number;
 	/** ms epoch of the last completed assistant message (for unread dots). */
 	lastAssistantAt?: number;
+	/** ms epoch when the current active turn/compaction started (present while running/waiting). */
+	runStartedAt?: number;
+	/** ms epoch of the latest model/tool progress signal during the active run. */
+	lastProgressAt?: number;
 	contextPercent?: number;
 	pendingUi: number;
 	queued: number;
@@ -245,6 +266,7 @@ export interface SessionSnapshot {
 	subagents: SubagentInfo[];
 	canvas: CanvasInfo | null;
 	commands: SlashCommandInfo[];
+	btw?: BtwHistoryRecord[];
 }
 
 // ---------------------------------------------------------------------------
@@ -284,13 +306,17 @@ export type ClientCommand =
 	| { type: "resend_message"; sourceSessionId: string; sourceHistoryToken: string; entryId: string; text: string }
 	/** Re-read the current native identity and transcript; does not perform a session transition. */
 	| { type: "reload_history" }
+	/** Gracefully stop the session's omp process (if running) and respawn it in place. */
+	| { type: "restart"; expectedSessionId?: string; expectedHistoryToken?: string }
 	| { type: "rename"; name: string }
 	/** Result: `{ messages: DisplayMessage[], hasMore: boolean }` — messages with index < `before`, newest last. */
 	| { type: "older_messages"; before: number; limit?: number }
 	| { type: "steer_subagent"; subagentId: string; message: string }
 	| { type: "cancel_subagent"; subagentId: string }
-	/** Result: omp `get_subagent_messages` data, messages slimmed. */
-	| { type: "subagent_messages"; subagentId: string; fromByte?: number };
+	| { type: "subagent_messages"; subagentId: string; fromByte?: number }
+	/** Ask an ephemeral side question (`/btw`) over the current context without interrupting the main turn. */
+	| { type: "btw"; question: string; recordId?: string; expectedSessionId?: string; expectedHistoryToken?: string }
+	| { type: "btw_cancel"; recordId?: string };
 
 // ---------------------------------------------------------------------------
 // WebSocket frames
@@ -311,6 +337,9 @@ export type SessionEvent =
 	/** Fresh `get_state` (debounced; after turn_end/agent_end/model/goal/todo changes). */
 	| { kind: "state"; state: SlimState }
 	| { kind: "subagents"; subagents: SubagentInfo[] }
+	| { kind: "btw_record"; record: BtwHistoryRecord }
+	| { kind: "btw_delta"; recordId: string; delta: string }
+	| { kind: "btw_history"; records: BtwHistoryRecord[] }
 	| { kind: "canvas"; canvas: CanvasInfo }
 	| { kind: "ui_pending"; pendingUi: UiRequest[] }
 	| { kind: "summary"; summary: SessionSummary }
@@ -322,7 +351,7 @@ export type SessionEvent =
 	| { kind: "notice"; level: "info" | "warning" | "error"; message: string };
 
 export type ServerFrame =
-	| { t: "hello"; version: string; user: { authenticated: boolean; passwordRequired: boolean } }
+	| { t: "hello"; version: string; user: { authenticated: boolean; passwordRequired: boolean }; serverNow?: number }
 	| { t: "sessions"; sessions: SessionSummary[] }
 	| { t: "snapshot"; sessionId: string; snapshot: SessionSnapshot }
 	| { t: "event"; sessionId: string; event: SessionEvent }
@@ -373,6 +402,17 @@ export interface DirEntry {
 export interface DirListing {
 	path: string;
 	entries: DirEntry[];
+}
+export interface DirSuggestResponse {
+	/** Directory whose children are listed (expanded absolute path). */
+	base: string;
+	/** Expanded absolute form of the requested input path. */
+	resolved: string;
+	/** True when `resolved` itself is an existing directory. */
+	isDir: boolean;
+	/** Parent directory of `base`, when `base` is not `/`. */
+	parent?: string;
+	dirs: { name: string; path: string }[];
 }
 export interface FileContent {
 	path: string;

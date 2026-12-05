@@ -76,20 +76,28 @@ export class OmpSessionStore {
 		});
 		const seen = new Set<string>();
 		const newest = new Map<string, Candidate>();
-		for (const project of projects) {
-			if (!project.isDirectory()) continue;
-			const dir = join(this.root, project.name);
-			const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
-			const pending: Promise<Candidate | null>[] = [];
-			for (let i = 0; i < entries.length; i += HEADER_BATCH) {
-				pending.length = 0;
-				for (let j = i, end = Math.min(i + HEADER_BATCH, entries.length); j < end; j++) {
-					const entry = entries[j]!;
-					if (entry.name.endsWith(".jsonl") && (entry.isFile() || entry.isSymbolicLink())) pending.push(this.candidate(dir, entry.name, seen));
-				}
-				// Commit in directory order, not completion order (including equal mtimes).
-				for (const row of await Promise.all(pending)) {
-					if (!row) continue;
+		const projectDirs = projects.filter(p => p.isDirectory()).map(p => join(this.root, p.name));
+		const PROJECT_BATCH = 8;
+		for (let p = 0; p < projectDirs.length; p += PROJECT_BATCH) {
+			const batchDirs = projectDirs.slice(p, p + PROJECT_BATCH);
+			const headersPerDir = Math.floor(HEADER_BATCH / batchDirs.length);
+			const batchRows = await Promise.all(
+				batchDirs.map(async dir => {
+					const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+					const rows: Candidate[] = [];
+					for (let i = 0; i < entries.length; i += headersPerDir) {
+						const pending: Promise<Candidate | null>[] = [];
+						for (let j = i, end = Math.min(i + headersPerDir, entries.length); j < end; j++) {
+							const entry = entries[j]!;
+							if (entry.name.endsWith(".jsonl") && (entry.isFile() || entry.isSymbolicLink())) pending.push(this.candidate(dir, entry.name, seen));
+						}
+						for (const row of await Promise.all(pending)) if (row) rows.push(row);
+					}
+					return rows;
+				}),
+			);
+			for (const rows of batchRows) {
+				for (const row of rows) {
 					const prior = newest.get(row.id);
 					if (!prior || prior.mtimeMs < row.mtimeMs) newest.set(row.id, row);
 				}

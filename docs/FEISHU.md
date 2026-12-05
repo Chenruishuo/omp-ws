@@ -86,6 +86,7 @@ to disable the bridge. Restart omp-ws after changing it.
 | `/unlink` | remove this chat's link |
 | `/status` | linked session title, status, model, context usage, cwd |
 | `/abort` | abort the running turn |
+| `/restart` | restart the linked session's omp process in place |
 | `/sessions` | list workspace sessions with status |
 | anything else | sent to the session as a prompt (steers a running turn); images are attached |
 

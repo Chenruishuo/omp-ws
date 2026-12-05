@@ -2,6 +2,7 @@
 // `app.listen` (rAF-coalesced notifications).
 import type {
 	AssistantMessage,
+	BtwHistoryRecord,
 	ClientCommand,
 	ClientFrame,
 	DisplayMessage,
@@ -18,6 +19,7 @@ import { applyAssistantDelta, isRecord } from "../../src/shared/messages.ts";
 import type { AssistantDeltaEvent } from "../../src/shared/protocol.ts";
 import { api } from "./api.ts";
 import { EditOutcomeUnknown, MessageEdit } from "./message-edit.ts";
+import { clearPromptHistory } from "./prompt-history.ts";
 import { DisplayedHistory } from "./displayed-history.ts";
 
 export type ConnState = "boot" | "login" | "connecting" | "open" | "closed";
@@ -25,7 +27,12 @@ export type ConnState = "boot" | "login" | "connecting" | "open" | "closed";
 export type BoardTab = "canvas" | "files" | "git" | "viewer";
 
 export type QuickChoice = { kind: "preset"; expectedSessionId: string; expectedHistoryToken: string } | { kind: "effort" };
-type Modal = QuickChoice | { kind: "model"; query: string } | { kind: "agents"; selected?: string } | { kind: "new-session"; resumeOnly?: boolean };
+type Modal =
+	| QuickChoice
+	| { kind: "model"; query: string }
+	| { kind: "agents"; selected?: string }
+	| { kind: "btw"; selected?: string }
+	| { kind: "new-session"; resumeOnly?: boolean };
 
 interface ComposerDraft {
 	text: string;
@@ -77,6 +84,16 @@ interface PendingCmd {
 	timer?: number;
 	type: ClientCommand["type"];
 }
+export class CmdError extends Error {
+	constructor(
+		message: string,
+		readonly code?: string,
+	) {
+		super(message);
+		this.name = "CmdError";
+	}
+}
+
 
 export class App {
 	conn: ConnState = "boot";
@@ -110,6 +127,12 @@ export class App {
 	private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 	private pingTimer: ReturnType<typeof setInterval> | null = null;
 	private pending: Record<string, PendingCmd> = {};
+	/** Estimated server_epoch - client_epoch (ms) from WS `hello.serverNow`. */
+	private serverClockOffset = 0;
+
+	serverNow(): number {
+		return Date.now() + this.serverClockOffset;
+	}
 	private listeners = new Set<() => void>();
 	private notifyScheduled = false;
 	private seen: Record<string, number> = loadSeen();
@@ -213,7 +236,13 @@ export class App {
 			}
 			for (const [reqId, p] of Object.entries(this.pending)) {
 				clearTimeout(p.timer);
-				p.reject(p.type === "resend_message" ? new EditOutcomeUnknown("connection lost after dispatch") : new Error("connection lost"));
+				p.reject(
+					p.type === "resend_message"
+						? new EditOutcomeUnknown("connection lost after dispatch")
+						: p.type === "restart"
+							? new CmdError("Connection lost while restarting; check session status after reconnect.", "connection_lost")
+							: new CmdError("connection lost", "connection_lost"),
+				);
 				delete this.pending[reqId];
 			}
 			this.conn = "closed";
@@ -232,6 +261,7 @@ export class App {
 						this.modal = null;
 						this.drafts.clear();
 						this.messageEdits.clear();
+						clearPromptHistory();
 						this.sessions = [];
 						this.touch();
 						return;
@@ -263,8 +293,8 @@ export class App {
 		}
 		const { promise, resolve, reject } = Promise.withResolvers<unknown>();
 		this.ws.send(frame);
-		// Native session_before_tree hooks can legitimately wait for a human indefinitely.
-		const timer = cmd.type === "resend_message" ? undefined : window.setTimeout(() => {
+		// Native session_before_tree and session_start hooks can legitimately wait for a human indefinitely.
+		const timer = cmd.type === "resend_message" || cmd.type === "restart" ? undefined : window.setTimeout(() => {
 			delete this.pending[reqId];
 			reject(new Error(`command ${cmd.type} timed out`));
 		}, 600_000);
@@ -291,8 +321,12 @@ export class App {
 		const previous = this.historyNotice;
 		await this.cmd({ type: "reload_history" }, sessionId);
 		// A subscribed client already requested a fresh snapshot on the history notice, which
-		// precedes the command result. If startup lost the subscription, restore it explicitly.
+		// precedes the command result. If this tab had no active subscription, request one explicitly.
 		if (this.currentId === sessionId && (!this.historyNotice || this.historyNotice === previous)) this.subscribeTranscript(sessionId);
+	}
+
+	async restartSession(sessionId: string, guard?: { expectedSessionId?: string; expectedHistoryToken?: string }): Promise<void> {
+		await this.cmd({ type: "restart", ...(guard?.expectedSessionId ? { expectedSessionId: guard.expectedSessionId } : {}), ...(guard?.expectedHistoryToken ? { expectedHistoryToken: guard.expectedHistoryToken } : {}) }, sessionId);
 	}
 
 	private subscribeTranscript(sessionId: string): void {
@@ -309,6 +343,7 @@ export class App {
 				this.version = frame.version;
 				this.authenticated = frame.user.authenticated;
 				this.passwordRequired = frame.user.passwordRequired;
+				if (typeof frame.serverNow === "number") this.serverClockOffset = frame.serverNow - Date.now();
 				if (frame.user.passwordRequired && !frame.user.authenticated) {
 					this.conn = "login";
 					this.ws?.close();
@@ -319,7 +354,7 @@ export class App {
 				for (const id of this.drafts.keys()) if (!frame.sessions.some(s => s.id === id)) this.drafts.delete(id);
 				for (const id of this.messageEdits.keys()) if (!frame.sessions.some(s => s.id === id)) this.messageEdits.delete(id);
 				const current = frame.sessions.find(s => s.id === this.currentId);
-				if (current && this.snapshot) this.snapshot.summary = current;
+				if (current && this.snapshot) this.snapshot.summary = this.mergeSummary(this.snapshot.summary, current);
 				if (this.currentId && !current) {
 					this.send({ t: "unsubscribe", sessionId: this.currentId });
 					this.currentId = this.snapshot = this.transcript = null;
@@ -351,7 +386,7 @@ export class App {
 					delete this.pending[frame.reqId];
 					if (frame.ok) pending.resolve(frame.data);
 					else if (pending.type === "resend_message" && frame.code === "rewind_unknown") pending.reject(new EditOutcomeUnknown(frame.error));
-					else pending.reject(new Error(frame.error));
+					else pending.reject(new CmdError(frame.error, frame.code));
 				}
 				break;
 			}
@@ -385,6 +420,15 @@ export class App {
 			case "subagents":
 				if (snap) snap.subagents = event.subagents;
 				break;
+			case "btw_record":
+				if (snap) this.upsertBtw(snap, event.record);
+				break;
+			case "btw_delta":
+				if (snap) this.applyBtwDelta(snap, event.recordId, event.delta);
+				break;
+			case "btw_history":
+				if (snap) snap.btw = event.records;
+				break;
 			case "canvas": {
 				if (snap) snap.canvas = event.canvas;
 				const board = this.board(sessionId);
@@ -403,7 +447,7 @@ export class App {
 				}
 				break;
 			case "summary":
-				if (snap) snap.summary = event.summary;
+				if (snap) snap.summary = this.mergeSummary(snap.summary, event.summary);
 				break;
 			case "history":
 				this.historyNotice = event;
@@ -435,6 +479,7 @@ export class App {
 				if (typeof frame.message === "string") this.toast(frame.level === "error" ? "error" : frame.level === "warning" ? "warning" : "info", frame.message);
 				break;
 			case "message_update": {
+				this.bumpProgress(snap);
 				const ev = frame.assistantMessageEvent;
 				if (!isRecord(ev) || typeof ev.type !== "string") return;
 				const messageId = typeof frame.messageId === "string" ? frame.messageId : "";
@@ -445,6 +490,7 @@ export class App {
 				break;
 			}
 			case "message_start": {
+				this.bumpProgress(snap);
 				const msg = frame.message;
 				if (isRecord(msg) && msg.role === "assistant" && Array.isArray(msg.content)) {
 					const messageId = typeof frame.messageId === "string" ? frame.messageId : "";
@@ -455,6 +501,7 @@ export class App {
 				break;
 			}
 			case "tool_execution_start": {
+				this.bumpProgress(snap);
 				const toolCallId = typeof frame.toolCallId === "string" ? frame.toolCallId : "";
 				if (!toolCallId) return;
 				if (!snap.runningTools.some(t => t.toolCallId === toolCallId)) {
@@ -471,20 +518,75 @@ export class App {
 				break;
 			}
 			case "tool_execution_update": {
+				this.bumpProgress(snap);
 				const toolCallId = typeof frame.toolCallId === "string" ? frame.toolCallId : "";
 				snap.runningTools = snap.runningTools.map(t => (t.toolCallId === toolCallId ? { ...t, partial: frame.partialResult } : t));
 				break;
 			}
 			case "tool_execution_end": {
+				this.bumpProgress(snap);
 				const toolCallId = typeof frame.toolCallId === "string" ? frame.toolCallId : "";
 				snap.runningTools = snap.runningTools.filter(t => t.toolCallId !== toolCallId);
 				break;
 			}
+			case "agent_start":
+			case "turn_start":
+			case "tool_stream_update":
+			case "subagent_progress":
+				this.bumpProgress(snap);
+				break;
 			case "agent_end":
 			case "turn_end":
+				this.bumpProgress(snap);
 				snap.runningTools = [];
 				break;
 		}
+	}
+
+	private mergeSummary(prev: SessionSummary, next: SessionSummary): SessionSummary {
+		if (next.status !== "running" && next.status !== "waiting") return next;
+		const sameRun = prev.runStartedAt !== undefined && next.runStartedAt !== undefined && prev.runStartedAt === next.runStartedAt;
+		const runStartedAt = next.runStartedAt ?? prev.runStartedAt;
+		const lastProgressAt = sameRun && prev.lastProgressAt !== undefined && next.lastProgressAt !== undefined
+			? Math.max(prev.lastProgressAt, next.lastProgressAt)
+			: next.lastProgressAt ?? (sameRun ? prev.lastProgressAt : undefined);
+		return {
+			...next,
+			...(runStartedAt !== undefined ? { runStartedAt } : {}),
+			...(lastProgressAt !== undefined ? { lastProgressAt } : {}),
+		};
+	}
+
+	private bumpProgress(snap: SessionSnapshot): void {
+		const now = this.serverNow();
+		snap.summary = {
+			...snap.summary,
+			runStartedAt: snap.summary.runStartedAt ?? now,
+			lastProgressAt: now,
+		};
+	}
+
+	private upsertBtw(snap: SessionSnapshot, record: BtwHistoryRecord): void {
+		const list = snap.btw ? [...snap.btw] : [];
+		const idx = list.findIndex(r => r.id === record.id);
+		if (idx >= 0) list.splice(idx, 1);
+		list.unshift(record);
+		snap.btw = list;
+	}
+
+	private applyBtwDelta(snap: SessionSnapshot, recordId: string, delta: string): void {
+		const list = snap.btw;
+		if (!list) return;
+		snap.btw = list.map(rec => {
+			if (rec.id !== recordId) return rec;
+			if (rec.followUps && rec.followUps.length > 0) {
+				const followUps = rec.followUps.map((f, i) =>
+					i === rec.followUps!.length - 1 ? { ...f, answer: f.answer + delta, updatedAt: Date.now() } : f,
+				);
+				return { ...rec, followUps };
+			}
+			return { ...rec, answer: rec.answer + delta, updatedAt: Date.now() };
+		});
 	}
 
 	private appendMessage(snap: SessionSnapshot, message: DisplayMessage): void {
@@ -660,6 +762,11 @@ export class App {
 			this.toasts = this.toasts.filter(t => t.id !== id);
 			this.touch();
 		}, 6_000);
+	}
+
+	dismissToast(id: number): void {
+		this.toasts = this.toasts.filter(t => t.id !== id);
+		this.touch();
 	}
 
 	toggleSidebar(): void {
