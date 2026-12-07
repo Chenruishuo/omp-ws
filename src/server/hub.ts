@@ -1,6 +1,6 @@
 // Hub: session registry + persistence (state.json) + workspace commands + presets.
 import { randomUUID } from "node:crypto";
-import { mkdir, rename, stat, writeFile } from "node:fs/promises";
+import { mkdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import YAML from "yaml";
@@ -193,6 +193,7 @@ export class Hub implements SessionHub {
 		this.sessions.delete(id);
 		this.notifyChanged();
 		await session.close();
+		await rm(join(this.stateDir, "uploads", id), { recursive: true, force: true }).catch(() => {});
 	}
 
 	onSessionsChanged(listener: (sessions: SessionSummary[]) => void): Unsubscribe {

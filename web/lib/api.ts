@@ -4,11 +4,13 @@ import type {
 	DirListing,
 	DirSuggestResponse,
 	FileContent,
+	FileSearchResponse,
 	GitDiff,
 	GitStatus,
 	OmpSessionInfo,
 	PresetsResponse,
 	SessionSummary,
+	UploadedFileInfo,
 } from "../../src/shared/protocol.ts";
 
 export class ApiError extends Error {
@@ -52,7 +54,29 @@ export const api = {
 	fsList: (path: string) => request<DirListing>("GET", `/api/fs/list?path=${encodeURIComponent(path)}`),
 	fsDirs: (path: string, limit = 50, signal?: AbortSignal) =>
 		request<DirSuggestResponse>("GET", `/api/fs/dirs?path=${encodeURIComponent(path)}&limit=${limit}`, undefined, signal),
+	fsSearch: (cwd: string, q: string, limit = 25, signal?: AbortSignal) =>
+		request<FileSearchResponse>("GET", `/api/fs/search?cwd=${encodeURIComponent(cwd)}&q=${encodeURIComponent(q)}&limit=${limit}`, undefined, signal),
 	fsRead: (path: string) => request<FileContent>("GET", `/api/fs/read?path=${encodeURIComponent(path)}`),
+	uploadFile: async (sessionId: string, file: File): Promise<UploadedFileInfo> => {
+		const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/uploads`, {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/octet-stream",
+				"X-Upload-Filename": encodeURIComponent(file.name || "upload.bin"),
+				...(file.type ? { "X-Upload-Mime": file.type } : {}),
+			},
+			body: file,
+		});
+		if (!res.ok) {
+			let message = `${res.status} ${res.statusText}`;
+			try {
+				const data: unknown = await res.json();
+				if (data && typeof data === "object" && "error" in data && typeof data.error === "string") message = data.error;
+			} catch { /* keep status line */ }
+			throw new ApiError(res.status, message);
+		}
+		return (await res.json()) as UploadedFileInfo;
+	},
 	gitStatus: (cwd: string) => request<GitStatus>("GET", `/api/git/status?cwd=${encodeURIComponent(cwd)}`),
 	gitDiff: (cwd: string, rev?: string, path?: string) => {
 		const params = new URLSearchParams({ cwd });

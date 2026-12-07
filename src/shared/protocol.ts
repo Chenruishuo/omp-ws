@@ -421,6 +421,23 @@ export interface DirSuggestResponse {
 	parent?: string;
 	dirs: { name: string; path: string }[];
 }
+export interface FileSearchEntry {
+	/** Path relative to `cwd` (directories end with `/`). */
+	path: string;
+	kind: "file" | "dir";
+}
+export interface FileSearchResponse {
+	cwd: string;
+	query: string;
+	entries: FileSearchEntry[];
+	truncated: boolean;
+}
+export interface UploadedFileInfo {
+	name: string;
+	path: string;
+	size: number;
+	mimeType?: string;
+}
 export interface FileContent {
 	path: string;
 	size: number;
@@ -449,4 +466,5 @@ export interface GitDiff {
 
 export const WS_PATH = "/ws";
 export const MAX_WS_COMMAND_BYTES = 64 * 1024 * 1024;
+export const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
 export const PROTOCOL_VERSION = "1";

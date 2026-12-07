@@ -2,10 +2,10 @@
 import { stat } from "node:fs/promises";
 import { join, normalize } from "node:path";
 import { isRecord } from "../shared/messages.ts";
-import { MAX_WS_COMMAND_BYTES, WS_PATH, type ClientFrame, type CreateSessionRequest, type ServerFrame } from "../shared/protocol.ts";
+import { MAX_UPLOAD_BYTES, MAX_WS_COMMAND_BYTES, WS_PATH, type ClientFrame, type CreateSessionRequest, type ServerFrame } from "../shared/protocol.ts";
 import { WorkspaceError } from "./hub-types.ts";
 import type { Auth } from "./auth.ts";
-import { handleFsDirs, handleFsList, handleFsRaw, handleFsRead, handleGitDiff, handleGitStatus } from "./fs-api.ts";
+import { handleFsDirs, handleFsList, handleFsRaw, handleFsRead, handleFsSearch, handleGitDiff, handleGitStatus, handleSessionUpload } from "./fs-api.ts";
 import type { Hub } from "./hub.ts";
 import type { LogFn } from "./rpc-client.ts";
 
@@ -227,12 +227,32 @@ export function startHttpServer(options: HttpServerOptions): HttpServer {
 		}
 		const login = method === "POST" && pathname === "/api/login";
 		if (!login && !auth.authenticated(req)) return errorJson("Authentication required", 401);
+		const uploadMatch = method === "POST" ? /^\/api\/sessions\/([^/]+)\/uploads$/.exec(pathname) : null;
+		if (uploadMatch?.[1] !== undefined) {
+			if (!/^application\/octet-stream(?:\s*;|$)/i.test(req.headers.get("content-type")?.trim() ?? "")) {
+				return errorJson("Content-Type must be application/octet-stream", 415);
+			}
+			const sessionId = decodeURIComponent(uploadMatch[1]);
+			if (!hub.get(sessionId)) return errorJson(`Unknown session: ${sessionId}`, 404);
+			return await handleSessionUpload(hub.stateDir, sessionId, req);
+		}
 		if ((method === "POST" || method === "DELETE") && !/^application\/json(?:\s*;|$)/i.test(req.headers.get("content-type")?.trim() ?? "")) {
 			return errorJson("Content-Type must be application/json", 415);
 		}
+		const readJsonBody = async (): Promise<unknown | Response> => {
+			const len = Number(req.headers.get("content-length"));
+			if (Number.isFinite(len) && len > 64 * 1024) return errorJson("Request body too large", 413);
+			const buf = await req.arrayBuffer().catch(() => null);
+			if (!buf) return null;
+			if (buf.byteLength > 64 * 1024) return errorJson("Request body too large", 413);
+			if (buf.byteLength === 0) return null;
+			try { return JSON.parse(new TextDecoder().decode(buf)); }
+			catch { return null; }
+		};
 		if (login) {
 			if (!auth.passwordRequired) return json({ ok: true });
-			const body: unknown = await req.json().catch(() => null);
+			const body = await readJsonBody();
+			if (body instanceof Response) return body;
 			const password = isRecord(body) && typeof body.password === "string" ? body.password : "";
 			const ip = server.requestIP(req)?.address ?? "unknown";
 			const result = auth.tryLogin(password, ip);
@@ -246,7 +266,8 @@ export function startHttpServer(options: HttpServerOptions): HttpServer {
 		}
 		if (method === "GET" && pathname === "/api/sessions") return json(hub.list());
 		if (method === "POST" && pathname === "/api/sessions") {
-			const body: unknown = await req.json().catch(() => null);
+			const body = await readJsonBody();
+			if (body instanceof Response) return body;
 			if (!isRecord(body) || typeof body.cwd !== "string") return errorJson("Body must be a CreateSessionRequest with `cwd`", 400);
 			const request: CreateSessionRequest = { cwd: body.cwd };
 			if (typeof body.preset === "string") request.preset = body.preset;
@@ -266,6 +287,7 @@ export function startHttpServer(options: HttpServerOptions): HttpServer {
 		if (method === "GET" && pathname === "/api/omp-sessions") return json(await hub.resumableSessions());
 		if (method === "GET" && pathname === "/api/fs/list") return await handleFsList(url.searchParams.get("path"));
 		if (method === "GET" && pathname === "/api/fs/dirs") return await handleFsDirs(url.searchParams.get("path"), url.searchParams.get("limit"));
+		if (method === "GET" && pathname === "/api/fs/search") return await handleFsSearch(url.searchParams.get("cwd"), url.searchParams.get("q"), url.searchParams.get("limit"));
 		if (method === "GET" && pathname === "/api/fs/read") return await handleFsRead(url.searchParams.get("path"));
 		if (method === "GET" && pathname === "/api/fs/raw") {
 			return await handleFsRaw(url.searchParams.get("path"), url.searchParams.get("render") === "1", url.searchParams.get("download") === "1");
@@ -280,7 +302,7 @@ export function startHttpServer(options: HttpServerOptions): HttpServer {
 	const server = Bun.serve<WsData>({
 		hostname: options.hostname,
 		port: options.port,
-		maxRequestBodySize: 64 * 1024, // REST accepts only small login/session forms; attachments travel over authenticated WS
+		maxRequestBodySize: MAX_UPLOAD_BYTES, // binary session uploads capped at 50 MiB; JSON routes enforce 64 KiB in handleApi
 		async fetch(req, srv) {
 			const url = new URL(req.url);
 			const method = req.method.toUpperCase();

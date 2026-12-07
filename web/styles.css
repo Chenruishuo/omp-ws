@@ -1033,8 +1033,10 @@ a {
 .chip button:hover {
 	color: var(--accent);
 }
-.composer-images {
+.composer-attachments {
 	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
 	gap: 8px;
 	padding-bottom: 6px;
 }
@@ -1059,10 +1061,93 @@ a {
 	line-height: 1;
 	font-size: 11px;
 }
+.composer-file-chip {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	max-width: 240px;
+	padding: 4px 6px 4px 9px;
+	border-radius: 7px;
+	border: 1px solid var(--line);
+	background: var(--bg-inset);
+	font-size: 11.5px;
+	color: var(--ink);
+}
+.composer-file-chip.uploading {
+	color: var(--ink-dim);
+	padding-right: 9px;
+}
+.composer-file-open {
+	display: inline-flex;
+	align-items: baseline;
+	gap: 6px;
+	min-width: 0;
+	color: inherit;
+	padding: 0;
+}
+.composer-file-name {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.composer-file-size {
+	color: var(--ink-faint);
+	font-size: 10.5px;
+	flex: none;
+}
+.composer-file-rm {
+	color: var(--ink-faint);
+	font-size: 13px;
+	line-height: 1;
+	padding: 0 2px;
+	border-radius: 4px;
+}
+.composer-file-rm:hover {
+	color: var(--err);
+}
 .composer-row {
 	display: flex;
-	gap: 10px;
+	gap: 8px;
 	align-items: flex-end;
+	border-radius: var(--radius-md);
+	transition: box-shadow 0.12s ease;
+}
+.composer-row.dragging {
+	box-shadow: 0 0 0 2px var(--accent);
+}
+.composer-attach {
+	flex: none;
+	width: 34px;
+	height: 36px;
+	padding: 0;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	border-radius: var(--radius-md);
+	color: var(--ink-dim);
+}
+.composer-attach:hover:not(:disabled) {
+	color: var(--accent);
+}
+.composer-attach:disabled {
+	opacity: 0.4;
+	cursor: not-allowed;
+}
+.mention-icon {
+	color: var(--ink-faint);
+	width: 12px;
+	text-align: center;
+	flex: none;
+}
+.mention-path {
+	font-weight: 500;
+	color: var(--ink);
+}
+.mention-foot {
+	padding: 4px 10px;
+	font-size: 10.5px;
+	color: var(--ink-faint);
+	border-top: 1px solid var(--line-soft);
 }
 .composer-input {
 	flex: 1;
@@ -1917,20 +2002,26 @@ button.file-row {
 	color: inherit;
 	border-radius: 6px;
 }
+.file-ref,
 .file-dl {
 	flex: none;
-	padding: 4px 8px;
+	padding: 4px 7px;
 	color: var(--ink-faint);
 	text-decoration: none;
 	visibility: hidden;
+	font-size: 12px;
 }
+.file-row:hover .file-ref,
+.file-row:focus-within .file-ref,
 .file-row:hover .file-dl,
 .file-row:focus-within .file-dl {
 	visibility: visible;
 }
 @media (hover: none), (pointer: coarse) {
+	.file-ref,
 	.file-dl { visibility: visible; padding: 10px; }
 }
+.file-ref:hover,
 .file-dl:hover {
 	color: var(--accent);
 }

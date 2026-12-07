@@ -1,10 +1,21 @@
-// `/api/fs/*` and `/api/git/*` handlers. No shell: git runs via Bun.spawn argv.
-import { readdir, stat } from "node:fs/promises";
+// `/api/fs/*`, `/api/git/*`, and session upload handlers. No shell: git runs via Bun.spawn argv.
+import { randomBytes } from "node:crypto";
+import { chmod, mkdir, readdir, stat } from "node:fs/promises";
 import { basename, dirname, extname, join } from "node:path";
-import type { DirEntry, DirListing, DirSuggestResponse, FileContent, GitDiff, GitStatus } from "../shared/protocol.ts";
+import {
+	MAX_UPLOAD_BYTES,
+	type DirEntry,
+	type DirListing,
+	type DirSuggestResponse,
+	type FileContent,
+	type FileSearchEntry,
+	type FileSearchResponse,
+	type GitDiff,
+	type GitStatus,
+	type UploadedFileInfo,
+} from "../shared/protocol.ts";
 import { CANVAS_CSP } from "./canvas.ts";
 import { expandHome } from "./hub.ts";
-
 const MAX_TEXT_BYTES = 2 * 1024 * 1024;
 const MAX_DIFF_BYTES = 4 * 1024 * 1024;
 
@@ -304,4 +315,202 @@ export async function handleGitDiff(rawCwd: string | null, rev: string | null, p
 	const payload: GitDiff = { root: root.stdout.trim(), diff: result.stdout, label };
 	if (result.truncated) payload.truncated = true;
 	return json(payload);
+}
+
+// -- workspace file search (`@` autocomplete) ---------------------------------
+
+const SEARCH_SKIP_DIRS: Record<string, true> = {
+	".git": true,
+	node_modules: true,
+	dist: true,
+	build: true,
+	".next": true,
+	".nuxt": true,
+	".cache": true,
+	__pycache__: true,
+	".venv": true,
+	venv: true,
+	target: true,
+	".turbo": true,
+	".pytest_cache": true,
+	".mypy_cache": true,
+};
+const SEARCH_MAX_ENTRIES = 4000;
+const SEARCH_MAX_MS = 160;
+const SEARCH_CACHE_TTL_MS = 10_000;
+const SEARCH_CACHE_MAX_CWDS = 16;
+
+interface SearchCacheEntry {
+	at: number;
+	entries: FileSearchEntry[];
+	truncated: boolean;
+}
+const searchCache = new Map<string, SearchCacheEntry>();
+
+async function collectWorkspaceFiles(cwd: string, includeHidden: boolean): Promise<SearchCacheEntry> {
+	const cacheKey = `${cwd}\0${includeHidden ? "1" : "0"}`;
+	const cached = searchCache.get(cacheKey);
+	if (cached && Date.now() - cached.at < SEARCH_CACHE_TTL_MS) {
+		// Refresh LRU order.
+		searchCache.delete(cacheKey);
+		searchCache.set(cacheKey, cached);
+		return cached;
+	}
+
+	const entries: FileSearchEntry[] = [];
+	let truncated = false;
+	const deadline = Date.now() + SEARCH_MAX_MS;
+	// BFS so shallow/top-level files always appear first even in giant repositories.
+	const queue: string[] = [""];
+	while (queue.length > 0) {
+		if (entries.length >= SEARCH_MAX_ENTRIES || Date.now() > deadline) {
+			truncated = true;
+			break;
+		}
+		const relDir = queue.shift()!;
+		const absDir = relDir ? join(cwd, relDir) : cwd;
+		let dirents: { name: string; isDirectory(): boolean; isFile(): boolean; isSymbolicLink(): boolean }[];
+		try {
+			dirents = await readdir(absDir, { withFileTypes: true });
+		} catch {
+			continue;
+		}
+		dirents.sort((a, b) => a.name.localeCompare(b.name));
+		for (const d of dirents) {
+			if (entries.length >= SEARCH_MAX_ENTRIES) {
+				truncated = true;
+				break;
+			}
+			if (!includeHidden && d.name.startsWith(".")) continue;
+			if (d.isDirectory() && Object.hasOwn(SEARCH_SKIP_DIRS, d.name)) continue;
+			const rel = relDir ? `${relDir}/${d.name}` : d.name;
+			if (d.isDirectory()) {
+				entries.push({ path: `${rel}/`, kind: "dir" });
+				queue.push(rel);
+			} else if (d.isFile() || d.isSymbolicLink()) {
+				entries.push({ path: rel, kind: "file" });
+			}
+		}
+	}
+
+	const result: SearchCacheEntry = { at: Date.now(), entries, truncated };
+	if (searchCache.size >= SEARCH_CACHE_MAX_CWDS) {
+		const oldest = searchCache.keys().next().value;
+		if (oldest !== undefined) searchCache.delete(oldest);
+	}
+	searchCache.set(cacheKey, result);
+	return result;
+}
+
+/** Higher score = better match; -1 = no match. */
+function scoreFileMatch(entry: FileSearchEntry, queryLower: string): number {
+	if (!queryLower) {
+		const depth = entry.path.split("/").length - (entry.kind === "dir" ? 1 : 0);
+		return (entry.kind === "dir" ? 200 : 100) - depth * 20;
+	}
+	const pathLower = entry.path.toLowerCase();
+	const trimmed = entry.kind === "dir" ? pathLower.slice(0, -1) : pathLower;
+	const base = trimmed.slice(trimmed.lastIndexOf("/") + 1);
+
+	if (trimmed === queryLower || base === queryLower) return 1000;
+	if (base.startsWith(queryLower)) return 850 - trimmed.length * 0.1;
+	if (pathLower.startsWith(queryLower)) return 800 - trimmed.length * 0.1;
+	const baseIdx = base.indexOf(queryLower);
+	if (baseIdx >= 0) return 700 - baseIdx - trimmed.length * 0.1;
+	const pathIdx = pathLower.indexOf(queryLower);
+	if (pathIdx >= 0) return 600 - pathIdx * 0.5 - trimmed.length * 0.1;
+
+	// Fuzzy subsequence match with word/segment boundary bonus.
+	let qi = 0;
+	let score = 300;
+	let consecutive = 0;
+	for (let i = 0; i < pathLower.length && qi < queryLower.length; i++) {
+		if (pathLower[i] === queryLower[qi]) {
+			const prev = i === 0 ? "/" : pathLower[i - 1]!;
+			if (prev === "/" || prev === "-" || prev === "_" || prev === ".") score += 18;
+			score += consecutive * 6;
+			consecutive++;
+			qi++;
+		} else {
+			consecutive = 0;
+		}
+	}
+	if (qi !== queryLower.length) return -1;
+	return score - trimmed.length * 0.2;
+}
+
+export async function handleFsSearch(rawCwd: string | null, rawQuery: string | null, limitRaw: string | null = null): Promise<Response> {
+	const cwd = resolveAbsolute(rawCwd);
+	if (cwd instanceof Response) return cwd;
+	const st = await stat(cwd).catch(() => null);
+	if (!st?.isDirectory()) return errorResponse("Not a directory", 404);
+	const query = (rawQuery ?? "").trim();
+	const limit = Math.max(1, Math.min(Number(limitRaw) || 25, 100));
+	const includeHidden = query.startsWith(".") || query.includes("/.");
+	const scanned = await collectWorkspaceFiles(cwd, includeHidden);
+	const queryLower = query.toLowerCase();
+
+	const ranked: { entry: FileSearchEntry; score: number }[] = [];
+	for (const entry of scanned.entries) {
+		const score = scoreFileMatch(entry, queryLower);
+		if (score >= 0) ranked.push({ entry, score });
+	}
+	ranked.sort((a, b) => (b.score !== a.score ? b.score - a.score : a.entry.path.localeCompare(b.entry.path)));
+	const payload: FileSearchResponse = {
+		cwd,
+		query,
+		entries: ranked.slice(0, limit).map(r => r.entry),
+		truncated: scanned.truncated || ranked.length > limit,
+	};
+	return json(payload);
+}
+
+// -- session file uploads -----------------------------------------------------
+
+const SAFE_SESSION_ID = /^[A-Za-z0-9_-]{1,128}$/;
+
+function sanitizeUploadName(rawHeader: string | null): { display: string; safe: string } {
+	let decoded = "upload.bin";
+	if (rawHeader) {
+		try { decoded = decodeURIComponent(rawHeader); }
+		catch { decoded = rawHeader; }
+	}
+	// Keep only the final path segment and strip control chars.
+	const base = basename(decoded.replace(/\\/g, "/")).replace(/[\u0000-\u001f\u007f]/g, "").trim();
+	const display = base && base !== "." && base !== ".." ? base : "upload.bin";
+	const ext = extname(display).replace(/[^A-Za-z0-9.]/g, "").slice(0, 16);
+	const stemRaw = ext ? display.slice(0, -extname(display).length) : display;
+	const stem = stemRaw
+		.replace(/^\.+/, "")
+		.replace(/[^A-Za-z0-9._\-\u4e00-\u9fff]+/g, "_")
+		.replace(/^_+|_+$/g, "")
+		.slice(0, 80) || "file";
+	return { display, safe: `${stem}${ext}` };
+}
+
+export async function handleSessionUpload(stateDir: string, sessionId: string, req: Request): Promise<Response> {
+	if (!SAFE_SESSION_ID.test(sessionId)) return errorResponse("Invalid session id", 400);
+	const contentLength = Number(req.headers.get("content-length"));
+	if (Number.isFinite(contentLength) && contentLength > MAX_UPLOAD_BYTES) {
+		return errorResponse(`File exceeds the ${Math.round(MAX_UPLOAD_BYTES / (1024 * 1024))} MiB upload limit`, 413);
+	}
+	const buf = await req.arrayBuffer();
+	if (buf.byteLength > MAX_UPLOAD_BYTES) {
+		return errorResponse(`File exceeds the ${Math.round(MAX_UPLOAD_BYTES / (1024 * 1024))} MiB upload limit`, 413);
+	}
+	const { display, safe } = sanitizeUploadName(req.headers.get("x-upload-filename"));
+	const mimeRaw = req.headers.get("x-upload-mime")?.trim();
+	const dir = join(stateDir, "uploads", sessionId);
+	await mkdir(dir, { recursive: true, mode: 0o700 });
+	const unique = `${Date.now().toString(36)}-${randomBytes(3).toString("hex")}-${safe}`;
+	const dest = join(dir, unique);
+	await Bun.write(dest, buf);
+	await chmod(dest, 0o600).catch(() => {});
+	const info: UploadedFileInfo = {
+		name: display,
+		path: dest,
+		size: buf.byteLength,
+		...(mimeRaw ? { mimeType: mimeRaw } : {}),
+	};
+	return json(info, 201);
 }

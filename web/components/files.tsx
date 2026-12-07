@@ -3,10 +3,10 @@ import { useEffect, useState } from "preact/hooks";
 import type { DirListing } from "../../src/shared/protocol.ts";
 import { api, rawUrl } from "../lib/api.ts";
 import { isImagePath } from "../lib/lang.ts";
+import { formatRelativeRef } from "../lib/mention.ts";
 import type { BoardState } from "../lib/store.ts";
 import { app } from "../lib/store.ts";
 import { fmtBytes, relAge } from "../lib/time.ts";
-
 export function FilesPane({ board, cwd }: { board: BoardState; cwd: string }) {
 	const path = board.filesPath ?? cwd;
 	const [listing, setListing] = useState<DirListing | null>(null);
@@ -66,6 +66,7 @@ export function FilesPane({ board, cwd }: { board: BoardState; cwd: string }) {
 				{entries.map(entry => {
 					const full = `${path.replace(/\/+$/, "")}/${entry.name}`;
 					const isDir = entry.kind === "dir";
+					const refPath = formatRelativeRef(full, cwd, isDir);
 					return (
 						<div key={entry.name} class={`file-row fk-${entry.kind}`}>
 							<button class="file-main" onClick={() => (isDir ? navigate(full) : app.openViewer({ type: "file", path: full }))}>
@@ -73,6 +74,15 @@ export function FilesPane({ board, cwd }: { board: BoardState; cwd: string }) {
 								<span class="file-name">{entry.name}{isDir ? "/" : ""}</span>
 								{!isDir && <span class="file-size">{fmtBytes(entry.size)}</span>}
 								<span class="file-age">{relAge(entry.mtimeMs)}</span>
+							</button>
+							<button
+								type="button"
+								class="file-ref"
+								title={`Insert @${refPath} into prompt`}
+								aria-label={`Insert ${refPath} into prompt`}
+								onClick={() => app.insertReference(refPath)}
+							>
+								@
 							</button>
 							{!isDir && (
 								<a class="file-dl" href={rawUrl(full, false, true)} title={`Download ${entry.name}`} aria-label={`Download ${entry.name}`}>

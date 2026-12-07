@@ -509,4 +509,81 @@ describe("http server", () => {
 		expect(created.summary().status).toBe("idle");
 		ws.ws.close();
 	});
+
+	test("GET /api/fs/search fuzzy-matches workspace files, skips node_modules/.git, and supports dot queries", async () => {
+		const s = await makeStack();
+		const root = tempDir("omp-ws-search-");
+		mkdirSync(join(root, "src", "server"), { recursive: true });
+		mkdirSync(join(root, "node_modules", "pkg"), { recursive: true });
+		mkdirSync(join(root, ".git"), { recursive: true });
+		writeFileSync(join(root, "src", "server", "http.ts"), "export {};\n");
+		writeFileSync(join(root, "src", "server", "hub.ts"), "export {};\n");
+		writeFileSync(join(root, "node_modules", "pkg", "index.js"), "");
+		writeFileSync(join(root, ".git", "HEAD"), "");
+		writeFileSync(join(root, ".env.local"), "A=1\n");
+
+		const r1 = await fetch(`${s.base}/api/fs/search?cwd=${encodeURIComponent(root)}&q=http`);
+		expect(r1.status).toBe(200);
+		const d1 = await r1.json() as { entries: { path: string; kind: string }[] };
+		expect(d1.entries.map(e => e.path)).toEqual(["src/server/http.ts"]);
+
+		// Skips node_modules and .git, and hides dotfiles unless queried with a leading dot.
+		const r2 = await fetch(`${s.base}/api/fs/search?cwd=${encodeURIComponent(root)}&q=`);
+		const d2 = await r2.json() as { entries: { path: string }[] };
+		expect(d2.entries.map(e => e.path)).toContain("src/server/hub.ts");
+		expect(d2.entries.some(e => e.path.includes("node_modules") || e.path.includes(".git") || e.path.includes(".env"))).toBe(false);
+
+		const r3 = await fetch(`${s.base}/api/fs/search?cwd=${encodeURIComponent(root)}&q=.env`);
+		const d3 = await r3.json() as { entries: { path: string }[] };
+		expect(d3.entries.map(e => e.path)).toEqual([".env.local"]);
+	});
+
+	test("POST /api/sessions/:id/uploads stores sanitized files, enforces Content-Type, and cleans up on session delete", async () => {
+		const s = await makeStack();
+		const cwd = tempDir("omp-ws-upload-cwd-");
+		const created = await s.hub.create({ cwd, name: "Uploader" });
+
+		// Wrong Content-Type -> 415.
+		const badType = await fetch(`${s.base}/api/sessions/${created.id}/uploads`, {
+			method: "POST",
+			headers: { "Content-Type": "text/plain" },
+			body: "hello",
+		});
+		expect(badType.status).toBe(415);
+
+		// Unknown session -> 404.
+		const missing = await fetch(`${s.base}/api/sessions/does-not-exist/uploads`, {
+			method: "POST",
+			headers: { "Content-Type": "application/octet-stream", "X-Upload-Filename": "a.txt" },
+			body: "hello",
+		});
+		expect(missing.status).toBe(404);
+
+		// Valid upload with traversal attempt + Unicode filename -> sanitized and written inside session uploads dir.
+		const payload = new TextEncoder().encode("report line 1\nreport line 2\n");
+		const ok = await fetch(`${s.base}/api/sessions/${created.id}/uploads`, {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/octet-stream",
+				"X-Upload-Filename": encodeURIComponent("../../实验 报告.txt"),
+				"X-Upload-Mime": "text/plain",
+			},
+			body: payload,
+		});
+		expect(ok.status).toBe(201);
+		const info = await ok.json() as { name: string; path: string; size: number; mimeType?: string };
+		expect(info.name).toBe("实验 报告.txt");
+		expect(info.size).toBe(payload.byteLength);
+		expect(info.mimeType).toBe("text/plain");
+		expect(info.path.startsWith(join(s.hub.stateDir, "uploads", created.id))).toBe(true);
+		expect(await Bun.file(info.path).text()).toBe("report line 1\nreport line 2\n");
+
+		// Closing the session removes its uploaded files.
+		const del = await fetch(`${s.base}/api/sessions/${created.id}`, {
+			method: "DELETE",
+			headers: { "Content-Type": "application/json" },
+		});
+		expect(del.status).toBe(200);
+		expect(await Bun.file(info.path).exists()).toBe(false);
+	});
 });

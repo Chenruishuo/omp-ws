@@ -1,10 +1,13 @@
 // Composer: autosize, Enter/Shift+Enter, steer vs queue, Esc abort+restore,
-// image paste/drag, slash completion, queue chips.
+// image & file upload/paste/drag, slash & @file completion, queue chips.
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
-import type { ClientCommand, ImageContent, SessionSnapshot, SlashCommandInfo } from "../../src/shared/protocol.ts";
+import type { ClientCommand, FileSearchEntry, FileSearchResponse, ImageContent, SessionSnapshot, SlashCommandInfo, UploadedFileInfo } from "../../src/shared/protocol.ts";
 import { isRecord } from "../../src/shared/messages.ts";
+import { api } from "../lib/api.ts";
 import { useApp } from "../lib/hooks.ts";
+import { applyAtMention, findAtMention } from "../lib/mention.ts";
 import { app, CmdError } from "../lib/store.ts";
+import { fmtBytes } from "../lib/time.ts";
 import {
 	buildPromptHistory,
 	canStepHistory,
@@ -57,8 +60,12 @@ interface RestoredQueue {
 	truncated?: boolean;
 }
 
+function isRasterImageFile(file: File): boolean {
+	return file.type.startsWith("image/") && file.type !== "image/svg+xml";
+}
+
 function readImageFile(file: File): Promise<ImageContent | null> {
-	if (!file.type.startsWith("image/")) return Promise.resolve(null);
+	if (!isRasterImageFile(file)) return Promise.resolve(null);
 	const { promise, resolve } = Promise.withResolvers<ImageContent | null>();
 	const reader = new FileReader();
 	reader.onload = () => {
@@ -71,18 +78,30 @@ function readImageFile(file: File): Promise<ImageContent | null> {
 	return promise;
 }
 
+function formatAttachedFiles(files: UploadedFileInfo[]): string {
+	return files.map(f => `[file: ${f.path} (${f.name}, ${fmtBytes(f.size)})]`).join("\n");
+}
 export function Composer({ snapshot }: { snapshot: SessionSnapshot }) {
 	const state = useApp();
 	const draft = state.draftFor(snapshot.summary.id);
 	const history = state.historyOf(snapshot);
-	const { text, images } = draft;
+	const { text, images, files } = draft;
 	const [, redraw] = useState(0);
 	const [queueMode, setQueueMode] = useState(false);
 	const [slashIndex, setSlashIndex] = useState(0);
+	const [cursorPos, setCursorPos] = useState(0);
+	const [mentionDismissedAt, setMentionDismissedAt] = useState<number | null>(null);
+	const [mentionResult, setMentionResult] = useState<FileSearchResponse | null>(null);
+	const [mentionIndex, setMentionIndex] = useState(0);
+	const [uploadingCount, setUploadingCount] = useState(0);
+	const [dragging, setDragging] = useState(false);
 	const [globalHistory, setGlobalHistory] = useState<PromptHistoryItem[]>(() => loadPromptHistory());
 	const [browsingHistory, setBrowsingHistory] = useState(false);
 	const taRef = useRef<HTMLTextAreaElement>(null);
+	const fileInputRef = useRef<HTMLInputElement>(null);
 	const pendingImages = useRef(0);
+	const pendingUploads = useRef(0);
+	const dragDepth = useRef(0);
 	const navRef = useRef<HistoryNavState>(INITIAL_HISTORY_NAV);
 	const catalog = useMemo(() => slashCatalog(snapshot.commands), [snapshot.commands]);
 	const historyEntries = useMemo(() => buildPromptHistory(snapshot.messages, globalHistory), [snapshot.messages, globalHistory]);
@@ -98,13 +117,12 @@ export function Composer({ snapshot }: { snapshot: SessionSnapshot }) {
 		resetHistoryNav();
 	}, [history?.token]);
 
-	// Keystrokes only re-render this composer; delayed image reads and failures still belong to the originating draft.
-	const editDraft = (changes: { text?: string; images?: ImageContent[] }) => {
+	// Keystrokes only re-render this composer; delayed reads/uploads still belong to the originating draft.
+	const editDraft = (changes: { text?: string; images?: ImageContent[]; files?: UploadedFileInfo[] }) => {
 		Object.assign(draft, changes);
 		if (taRef.current) redraw(n => n + 1);
 		else app.touch();
 	};
-
 	const running = snapshot.summary.status === "running" || snapshot.summary.status === "waiting";
 
 	useEffect(() => {
@@ -136,6 +154,61 @@ export function Composer({ snapshot }: { snapshot: SessionSnapshot }) {
 
 	useEffect(() => setSlashIndex(0), [slashWord]);
 
+	const activeMention = useMemo(() => {
+		if (state.modal || browsingHistory || popupOpen) return null;
+		const m = findAtMention(text, cursorPos);
+		if (!m || m.start === mentionDismissedAt) return null;
+		return m;
+	}, [state.modal, browsingHistory, popupOpen, text, cursorPos, mentionDismissedAt]);
+
+	useEffect(() => {
+		if (!activeMention) {
+			setMentionResult(null);
+			return;
+		}
+		const cwd = snapshot.summary.cwd;
+		const query = activeMention.query;
+		const ac = new AbortController();
+		const timer = setTimeout(() => {
+			void api.fsSearch(cwd, query, 25, ac.signal).then(
+				data => {
+					if (!ac.signal.aborted) {
+						setMentionResult(data);
+						setMentionIndex(0);
+					}
+				},
+				() => {
+					if (!ac.signal.aborted) setMentionResult(null);
+				},
+			);
+		}, 45);
+		return () => {
+			clearTimeout(timer);
+			ac.abort();
+		};
+	}, [activeMention?.query, snapshot.summary.cwd]);
+
+	const mentionEntries: FileSearchEntry[] =
+		activeMention && mentionResult && mentionResult.cwd === snapshot.summary.cwd && mentionResult.query === activeMention.query
+			? mentionResult.entries
+			: [];
+	const mentionPopupOpen = mentionEntries.length > 0;
+
+	const applyMention = (entry: FileSearchEntry) => {
+		if (!activeMention) return;
+		const next = applyAtMention(text, activeMention, entry.path);
+		setMentionDismissedAt(null);
+		editDraft({ text: next.text });
+		setCursorPos(next.cursor);
+		requestAnimationFrame(() => {
+			const ta = taRef.current;
+			if (ta) {
+				ta.focus();
+				ta.setSelectionRange(next.cursor, next.cursor);
+			}
+		});
+	};
+
 	const applyCompletion = (cmd: SlashCommandInfo) => {
 		editDraft({ text: `/${cmd.name} ` });
 		taRef.current?.focus();
@@ -149,15 +222,14 @@ export function Composer({ snapshot }: { snapshot: SessionSnapshot }) {
 		const rest = (match[2] ?? "").trim();
 		const cmd = catalog.get(name);
 		if (cmd && sessionSelectors.includes(cmd)) {
-			if (rest || images.length) {
+			if (rest || images.length || files.length) {
 				app.toast("warning", `Use /${name} without arguments or attachments. Nothing was sent.`);
 				return "keep";
 			}
 			app.setModal({ kind: "new-session", resumeOnly: name === "resume" });
 			return "consume";
 		}
-		if (images.length || (cmd?.source && cmd.source !== "builtin")) return false;
-		// Native selectors can specify effort and speed (:high, :fast); those are not picker search terms.
+		if (images.length || files.length || (cmd?.source && cmd.source !== "builtin")) return false;
 		if ((name === "model" || name === "models" || name === "switch") && !rest.includes(":")) {
 			app.setModal({ kind: "model", query: rest });
 			return "consume";
@@ -174,12 +246,16 @@ export function Composer({ snapshot }: { snapshot: SessionSnapshot }) {
 	};
 
 	const send = (modeOverride?: "steer" | "followUp") => {
-		if (snapshot.summary.id !== app.currentId || text !== draft.text || images !== draft.images) return;
+		if (snapshot.summary.id !== app.currentId || text !== draft.text || images !== draft.images || files !== draft.files) return;
 		const body = text.trim();
-		if (!body && images.length === 0) return;
+		if (!body && images.length === 0 && files.length === 0) return;
+		if (pendingUploads.current > 0) {
+			app.toast("warning", "Wait for file uploads to finish before sending.");
+			return;
+		}
 		const restartMatch = /^\/restart(?:\s+([\s\S]*))?$/i.exec(body);
 		if (restartMatch) {
-			if (restartMatch[1]?.trim() || images.length || pendingImages.current > 0) {
+			if (restartMatch[1]?.trim() || images.length || files.length || pendingImages.current > 0) {
 				app.toast("warning", "Use /restart without arguments or attachments. Nothing was sent.");
 				return;
 			}
@@ -206,7 +282,7 @@ export function Composer({ snapshot }: { snapshot: SessionSnapshot }) {
 		}
 		const sleepMatch = /^\/(?:sleep|suspend)(?:\s+([\s\S]*))?$/i.exec(body);
 		if (sleepMatch) {
-			if (sleepMatch[1]?.trim() || images.length || pendingImages.current > 0) {
+			if (sleepMatch[1]?.trim() || images.length || files.length || pendingImages.current > 0) {
 				app.toast("warning", "Use /sleep without arguments or attachments. Nothing was sent.");
 				return;
 			}
@@ -226,7 +302,7 @@ export function Composer({ snapshot }: { snapshot: SessionSnapshot }) {
 		}
 		const wakeMatch = /^\/wake(?:\s+([\s\S]*))?$/i.exec(body);
 		if (wakeMatch) {
-			if (wakeMatch[1]?.trim() || images.length || pendingImages.current > 0) {
+			if (wakeMatch[1]?.trim() || images.length || files.length || pendingImages.current > 0) {
 				app.toast("warning", "Use /wake without arguments or attachments. Nothing was sent.");
 				return;
 			}
@@ -252,8 +328,8 @@ export function Composer({ snapshot }: { snapshot: SessionSnapshot }) {
 		}
 		const btwMatch = /^\/btw(?:\s+([\s\S]*))?$/i.exec(body);
 		if (btwMatch) {
-			if (images.length || pendingImages.current > 0) {
-				app.toast("warning", "Use /btw without image attachments. Nothing was sent.");
+			if (images.length || files.length || pendingImages.current > 0) {
+				app.toast("warning", "Use /btw without attachments. Nothing was sent.");
 				return;
 			}
 			const question = (btwMatch[1] ?? "").trim();
@@ -297,13 +373,20 @@ export function Composer({ snapshot }: { snapshot: SessionSnapshot }) {
 		}
 		app.ensureNotificationPermission();
 		resetHistoryNav();
+		setMentionDismissedAt(null);
 		const mode = running ? (modeOverride ?? (queueMode ? "followUp" : "steer")) : undefined;
-		editDraft({ text: "", images: [] });
-		app.cmd({ type: "prompt", expectedSessionId, expectedHistoryToken, text: body, ...(images.length ? { images } : {}), ...(mode ? { mode } : {}) }, history.workspaceId).then(
-			() => setGlobalHistory(recordPromptHistory(body)),
+		const attachmentBlock = files.length > 0 ? formatAttachedFiles(files) : "";
+		const finalText = body && attachmentBlock ? `${body}\n\n${attachmentBlock}` : (body || attachmentBlock);
+		editDraft({ text: "", images: [], files: [] });
+		app.cmd({ type: "prompt", expectedSessionId, expectedHistoryToken, text: finalText, ...(images.length ? { images } : {}), ...(mode ? { mode } : {}) }, history.workspaceId).then(
+			() => { if (body) setGlobalHistory(recordPromptHistory(body)); },
 			err => {
 				app.toast("error", err instanceof Error ? err.message : String(err));
-				editDraft({ text: [text, draft.text].filter(Boolean).join("\n"), ...(images.length ? { images: [...images, ...draft.images] } : {}) });
+				editDraft({
+					text: [text, draft.text].filter(Boolean).join("\n"),
+					...(images.length ? { images: [...images, ...draft.images] } : {}),
+					...(files.length ? { files: [...files, ...draft.files] } : {}),
+				});
 			},
 		);
 	};
@@ -359,6 +442,31 @@ export function Composer({ snapshot }: { snapshot: SessionSnapshot }) {
 				return;
 			}
 		}
+		if (mentionPopupOpen && activeMention) {
+			if (event.key === "ArrowDown") {
+				event.preventDefault();
+				setMentionIndex(i => (i + 1) % mentionEntries.length);
+				return;
+			}
+			if (event.key === "ArrowUp") {
+				event.preventDefault();
+				setMentionIndex(i => (i - 1 + mentionEntries.length) % mentionEntries.length);
+				return;
+			}
+			if (event.key === "Tab" || (event.key === "Enter" && !event.shiftKey)) {
+				const chosen = mentionEntries[mentionIndex];
+				if (chosen) {
+					event.preventDefault();
+					applyMention(chosen);
+					return;
+				}
+			}
+			if (event.key === "Escape") {
+				event.preventDefault();
+				setMentionDismissedAt(activeMention.start);
+				return;
+			}
+		}
 		if ((event.key === "ArrowUp" || event.key === "ArrowDown") && !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey) {
 			const el = taRef.current;
 			const dir = event.key === "ArrowUp" ? "up" : "down";
@@ -388,33 +496,59 @@ export function Composer({ snapshot }: { snapshot: SessionSnapshot }) {
 		}
 	};
 
+	const attachFiles = (incoming: File[]) => {
+		if (incoming.length === 0) return;
+		if (snapshot.summary.status === "suspended") {
+			app.toast("warning", "Session is closed — wake it before attaching files.");
+			return;
+		}
+		const imageFiles = incoming.filter(isRasterImageFile);
+		const otherFiles = incoming.filter(f => !isRasterImageFile(f));
+		if (imageFiles.length > 0) {
+			pendingImages.current++;
+			void Promise.all(imageFiles.map(readImageFile))
+				.then(list => {
+					const good = list.filter((i): i is ImageContent => i !== null);
+					if (good.length) editDraft({ images: [...draft.images, ...good] });
+				})
+				.finally(() => { pendingImages.current--; });
+		}
+		if (otherFiles.length > 0) {
+			const sessionId = snapshot.summary.id;
+			pendingUploads.current += otherFiles.length;
+			setUploadingCount(c => c + otherFiles.length);
+			for (const file of otherFiles) {
+				void api.uploadFile(sessionId, file).then(
+					uploaded => {
+						editDraft({ files: [...draft.files, uploaded] });
+					},
+					err => {
+						app.toast("error", `Upload failed (${file.name}): ${err instanceof Error ? err.message : String(err)}`);
+					},
+				).finally(() => {
+					pendingUploads.current = Math.max(0, pendingUploads.current - 1);
+					setUploadingCount(c => Math.max(0, c - 1));
+				});
+			}
+		}
+	};
+
 	const onPaste = (event: ClipboardEvent) => {
 		const items = [...(event.clipboardData?.items ?? [])];
-		const files = items.filter(i => i.kind === "file").map(i => i.getAsFile()).filter((f): f is File => f !== null);
-		if (files.length === 0) return;
+		const incoming = items.filter(i => i.kind === "file").map(i => i.getAsFile()).filter((f): f is File => f !== null);
+		if (incoming.length === 0) return;
 		event.preventDefault();
-		pendingImages.current++;
-		void Promise.all(files.map(readImageFile))
-			.then(list => {
-				const good = list.filter((i): i is ImageContent => i !== null);
-				if (good.length) editDraft({ images: [...draft.images, ...good] });
-			})
-			.finally(() => { pendingImages.current--; });
+		attachFiles(incoming);
 	};
 
 	const onDrop = (event: DragEvent) => {
-		const files = [...(event.dataTransfer?.files ?? [])];
-		if (files.length === 0) return;
+		dragDepth.current = 0;
+		setDragging(false);
+		const incoming = [...(event.dataTransfer?.files ?? [])];
+		if (incoming.length === 0) return;
 		event.preventDefault();
-		pendingImages.current++;
-		void Promise.all(files.map(readImageFile))
-			.then(list => {
-				const good = list.filter((i): i is ImageContent => i !== null);
-				if (good.length) editDraft({ images: [...draft.images, ...good] });
-			})
-			.finally(() => { pendingImages.current--; });
+		attachFiles(incoming);
 	};
-
 	const queue = snapshot.state?.queuedMessages;
 
 	return (
@@ -442,14 +576,31 @@ export function Composer({ snapshot }: { snapshot: SessionSnapshot }) {
 					))}
 				</div>
 			)}
-			{images.length > 0 && (
-				<div class="composer-images">
+			{(images.length > 0 || files.length > 0 || uploadingCount > 0) && (
+				<div class="composer-attachments">
 					{images.map((img, i) => (
-						<span key={i} class="composer-thumb">
+						<span key={`img-${i}`} class="composer-thumb">
 							<img src={`data:${img.mimeType};base64,${img.data}`} alt="pasted" />
 							<button aria-label="Remove image" onClick={() => editDraft({ images: draft.images.filter((_, j) => j !== i) })}>×</button>
 						</span>
 					))}
+					{files.map((file, i) => (
+						<span key={`file-${file.path}-${i}`} class="composer-file-chip" title={file.path}>
+							<button type="button" class="composer-file-open" onClick={() => app.openViewer({ type: "file", path: file.path })}>
+								<span class="composer-file-name">{file.name}</span>
+								<span class="composer-file-size">{fmtBytes(file.size)}</span>
+							</button>
+							<button type="button" class="composer-file-rm" aria-label={`Remove ${file.name}`} onClick={() => editDraft({ files: draft.files.filter((_, j) => j !== i) })}>
+								×
+							</button>
+						</span>
+					))}
+					{uploadingCount > 0 && (
+						<span class="composer-file-chip uploading">
+							<span class="spinner" />
+							<span>uploading{uploadingCount > 1 ? ` (${uploadingCount})` : "…"}</span>
+						</span>
+					)}
 				</div>
 			)}
 			{popupOpen && (
@@ -463,7 +614,56 @@ export function Composer({ snapshot }: { snapshot: SessionSnapshot }) {
 					))}
 				</div>
 			)}
-			<div class="composer-row" onDrop={onDrop} onDragOver={e => e.preventDefault()}>
+			{mentionPopupOpen && (
+				<div class="slash-popup mention-popup">
+					{mentionEntries.map((entry, i) => (
+						<button key={entry.path} class={`slash-item ${i === mentionIndex ? "selected" : ""}`} onMouseDown={e => e.preventDefault()} onClick={() => applyMention(entry)}>
+							<span class="mention-icon">{entry.kind === "dir" ? "▸" : "·"}</span>
+							<span class="slash-name mention-path">{entry.path}</span>
+						</button>
+					))}
+					<div class="mention-foot">↑↓ select · Tab / Enter insert · Esc close</div>
+				</div>
+			)}
+			<div
+				class={`composer-row ${dragging ? "dragging" : ""}`}
+				onDrop={onDrop}
+				onDragOver={e => e.preventDefault()}
+				onDragEnter={e => {
+					if (e.dataTransfer?.types?.includes("Files")) {
+						dragDepth.current++;
+						setDragging(true);
+					}
+				}}
+				onDragLeave={() => {
+					dragDepth.current = Math.max(0, dragDepth.current - 1);
+					if (dragDepth.current === 0) setDragging(false);
+				}}
+			>
+				<input
+					ref={fileInputRef}
+					type="file"
+					multiple
+					hidden
+					onChange={e => {
+						const input = e.target as HTMLInputElement;
+						const picked = [...(input.files ?? [])];
+						input.value = "";
+						attachFiles(picked);
+					}}
+				/>
+				<button
+					type="button"
+					class="btn-ghost composer-attach"
+					disabled={snapshot.summary.status === "suspended"}
+					title="Attach files or images (or drag & drop / paste)"
+					aria-label="Attach files or images"
+					onClick={() => fileInputRef.current?.click()}
+				>
+					<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+						<path d="M13.2 7.4 7.7 12.9a3.2 3.2 0 1 1-4.5-4.5l6.1-6.1a2.1 2.1 0 1 1 3 3L6.2 11.4a1 1 0 1 1-1.4-1.4l5.2-5.2" />
+					</svg>
+				</button>
 				<textarea
 					ref={taRef}
 					class="composer-input"
@@ -472,13 +672,19 @@ export function Composer({ snapshot }: { snapshot: SessionSnapshot }) {
 						snapshot.summary.status === "suspended"
 							? "Session is closed — click Wake or type /wake to resume"
 							: running
-								? (queueMode ? "Queue a follow-up… (Enter; /btw for side Q&A)" : "Steer the agent… (Enter; Alt+Enter queues; /btw)")
-								: "Message the agent… (Enter to send · ↑↓ history · /btw)"
+								? (queueMode ? "Queue a follow-up… (Enter; @file; /btw)" : "Steer the agent… (Enter; Alt+Enter queues; @file; /btw)")
+								: "Message the agent… (Enter send · @file · ↑↓ history · /btw)"
 					}
 					onInput={e => {
+						const el = e.target as HTMLTextAreaElement;
 						resetHistoryNav();
-						editDraft({ text: (e.target as HTMLTextAreaElement).value });
+						setMentionDismissedAt(null);
+						editDraft({ text: el.value });
+						setCursorPos(el.selectionStart ?? el.value.length);
 					}}
+					onClick={e => setCursorPos((e.target as HTMLTextAreaElement).selectionStart ?? 0)}
+					onKeyUp={e => setCursorPos((e.target as HTMLTextAreaElement).selectionStart ?? 0)}
+					onSelect={e => setCursorPos((e.target as HTMLTextAreaElement).selectionStart ?? 0)}
 					onKeyDown={onKeyDown}
 					onPaste={onPaste}
 					rows={1}
@@ -497,7 +703,7 @@ export function Composer({ snapshot }: { snapshot: SessionSnapshot }) {
 						<button class="btn-stop" title="Abort (Esc restores queued input)" onClick={() => app.currentId === snapshot.summary.id && app.run({ type: "abort" }, snapshot.summary.id)}>
 							■ stop
 						</button>
-					) : snapshot.summary.status === "suspended" && !text.trim() && images.length === 0 ? (
+					) : snapshot.summary.status === "suspended" && !text.trim() && images.length === 0 && files.length === 0 ? (
 						<button
 							class="btn-primary btn-send"
 							title="Wake session (start omp process)"
@@ -506,7 +712,7 @@ export function Composer({ snapshot }: { snapshot: SessionSnapshot }) {
 							wake
 						</button>
 					) : (
-						<button class="btn-primary btn-send" title="Send (Enter)" onClick={() => send()}>
+						<button class="btn-primary btn-send" title="Send (Enter)" disabled={uploadingCount > 0} onClick={() => send()}>
 							send ↵
 						</button>
 					)}

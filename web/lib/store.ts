@@ -13,6 +13,7 @@ import type {
 	SessionStatus,
 	SessionSummary,
 	UiRequest,
+	UploadedFileInfo,
 } from "../../src/shared/protocol.ts";
 import { MAX_WS_COMMAND_BYTES, WS_PATH } from "../../src/shared/protocol.ts";
 import { applyAssistantDelta, isRecord } from "../../src/shared/messages.ts";
@@ -37,6 +38,7 @@ type Modal =
 interface ComposerDraft {
 	text: string;
 	images: ImageContent[];
+	files: UploadedFileInfo[];
 	focusRequested: boolean;
 }
 
@@ -696,7 +698,7 @@ export class App {
 	draftFor(id: string): ComposerDraft {
 		let draft = this.drafts.get(id);
 		if (!draft) {
-			draft = { text: "", images: [], focusRequested: false };
+			draft = { text: "", images: [], files: [], focusRequested: false };
 			this.drafts.set(id, draft);
 		}
 		return draft;
@@ -706,6 +708,17 @@ export class App {
 		if (!this.currentId) return;
 		const draft = this.draftFor(this.currentId);
 		draft.text = `${draft.text ? `${draft.text}\n` : ""}${text}\n`;
+		draft.focusRequested = true;
+		this.mobilePane = "chat";
+		this.touch();
+	}
+
+	insertReference(refPath: string): void {
+		if (!this.currentId) return;
+		const draft = this.draftFor(this.currentId);
+		const token = `@${refPath}`;
+		const sep = draft.text.length > 0 && !/\s$/.test(draft.text) ? " " : "";
+		draft.text = `${draft.text}${sep}${token} `;
 		draft.focusRequested = true;
 		this.mobilePane = "chat";
 		this.touch();
