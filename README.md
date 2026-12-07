@@ -74,7 +74,7 @@ The password authenticates access; plain HTTP does not encrypt the password, coo
    chmod 600 ~/.omp-ws/secrets/feishu.env
    ```
 
-3. Restart omp-ws, type `/link` in a web session, and send the shown `/link ABC123` to your bot in Feishu. `/unlink` (either side) unbinds; `/status`, `/sessions`, `/abort`, `/restart` work in the chat; any other text is a prompt (steers the agent when it is already running).
+3. Restart omp-ws, type `/link` in a web session, and send the shown `/link ABC123` to your bot in Feishu. `/unlink` (either side) unbinds; `/status`, `/sessions`, `/abort`, `/restart`, `/sleep` work in the chat; any other text is a prompt (steers the agent when it is already running).
 
 Full setup details: [docs/FEISHU.md](docs/FEISHU.md).
 
@@ -87,7 +87,7 @@ Feishu  ── Lark long connection ──▶ feishu bridge ─┘        │
                                                             └ file & git viewers    → /api/fs/*, /api/git/*
 ```
 
-- Sessions persist in `<state-dir>/state.json` and are restored dormant; the omp child is spawned on first use and respawned (resuming the same omp session) after a crash. Conversation history lives where omp keeps it; closing a workspace session never deletes the omp transcript. The new-session dialog lists your recent omp conversations (from `~/.omp/agent/sessions`, terminal ones included) — pick one to resume it in the workspace; sessions currently held by a running omp process are shown grayed out.
+- Sessions persist in `<state-dir>/state.json` and are restored dormant (or `suspended` if closed via Sleep / `/sleep`, which stops the omp child to free memory/GPU while keeping the session parked in the sidebar without auto-spawning on click); a dormant omp child is spawned on first use and respawned (resuming the same omp session) after a crash. Conversation history lives where omp keeps it; closing or removing a workspace session never deletes the omp transcript. The new-session dialog lists your recent omp conversations (from `~/.omp/agent/sessions`, terminal ones included) — pick one to resume it in the workspace; sessions currently held by a running omp process are shown grayed out.
 - The canvas is served under an unguessable per-session token URL with a sandbox CSP, so canvas JavaScript can never reach the workspace API or cookies.
 - Design and wire contracts: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); omp's RPC reference: `omp read omp://rpc.md`.
 

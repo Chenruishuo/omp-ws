@@ -18,6 +18,7 @@ export class DisplayedHistory {
 
 	owns(snapshot: SessionSnapshot | null): boolean {
 		return snapshot === this.snapshot && !!this.sessionId && !!this.token && !snapshot.summary.historyRecovery
+			&& snapshot.summary.historySynced !== false
 			&& snapshot.summary.ompSessionId === this.sessionId && snapshot.summary.historyToken === this.token
 			&& (!snapshot.state?.sessionId || snapshot.state.sessionId === this.sessionId);
 	}

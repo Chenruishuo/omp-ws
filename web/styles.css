@@ -271,17 +271,50 @@ a {
 	margin-right: 6px;
 	box-shadow: 0 0 6px var(--accent);
 }
+.session-row.suspended .session-title {
+	color: var(--ink-dim);
+}
+.session-actions {
+	display: inline-flex;
+	align-items: center;
+	gap: 2px;
+	flex: none;
+	opacity: 0;
+	pointer-events: none;
+	transition: opacity 0.12s ease;
+}
+.session-row:hover .session-actions,
+.session-row:focus-within .session-actions,
+.session-row.active .session-actions,
+.app.narrow .session-actions {
+	opacity: 1;
+	pointer-events: auto;
+}
+.session-sleep,
 .session-x {
 	color: var(--ink-faint);
-	font-size: 14px;
-	padding: 0 2px;
-	visibility: hidden;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 20px;
+	height: 20px;
+	border-radius: 5px;
+	padding: 0;
 }
-.session-row:hover .session-x {
-	visibility: visible;
+.session-x {
+	font-size: 14px;
+}
+.session-sleep:hover:not(:disabled) {
+	color: var(--accent);
+	background: var(--bg-raised);
+}
+.session-sleep:disabled {
+	opacity: 0.35;
+	cursor: not-allowed;
 }
 .session-x:hover {
 	color: var(--err);
+	background: var(--bg-raised);
 }
 .confirm-close {
 	display: flex;
@@ -340,6 +373,10 @@ a {
 .st-dormant,
 .st-starting {
 	background: var(--ink-faint);
+}
+.st-suspended {
+	background: transparent;
+	box-shadow: inset 0 0 0 1.6px var(--ink-faint);
 }
 @keyframes pulse {
 	50% {
@@ -425,6 +462,13 @@ a {
 	color: var(--err);
 	border-color: var(--err);
 	background: transparent;
+}
+.status-pill.st-suspended {
+	color: var(--ink-dim);
+	border-color: var(--line);
+	border-style: dashed;
+	background: transparent;
+	box-shadow: none;
 }
 .run-telemetry {
 	display: inline-flex;
@@ -2683,4 +2727,37 @@ button.file-row {
 }
 .phone-sidebar-overlay .sidebar.collapsed {
 	width: min(300px, 84vw);
+}
+
+/* ---------- suspended session banner ---------- */
+.suspended-banner {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
+	padding: 8px 18px;
+	border-top: 1px solid var(--line-soft);
+	background: var(--bg-raised);
+	font-size: 12px;
+	color: var(--ink-dim);
+}
+.suspended-banner-text {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	min-width: 0;
+}
+.suspended-wake-btn {
+	flex: none;
+	white-space: nowrap;
+	padding: 4px 12px;
+	font-size: 12px;
+}
+.wake-btn {
+	color: var(--accent);
+	border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+}
+.sleep-btn:disabled {
+	opacity: 0.4;
+	cursor: not-allowed;
 }

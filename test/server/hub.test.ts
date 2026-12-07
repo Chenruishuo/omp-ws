@@ -222,4 +222,22 @@ describe("Hub", () => {
 		expect(hub.get(handle.id)).toBeUndefined();
 		expect(hub.list()).toHaveLength(0);
 	});
+
+	test("persists suspended flag to state.json immediately before suspend resolves", async () => {
+		const stateDir = tempDir("omp-ws-hub-susp-");
+		const cwd = tempDir("omp-ws-cwd-susp-");
+		const hub = await makeHub(stateDir);
+		const handle = await hub.create({ cwd, name: "Sleepy" });
+		await handle.command({ type: "suspend" });
+		expect(handle.summary().status).toBe("suspended");
+		// Read state.json immediately before hub.stop() to verify durable flush.
+		const persisted = JSON.parse(await Bun.file(join(stateDir, "state.json")).text()) as { sessions: { id: string; suspended?: boolean }[] };
+		expect(persisted.sessions.find(s => s.id === handle.id)?.suspended).toBe(true);
+		await hub.stop();
+
+		const reloaded = await makeHub(stateDir);
+		const again = reloaded.get(handle.id);
+		expect(again?.summary().status).toBe("suspended");
+		expect(again?.summary().title).toBe("Sleepy");
+	});
 });

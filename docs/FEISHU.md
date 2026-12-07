@@ -87,6 +87,8 @@ to disable the bridge. Restart omp-ws after changing it.
 | `/status` | linked session title, status, model, context usage, cwd |
 | `/abort` | abort the running turn |
 | `/restart` | restart the linked session's omp process in place |
+| `/sleep` | stop the linked session's omp process while keeping it parked in the sidebar |
+| `/wake` | wake a closed (`suspended`) session's omp process |
 | `/sessions` | list workspace sessions with status |
 | anything else | sent to the session as a prompt (steers a running turn); images are attached |
 

@@ -24,12 +24,19 @@ const sessionSelectors: SlashCommandInfo[] = [
 const workspaceCommands: SlashCommandInfo[] = [
 	{ name: "btw", description: "Ask a side question without interrupting the main turn", input: { hint: "<question>" } },
 	{ name: "restart", description: "Restart this session's omp process" },
+	{ name: "sleep", aliases: ["suspend"], description: "Close omp process (free memory/GPU, keep in sidebar)" },
+	{ name: "wake", description: "Wake a closed session's omp process" },
 ];
 
 /** Workspace commands always apply; advertised RPC commands take precedence over TUI-only selectors. */
 function slashCatalog(commands: SlashCommandInfo[]) {
 	const names = new Map<string, SlashCommandInfo>();
-	for (const cmd of workspaceCommands) names.set(cmd.name.toLowerCase(), cmd);
+	for (const cmd of workspaceCommands) {
+		names.set(cmd.name.toLowerCase(), cmd);
+		for (const alias of cmd.aliases ?? []) {
+			if (!names.has(alias.toLowerCase())) names.set(alias.toLowerCase(), { ...cmd, name: alias });
+		}
+	}
 	for (const cmd of commands) {
 		const key = cmd.name.toLowerCase();
 		if (!names.has(key)) names.set(key, cmd);
@@ -180,7 +187,7 @@ export function Composer({ snapshot }: { snapshot: SessionSnapshot }) {
 				app.toast("warning", "This session cannot be restarted in place. Resume the saved branch separately.");
 				return;
 			}
-			const canRecoverUnloaded = !history && (snapshot.summary.status === "error" || snapshot.summary.status === "exited" || snapshot.summary.status === "dormant");
+			const canRecoverUnloaded = !history && (snapshot.summary.status === "error" || snapshot.summary.status === "exited" || snapshot.summary.status === "dormant" || snapshot.summary.status === "suspended");
 			if (!history && !canRecoverUnloaded) {
 				app.toast("warning", "Wait for the current conversation to load before restarting.");
 				return;
@@ -195,6 +202,52 @@ export function Composer({ snapshot }: { snapshot: SessionSnapshot }) {
 				if (code !== "spawn_failed" && code !== "restart_failed") app.toast("error", msg);
 				if (code !== "connection_lost") editDraft({ text: [text, draft.text].filter(Boolean).join("\n") });
 			});
+			return;
+		}
+		const sleepMatch = /^\/(?:sleep|suspend)(?:\s+([\s\S]*))?$/i.exec(body);
+		if (sleepMatch) {
+			if (sleepMatch[1]?.trim() || images.length || pendingImages.current > 0) {
+				app.toast("warning", "Use /sleep without arguments or attachments. Nothing was sent.");
+				return;
+			}
+			const canSleepUnloaded = !history && (snapshot.summary.status === "error" || snapshot.summary.status === "exited" || snapshot.summary.status === "dormant" || snapshot.summary.status === "suspended");
+			if (!history && !canSleepUnloaded) {
+				app.toast("warning", "Wait for the current conversation to load before closing the process.");
+				return;
+			}
+			const guard = history ? { expectedSessionId: history.sessionId, expectedHistoryToken: history.token } : undefined;
+			resetHistoryNav();
+			editDraft({ text: "" });
+			void app.suspendSession(snapshot.summary.id, guard).catch(err => {
+				app.toast("error", err instanceof Error ? err.message : String(err));
+				editDraft({ text: [text, draft.text].filter(Boolean).join("\n") });
+			});
+			return;
+		}
+		const wakeMatch = /^\/wake(?:\s+([\s\S]*))?$/i.exec(body);
+		if (wakeMatch) {
+			if (wakeMatch[1]?.trim() || images.length || pendingImages.current > 0) {
+				app.toast("warning", "Use /wake without arguments or attachments. Nothing was sent.");
+				return;
+			}
+			resetHistoryNav();
+			editDraft({ text: "" });
+			void app.wakeSession(snapshot.summary.id).catch(err => {
+				app.toast("error", err instanceof Error ? err.message : String(err));
+				editDraft({ text: [text, draft.text].filter(Boolean).join("\n") });
+			});
+			return;
+		}
+		if (/^\/(?:new|resume)(?:\s|$)/i.test(body)) {
+			const action = interceptUiCommand(body, snapshot.summary.ompSessionId, snapshot.summary.historyToken);
+			if (action === "consume") {
+				resetHistoryNav();
+				editDraft({ text: "" });
+			}
+			return;
+		}
+		if (snapshot.summary.status === "suspended") {
+			app.toast("warning", "Session is closed — click Wake or type /wake to resume.");
 			return;
 		}
 		const btwMatch = /^\/btw(?:\s+([\s\S]*))?$/i.exec(body);
@@ -415,7 +468,13 @@ export function Composer({ snapshot }: { snapshot: SessionSnapshot }) {
 					ref={taRef}
 					class="composer-input"
 					value={text}
-					placeholder={running ? (queueMode ? "Queue a follow-up… (Enter; /btw for side Q&A)" : "Steer the agent… (Enter; Alt+Enter queues; /btw)") : "Message the agent… (Enter to send · ↑↓ history · /btw)"}
+					placeholder={
+						snapshot.summary.status === "suspended"
+							? "Session is closed — click Wake or type /wake to resume"
+							: running
+								? (queueMode ? "Queue a follow-up… (Enter; /btw for side Q&A)" : "Steer the agent… (Enter; Alt+Enter queues; /btw)")
+								: "Message the agent… (Enter to send · ↑↓ history · /btw)"
+					}
 					onInput={e => {
 						resetHistoryNav();
 						editDraft({ text: (e.target as HTMLTextAreaElement).value });
@@ -437,6 +496,14 @@ export function Composer({ snapshot }: { snapshot: SessionSnapshot }) {
 					{running ? (
 						<button class="btn-stop" title="Abort (Esc restores queued input)" onClick={() => app.currentId === snapshot.summary.id && app.run({ type: "abort" }, snapshot.summary.id)}>
 							■ stop
+						</button>
+					) : snapshot.summary.status === "suspended" && !text.trim() && images.length === 0 ? (
+						<button
+							class="btn-primary btn-send"
+							title="Wake session (start omp process)"
+							onClick={() => void app.wakeSession(snapshot.summary.id).catch(err => app.toast("error", err instanceof Error ? err.message : String(err)))}
+						>
+							wake
 						</button>
 					) : (
 						<button class="btn-primary btn-send" title="Send (Enter)" onClick={() => send()}>

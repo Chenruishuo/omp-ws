@@ -60,6 +60,7 @@ function parseSessionRecord(value: unknown): SessionRecord | null {
 	if (typeof value.thinkingLevel === "string") record.thinkingLevel = value.thinkingLevel;
 	if (typeof value.name === "string") record.name = value.name;
 	if (value.launchPending === true) record.launchPending = true;
+	if (value.suspended === true) record.suspended = true;
 	if (value.identityUnconfirmed === true) record.identityUnconfirmed = true;
 	if (value.historyPending === true || value.branchHistoryPending === true) record.historyPending = true;
 	if (typeof value.lastAssistantAt === "number") record.lastAssistantAt = value.lastAssistantAt;
@@ -301,6 +302,7 @@ export class Hub implements SessionHub {
 			canvas: this.canvas,
 			resolveWorkspaceCommand: name => this.resolveCommand(name),
 			notifyChanged: () => { this.dirtySummaries.add(record.id); this.notifyChanged(); },
+			flushPersist: () => this.flushPersist(),
 			log: this.log,
 		});
 	}
@@ -333,6 +335,15 @@ export class Hub implements SessionHub {
 		this.persistTimer.unref?.();
 	}
 
+	private flushPersist(): Promise<void> {
+		if (this.persistTimer !== undefined) {
+			clearTimeout(this.persistTimer);
+			this.persistTimer = undefined;
+		}
+		const run = this.persistChain.then(() => this.persistNow());
+		this.persistChain = run;
+		return run;
+	}
 	private async persistNow(): Promise<void> {
 		const payload = {
 			version: 1,

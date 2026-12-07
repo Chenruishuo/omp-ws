@@ -262,6 +262,8 @@ export class OmpRpcClient {
 				stdin: "pipe",
 				stdout: "pipe",
 				stderr: "pipe",
+				// Give each omp session its own process group on POSIX so close()/suspend() can clean up orphaned workers (e.g. eval/GPU children).
+				...(process.platform !== "win32" ? { detached: true } : {}),
 			});
 		} catch (err) {
 			this.hasExited = true;
@@ -373,18 +375,41 @@ export class OmpRpcClient {
 				try { return await Promise.race([proc.exited.then(() => true), promise]); }
 				finally { clearTimeout(timer); }
 			};
+			const killTree = (signal: NodeJS.Signals): void => {
+				if (process.platform !== "win32" && proc.pid > 0) {
+					try {
+						process.kill(-proc.pid, signal);
+						return;
+					} catch {
+						// Process group already gone or unavailable; fall back to direct child.
+					}
+				}
+				try { proc.kill(signal); } catch { /* already gone */ }
+			};
+			const groupAlive = (): boolean => {
+				if (process.platform === "win32" || proc.pid <= 0) return false;
+				try {
+					process.kill(-proc.pid, 0);
+					return true;
+				} catch {
+					return false;
+				}
+			};
 			if (!await exitedWithin(10_000)) {
 				this.forcedKill = true;
 				this.log("warn", "omp did not exit within 10s after stdin EOF; sending SIGTERM");
-				try {
-					proc.kill("SIGTERM");
-				} catch {
-					// already gone
-				}
+				killTree("SIGTERM");
 				if (!await exitedWithin(5_000)) {
-					try { proc.kill("SIGKILL"); } catch { /* already gone */ }
+					killTree("SIGKILL");
 					await proc.exited;
 				}
+			}
+			// Reap any orphaned descendants left in the session's process group (e.g. eval/GPU workers).
+			if (groupAlive()) {
+				killTree("SIGTERM");
+				const deadline = Date.now() + 500;
+				while (groupAlive() && Date.now() < deadline) await Bun.sleep(25);
+				if (groupAlive()) killTree("SIGKILL");
 			}
 			return this.exitDone ? await this.exitDone : this.exitInfo;
 		})();

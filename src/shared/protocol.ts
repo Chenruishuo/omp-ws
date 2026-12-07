@@ -185,6 +185,7 @@ export interface BtwHistoryRecord extends BtwHistoryTurn {
 
 export type SessionStatus =
 	| "dormant" // registered, no omp process yet (spawned lazily on first subscribe/command)
+	| "suspended" // explicitly closed by user; omp process stopped, stays parked in sidebar until woken
 	| "starting" // omp process spawned, not ready
 	| "idle" // ready, nothing running, settled
 	| "running" // agent streaming / tools running / compacting, or background work pending
@@ -199,6 +200,8 @@ export interface SessionSummary {
 	ompSessionId: string;
 	/** Identifies this view of the native conversation; stable across ordinary appends. */
 	historyToken: string;
+	/** Explicitly false until the live omp process has loaded authoritative history for this token. */
+	historySynced?: boolean;
 	/** Reload in place, or resume separately only for legacy records with a lost native ID. */
 	historyRecovery?: "reload" | "resume";
 	title: string;
@@ -308,6 +311,10 @@ export type ClientCommand =
 	| { type: "reload_history" }
 	/** Gracefully stop the session's omp process (if running) and respawn it in place. */
 	| { type: "restart"; expectedSessionId?: string; expectedHistoryToken?: string }
+	/** Stop the session's omp process to free memory/GPU while keeping the session parked in the sidebar. */
+	| { type: "suspend"; expectedSessionId?: string; expectedHistoryToken?: string }
+	/** Wake a suspended/dormant/exited session by spawning its omp process. */
+	| { type: "wake" }
 	| { type: "rename"; name: string }
 	/** Result: `{ messages: DisplayMessage[], hasMore: boolean }` — messages with index < `before`, newest last. */
 	| { type: "older_messages"; before: number; limit?: number }

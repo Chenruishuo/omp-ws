@@ -1064,4 +1064,85 @@ describe("WorkspaceSession", () => {
 		expect(await h.session.command({ type: "btw_cancel", recordId: holdId })).toEqual({ cancelled: true });
 		await cancelled;
 	});
+
+	test("suspend stops omp process while preserving session record, blocks while busy, allows rename without spawning, and wake restores it", async () => {
+		const spawnLog = join(tmpdir(), `omp-ws-suspend-${crypto.randomUUID()}.log`);
+		try {
+			const h = makeHarness({ env: { FAKE_SPAWN_LOG: spawnLog } });
+			const snap = await h.session.snapshot();
+			expect(snap.summary.status).toBe("idle");
+			expect((await Bun.file(spawnLog).text()).trim().split("\n")).toHaveLength(1);
+
+			// Busy /btw blocks suspend.
+			const started = h.waitForEvent(e => e.kind === "btw_record" && e.record.question === "HOLD_BTW" && e.record.status === "running");
+			await h.session.command({ type: "prompt", text: "/btw HOLD_BTW" });
+			const startedEv = await started;
+			const holdId = startedEv.kind === "btw_record" ? startedEv.record.id : "";
+			await expect(h.session.command({ type: "suspend" })).rejects.toMatchObject({ code: "session_busy" });
+			const cancelled = h.waitForEvent(e => e.kind === "btw_record" && e.record.id === holdId && e.record.status === "cancelled");
+			await h.session.command({ type: "btw_cancel", recordId: holdId });
+			await cancelled;
+
+			// Stale identity guard on suspend is rejected.
+			await expect(
+				h.session.command({ type: "suspend", expectedSessionId: "00000000-0000-0000-0000-000000000000", expectedHistoryToken: "bad" }),
+			).rejects.toMatchObject({ code: "stale_session" });
+
+			// Suspend stops omp cleanly and keeps the session record marked suspended.
+			const res = await h.session.command({
+				type: "suspend",
+				expectedSessionId: snap.summary.ompSessionId,
+				expectedHistoryToken: snap.summary.historyToken,
+			});
+			expect(res).toEqual({ suspended: true });
+			expect(h.session.summary().status).toBe("suspended");
+			expect(h.session.summary().historySynced).toBe(false);
+			expect(h.session.summary().historyToken).not.toBe(snap.summary.historyToken);
+			expect(h.session.record.suspended).toBe(true);
+
+			// Non-wake commands and passive snapshot() must NOT spawn omp while suspended.
+			expect((await h.session.snapshot()).summary.status).toBe("suspended");
+			await expect(h.session.command({ type: "model_picker" })).rejects.toMatchObject({ code: "session_suspended" });
+			await expect(h.session.command({ type: "abort" })).rejects.toMatchObject({ code: "session_suspended" });
+			await expect(h.session.command({ type: "ui_response", response: { id: "old", cancelled: true } })).rejects.toMatchObject({ code: "ui_already_answered" });
+			await expect(h.session.command({ type: "prompt", text: "hi" })).rejects.toMatchObject({ code: "session_suspended" });
+
+			// Idempotent suspend and rename on a suspended session do not spawn omp.
+			expect(await h.session.command({ type: "suspend" })).toEqual({ suspended: true });
+			await h.session.command({ type: "rename", name: "Parked Session" });
+			expect(h.session.summary().title).toBe("Parked Session");
+			expect(h.session.summary().status).toBe("suspended");
+			expect((await Bun.file(spawnLog).text()).trim().split("\n")).toHaveLength(1);
+
+			// Wake respawns omp once, clears suspended flag, rotates history token, and emits reset.
+			const resetEvent = h.waitForEvent(e => e.kind === "reset");
+			await h.session.command({ type: "wake" });
+			await resetEvent;
+			expect(h.session.summary().status).toBe("idle");
+			expect(h.session.summary().historySynced).toBeUndefined();
+			expect(h.session.summary().historyToken).not.toBe(snap.summary.historyToken);
+			expect(h.session.record.suspended).toBeUndefined();
+			expect((await Bun.file(spawnLog).text()).trim().split("\n")).toHaveLength(2);
+		} finally {
+			rmSync(spawnLog, { force: true });
+		}
+	});
+
+	test("suspend surfaces EOF errors as warning and failed wake preserves suspended state", async () => {
+		const h = makeHarness({ env: { FAKE_EOF_WARN: "unable to persist history" } });
+		await h.session.snapshot();
+		const warnNotice = h.waitForEvent(e => e.kind === "notice" && e.level === "warning");
+		const res = await h.session.command({ type: "suspend" });
+		expect(res).toMatchObject({ suspended: true, warning: expect.stringContaining("unable to persist history") });
+		await warnNotice;
+		expect(h.session.summary().status).toBe("suspended");
+
+		// Failed wake keeps session suspended (so reconnect/subscribe never auto-spawns).
+		const failing = makeHarness({ env: { FAKE_PARTIAL_STARTUP_FAIL: "1" } });
+		await failing.session.command({ type: "suspend" });
+		expect(failing.session.summary().status).toBe("suspended");
+		await expect(failing.session.command({ type: "wake" })).rejects.toMatchObject({ code: "spawn_failed" });
+		expect(failing.session.summary().status).toBe("suspended");
+		expect(failing.session.record.suspended).toBe(true);
+	});
 });

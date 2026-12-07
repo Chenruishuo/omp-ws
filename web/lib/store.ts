@@ -294,7 +294,7 @@ export class App {
 		const { promise, resolve, reject } = Promise.withResolvers<unknown>();
 		this.ws.send(frame);
 		// Native session_before_tree and session_start hooks can legitimately wait for a human indefinitely.
-		const timer = cmd.type === "resend_message" || cmd.type === "restart" ? undefined : window.setTimeout(() => {
+		const timer = cmd.type === "resend_message" || cmd.type === "restart" || cmd.type === "suspend" || cmd.type === "wake" ? undefined : window.setTimeout(() => {
 			delete this.pending[reqId];
 			reject(new Error(`command ${cmd.type} timed out`));
 		}, 600_000);
@@ -327,6 +327,14 @@ export class App {
 
 	async restartSession(sessionId: string, guard?: { expectedSessionId?: string; expectedHistoryToken?: string }): Promise<void> {
 		await this.cmd({ type: "restart", ...(guard?.expectedSessionId ? { expectedSessionId: guard.expectedSessionId } : {}), ...(guard?.expectedHistoryToken ? { expectedHistoryToken: guard.expectedHistoryToken } : {}) }, sessionId);
+	}
+
+	async suspendSession(sessionId: string, guard?: { expectedSessionId?: string; expectedHistoryToken?: string }): Promise<void> {
+		await this.cmd({ type: "suspend", ...(guard?.expectedSessionId ? { expectedSessionId: guard.expectedSessionId } : {}), ...(guard?.expectedHistoryToken ? { expectedHistoryToken: guard.expectedHistoryToken } : {}) }, sessionId);
+	}
+
+	async wakeSession(sessionId: string): Promise<void> {
+		await this.cmd({ type: "wake" }, sessionId);
 	}
 
 	private subscribeTranscript(sessionId: string): void {
@@ -447,7 +455,15 @@ export class App {
 				}
 				break;
 			case "summary":
-				if (snap) snap.summary = this.mergeSummary(snap.summary, event.summary);
+				if (snap) {
+					snap.summary = this.mergeSummary(snap.summary, event.summary);
+					if (event.summary.status === "suspended") {
+						snap.streaming = null;
+						snap.runningTools = [];
+						snap.pendingUi = [];
+						snap.subagents = [];
+					}
+				}
 				break;
 			case "history":
 				this.historyNotice = event;

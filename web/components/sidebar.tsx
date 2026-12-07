@@ -8,6 +8,7 @@ import { relAge } from "../lib/time.ts";
 
 const STATUS_LABEL: Record<SessionStatus, string> = {
 	dormant: "dormant",
+	suspended: "closed (process stopped)",
 	starting: "starting",
 	idle: "idle",
 	running: "running",
@@ -30,9 +31,12 @@ function SessionRow({ summary, active }: { summary: SessionSummary; active: bool
 		if (name && name !== summary.title) app.run({ type: "rename", name }, summary.id);
 	};
 
+	const busy = summary.status === "running" || summary.status === "waiting" || summary.status === "starting";
+	const canSleep = summary.status !== "suspended";
+
 	return (
 		<div
-			class={`session-row ${active ? "active" : ""}`}
+			class={`session-row ${active ? "active" : ""} ${summary.status === "suspended" ? "suspended" : ""}`}
 			onClick={() => app.selectSession(summary.id)}
 			onDblClick={() => {
 				setDraft(summary.title);
@@ -81,23 +85,41 @@ function SessionRow({ summary, active }: { summary: SessionSummary; active: bool
 							);
 						}}
 					>
-						close
+						remove
 					</button>
 					<button class="btn-ghost" onClick={() => setConfirming(false)}>
 						keep
 					</button>
 				</span>
 			) : (
-				<button
-					class="session-x"
-					title="Close session"
-					onClick={e => {
-						e.stopPropagation();
-						setConfirming(true);
-					}}
-				>
-					×
-				</button>
+				<span class="session-actions" onClick={e => e.stopPropagation()}>
+					{canSleep && (
+						<button
+							type="button"
+							class="session-sleep"
+							disabled={busy}
+							title={busy ? "Stop the session before closing its process" : "Close process (free memory/GPU, keep in sidebar)"}
+							aria-label="Close session process"
+							onClick={() => {
+								void app.suspendSession(summary.id).catch(err => app.toast("error", err instanceof Error ? err.message : String(err)));
+							}}
+						>
+							<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+								<path d="M8 2.2v5.2" />
+								<path d="M4.6 4.4a5.3 5.3 0 1 0 6.8 0" />
+							</svg>
+						</button>
+					)}
+					<button
+						type="button"
+						class="session-x"
+						title="Remove session from sidebar (transcript stays on disk)"
+						aria-label="Remove session from sidebar"
+						onClick={() => setConfirming(true)}
+					>
+						×
+					</button>
+				</span>
 			)}
 		</div>
 	);

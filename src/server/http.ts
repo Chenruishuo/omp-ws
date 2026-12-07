@@ -118,7 +118,7 @@ export function startHttpServer(options: HttpServerOptions): HttpServer {
 		});
 		ws.data.subs.set(sessionId, unsub);
 		const summary = handle.summary();
-		if (["idle", "waiting", "running"].includes(summary.status) || (wasSubscribed && summary.status === "error")) { publish(); return; }
+		if (["idle", "waiting", "running", "suspended"].includes(summary.status) || (wasSubscribed && summary.status === "error")) { publish(); return; }
 		if (summary.pendingUi > 0) publish(); // attaching to a blocked session_start hook
 		void handle.ensureStarted().then(() => {
 			if (!publishedFinal) publish();

@@ -39,7 +39,7 @@ const HELP_TEXT = [
 	"/link ABC123",
 ].join("\n");
 
-const LINKED_HELP = "Commands: /link <code>, /unlink, /status, /abort, /restart, /sessions. Anything else is sent to the session as a prompt.";
+const LINKED_HELP = "Commands: /link <code>, /unlink, /status, /abort, /restart, /sleep, /wake, /sessions. Anything else is sent to the session as a prompt.";
 
 /** One linked chat: session subscription, turn tracking, throttled card updates. */
 class ChatStream {
@@ -97,7 +97,7 @@ class ChatStream {
 		if (this.closed) return;
 		const update = this.tracker.handle(event);
 		if (update.turnStarted) this.turnCard = { id: null };
-		if (event.kind === "reset") {
+		if (event.kind === "reset" || (event.kind === "summary" && event.summary.status === "suspended")) {
 			if (update.changed || this.dirty) this.flushNow();
 			if (this.timer !== null) {
 				this.clock.clearTimeout(this.timer);
@@ -356,6 +356,35 @@ export class FeishuBridge {
 			try {
 				await session.command({ type: "restart" }, origin);
 				await this.sendTextSafe(msg.chatId, "Session restarted.");
+			} catch (err) {
+				await this.sendTextSafe(msg.chatId, `⚠ ${errorMessage(err)}`);
+			}
+			return;
+		}
+		const sleepMatch = /^\/(?:sleep|suspend)(?:\s+([\s\S]*))?$/i.exec(trimmed);
+		if (sleepMatch) {
+			if (sleepMatch[1]?.trim() || imageKeys.length > 0) {
+				await this.sendTextSafe(msg.chatId, "Use /sleep without arguments or attachments.");
+				return;
+			}
+			try {
+				const res = await session.command({ type: "suspend" }, origin);
+				const warning = isRecord(res) && typeof res.warning === "string" ? res.warning : undefined;
+				await this.sendTextSafe(msg.chatId, warning ? `⚠ ${warning}` : "Session closed (process stopped; kept in sidebar).");
+			} catch (err) {
+				await this.sendTextSafe(msg.chatId, `⚠ ${errorMessage(err)}`);
+			}
+			return;
+		}
+		const wakeMatch = /^\/wake(?:\s+([\s\S]*))?$/i.exec(trimmed);
+		if (wakeMatch) {
+			if (wakeMatch[1]?.trim() || imageKeys.length > 0) {
+				await this.sendTextSafe(msg.chatId, "Use /wake without arguments or attachments.");
+				return;
+			}
+			try {
+				await session.command({ type: "wake" }, origin);
+				await this.sendTextSafe(msg.chatId, "Session woken.");
 			} catch (err) {
 				await this.sendTextSafe(msg.chatId, `⚠ ${errorMessage(err)}`);
 			}

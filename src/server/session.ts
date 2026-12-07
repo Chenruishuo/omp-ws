@@ -55,6 +55,8 @@ export interface SessionRecord {
 	name?: string;
 	/** Preserve requested launch overrides across restarts until the first successful spawn. */
 	launchPending?: true;
+	/** Explicitly closed by the user; stays parked without spawning omp until woken or messaged. */
+	suspended?: true;
 	createdAt: number;
 	lastActivityAt: number;
 	lastAssistantAt?: number;
@@ -69,6 +71,8 @@ export interface SessionHostHooks {
 	resolveWorkspaceCommand: (name: string) => WorkspaceCommandHandler | undefined;
 	/** Record and/or summary changed: hub persists state.json and broadcasts. */
 	notifyChanged: () => void;
+	/** Optional atomic state.json flush for durability-sensitive state transitions (e.g. suspend). */
+	flushPersist?: () => Promise<void>;
 	/** Extra environment for the omp child (merged over process.env; test seam). */
 	env?: Record<string, string>;
 	log: LogFn;
@@ -113,7 +117,7 @@ type EditCommand = Extract<ClientCommand, { type: "edit_message" | "resend_messa
 const COMMANDS = {
 	prompt: true, abort: true, abort_and_restore_queue: true, remove_queued: true, promote_queued: true,
 	ui_response: true, set_model: true, set_thinking: true, model_picker: true, compact: true,
-	edit_message: true, resend_message: true, reload_history: true, restart: true, rename: true, older_messages: true,
+	edit_message: true, resend_message: true, reload_history: true, restart: true, suspend: true, wake: true, rename: true, older_messages: true,
 	steer_subagent: true, cancel_subagent: true, subagent_messages: true, btw: true, btw_cancel: true,
 } satisfies Record<ClientCommand["type"], true>;
 
@@ -126,7 +130,7 @@ export class WorkspaceSession implements SessionHandle {
 	private readonly listeners = new Set<(event: SessionEvent) => void>();
 
 	private client: OmpRpcClient | null = null;
-	private phase: "dormant" | "starting" | "ready" | "exited" | "error" = "dormant";
+	private phase: "dormant" | "suspended" | "starting" | "ready" | "exited" | "error" = "dormant";
 	private startPromise: Promise<void> | null = null;
 	private closingClient: Promise<void> | null = null;
 	private restartGate: Promise<void> | null = null;
@@ -136,6 +140,7 @@ export class WorkspaceSession implements SessionHandle {
 	private lastError: string | undefined;
 
 	private historyToken = crypto.randomUUID();
+	private historySynced = false;
 	private historyLoad = 0;
 	private smallNativeHistory = false;
 	private localHistoryCheck: Promise<void> | undefined;
@@ -164,6 +169,7 @@ export class WorkspaceSession implements SessionHandle {
 	constructor(record: SessionRecord, fresh: boolean, hooks: SessionHostHooks) {
 		this.id = record.id;
 		this.record = record;
+		this.phase = record.suspended ? "suspended" : "dormant";
 		this.fresh = fresh;
 		this.hooks = hooks;
 		this.canvas = hooks.canvas.register({
@@ -196,6 +202,7 @@ export class WorkspaceSession implements SessionHandle {
 			pendingUi: this.pendingUi.size,
 			queued: (queuedMessages?.steering.length ?? 0) + (queuedMessages?.followUp.length ?? 0),
 		};
+		if (!this.historySynced) summary.historySynced = false;
 		if (this.record.identityUnconfirmed) summary.historyRecovery = "resume";
 		else if (this.record.historyPending) summary.historyRecovery = "reload";
 		if (this.record.preset !== undefined) summary.preset = this.record.preset;
@@ -216,6 +223,8 @@ export class WorkspaceSession implements SessionHandle {
 	}
 
 	async snapshot(): Promise<SessionSnapshot> {
+		while (this.restartGate) await this.restartGate;
+		if (this.phase === "suspended") return this.currentSnapshot();
 		await this.ensureStarted();
 		return this.currentSnapshot();
 	}
@@ -246,7 +255,7 @@ export class WorkspaceSession implements SessionHandle {
 		try {
 			if (!Object.hasOwn(COMMANDS, cmd.type)) throw new WorkspaceError(`Unknown command: ${cmd.type}`, "unknown_command");
 			if (this.changingHistory && cmd.type !== "ui_response") throw new WorkspaceError("Conversation history is changing", "session_busy");
-			if (this.extensionCommandId && (cmd.type === "resend_message" || cmd.type === "reload_history" || cmd.type === "restart" || cmd.type === "btw")) {
+			if (this.extensionCommandId && (cmd.type === "resend_message" || cmd.type === "reload_history" || cmd.type === "restart" || cmd.type === "suspend" || cmd.type === "wake" || cmd.type === "btw")) {
 				throw new WorkspaceError("A native extension command is still changing or checking the conversation", "session_busy");
 			}
 			if ((cmd.type === "edit_message" || cmd.type === "resend_message") &&
@@ -255,14 +264,40 @@ export class WorkspaceSession implements SessionHandle {
 				const guarded = cmd.expectedSessionId !== undefined || cmd.expectedHistoryToken !== undefined;
 				return await this.restart(guarded ? { expectedSessionId: cmd.expectedSessionId, expectedHistoryToken: cmd.expectedHistoryToken, requireGuard: false } : undefined);
 			}
+			if (cmd.type === "suspend") {
+				const guarded = cmd.expectedSessionId !== undefined || cmd.expectedHistoryToken !== undefined;
+				return await this.suspend(guarded ? { expectedSessionId: cmd.expectedSessionId, expectedHistoryToken: cmd.expectedHistoryToken, requireGuard: false } : undefined);
+			}
+			if (cmd.type === "wake") {
+				await this.ensureStarted();
+				return { sessionId: this.record.ompSessionId };
+			}
+			if (cmd.type === "rename" && this.phase === "suspended" && !this.client) {
+				this.record.name = cmd.name;
+				this.hooks.notifyChanged();
+				return {};
+			}
 			if (this.record.identityUnconfirmed && cmd.type !== "reload_history" && cmd.type !== "ui_response" && cmd.type !== "abort") {
 				throw new WorkspaceError("Reload history to identify the current native session before continuing.", "stale_session");
 			}
 			const isBareRestartPrompt = cmd.type === "prompt" && /^\/restart$/i.test(cmd.text.trim()) && !cmd.images?.length;
+			const isBareSuspendPrompt = cmd.type === "prompt" && /^\/(?:sleep|suspend)$/i.test(cmd.text.trim()) && !cmd.images?.length;
+			const isBareWakePrompt = cmd.type === "prompt" && /^\/wake$/i.test(cmd.text.trim()) && !cmd.images?.length;
 			if (cmd.type === "prompt") {
 				if (isBareRestartPrompt) {
 					const guarded = origin !== undefined || cmd.expectedSessionId !== undefined || cmd.expectedHistoryToken !== undefined;
 					return await this.restart(guarded ? { expectedSessionId: cmd.expectedSessionId, expectedHistoryToken: cmd.expectedHistoryToken, requireGuard: origin !== undefined } : undefined);
+				}
+				if (isBareSuspendPrompt) {
+					const guarded = origin !== undefined || cmd.expectedSessionId !== undefined || cmd.expectedHistoryToken !== undefined;
+					return await this.suspend(guarded ? { expectedSessionId: cmd.expectedSessionId, expectedHistoryToken: cmd.expectedHistoryToken, requireGuard: origin !== undefined } : undefined);
+				}
+				if (isBareWakePrompt) {
+					if (origin !== undefined || cmd.expectedSessionId !== undefined || cmd.expectedHistoryToken !== undefined) {
+						this.assertPromptSession(cmd, origin !== undefined);
+					}
+					await this.ensureStarted();
+					return { sessionId: this.record.ompSessionId };
 				}
 				this.assertPromptSession(cmd, origin !== undefined);
 				if (cmd.expectedSessionId === undefined) {
@@ -278,7 +313,13 @@ export class WorkspaceSession implements SessionHandle {
 			}
 			if (cmd.type === "older_messages") return this.olderMessages(cmd.before, cmd.limit);
 			// session_start hooks may be waiting for this reply before negotiation can finish.
-			if (cmd.type === "ui_response" && this.client && !this.closed) return await this.runCommand(cmd);
+			if (cmd.type === "ui_response") {
+				if (this.client && !this.closed && !this.client.exited) return await this.runCommand(cmd);
+				throw new WorkspaceError("Dialog is no longer active.", "ui_already_answered");
+			}
+			while (this.restartGate) await this.restartGate;
+			if (this.closed) throw new WorkspaceError("Session is closed", "session_closed");
+			if (this.phase === "suspended") throw new WorkspaceError("Session is closed. Wake it first.", "session_suspended");
 			await this.ensureStarted();
 			if (this.changingHistory) throw new WorkspaceError("Conversation history is changing", "session_busy");
 			if (cmd.type === "edit_message" || cmd.type === "resend_message") return await this.runEdit(cmd);
@@ -392,6 +433,7 @@ export class WorkspaceSession implements SessionHandle {
 		while (this.closingClient) await this.closingClient;
 		if (this.closed) throw new WorkspaceError("Session is closed", "session_closed");
 		const wasError = this.phase === "error";
+		const wasSuspended = this.phase === "suspended" || this.record.suspended === true;
 		this.phase = "starting";
 		this.lastError = undefined;
 		this.hooks.notifyChanged();
@@ -452,25 +494,31 @@ export class WorkspaceSession implements SessionHandle {
 					return null;
 				}),
 			]);
-			const loaded = await this.loadHistory();
+			const loaded = await this.loadHistory(undefined, wasSuspended);
 			if (this.closed) throw new WorkspaceError("Session is closed", "session_closed");
 			if (this.client !== client || client.exited) throw new RpcError("omp exited during startup", "process_exited");
 			if (!loaded && this.record.historyPending) {
-				if (!await this.loadHistory() || this.client !== client || client.exited) {
+				if (!await this.loadHistory(undefined, wasSuspended) || this.client !== client || client.exited) {
 					throw new RpcError("omp exited during startup", "process_exited");
 				}
 			}
 			this.phase = "ready";
 			this.fresh = false;
 			delete this.record.launchPending;
+			delete this.record.suspended;
 			this.hooks.notifyChanged();
-			if (wasError) this.emitEvent({ kind: "history" });
+			if (wasError && !wasSuspended) this.emitEvent({ kind: "history" });
 		} catch (err) {
 			const msg = errorMessage(err);
 			if (this.client === client) this.client = null;
 			void this.closeClient(client);
 			if (this.closed) throw new WorkspaceError("Session is closed", "session_closed");
-			this.phase = "error";
+			if (wasSuspended) {
+				this.phase = "suspended";
+				this.record.suspended = true;
+			} else {
+				this.phase = "error";
+			}
 			this.resetRuntimeState();
 			this.lastError = msg;
 			this.hooks.notifyChanged();
@@ -560,11 +608,11 @@ export class WorkspaceSession implements SessionHandle {
 		return current();
 	}
 
-	private installHistory(rows: DisplayMessage[]): void {
+	private installHistory(rows: DisplayMessage[], synced = true): void {
 		this.openedEdits.clear();
 		this.lastEditLeaf = undefined;
 		this.transcript = rows;
-		this.firstUserText = undefined;
+		this.historySynced = synced;
 		for (const entry of this.transcript) {
 			const m = entry.message;
 			if (m.role === "user" && (m.attribution === undefined || m.attribution === "user")) {
@@ -854,7 +902,7 @@ export class WorkspaceSession implements SessionHandle {
 		this.historyToken = crypto.randomUUID();
 		this.record.historyPending = true;
 		this.state = null;
-		this.installHistory([]);
+		this.installHistory([], false);
 		this.subagents = [];
 		this.btw = [];
 		this.emitEvent({ kind: "reset" });
@@ -945,6 +993,8 @@ export class WorkspaceSession implements SessionHandle {
 		switch (this.phase) {
 			case "dormant":
 				return "dormant";
+			case "suspended":
+				return "suspended";
 			case "starting":
 				return "starting";
 			case "error":
@@ -1007,7 +1057,7 @@ export class WorkspaceSession implements SessionHandle {
 		const trimmed = text.trimStart();
 		const token = /^\/(\S+)/.exec(trimmed)?.[1];
 		if (!token) return undefined;
-		if (editing && (token === "clear" || token === "queue" || token.toLowerCase() === "restart" || this.hooks.resolveWorkspaceCommand(token))) {
+		if (editing && (token === "clear" || token === "queue" || /^(?:restart|sleep|suspend|wake)$/i.test(token) || this.hooks.resolveWorkspaceCommand(token))) {
 			throw new WorkspaceError("Workspace commands cannot be sent as an edited message.", "unsupported_command");
 		}
 		const base = token.split(":", 1)[0]!;
@@ -1044,6 +1094,144 @@ export class WorkspaceSession implements SessionHandle {
 	private assertRestartIdle(state?: SlimState | null): void {
 		this.assertIdle("Wait for the session to finish or stop it before restarting.", state);
 		if (this.hasRunningBtw()) throw new WorkspaceError("Stop the active /btw side question before restarting.", "session_busy");
+	}
+
+	private assertSuspendIdle(state?: SlimState | null): void {
+		this.assertIdle("Wait for the session to finish or stop it before closing the process.", state);
+		if (this.hasRunningBtw()) throw new WorkspaceError("Stop the active /btw side question before closing the process.", "session_busy");
+	}
+
+	private async suspend(guard?: { expectedSessionId?: string; expectedHistoryToken?: string; requireGuard: boolean }): Promise<{ suspended: true; warning?: string }> {
+		if (this.closed) throw new WorkspaceError("Session is closed", "session_closed");
+		if (guard) this.assertPromptSession({ type: "prompt", text: "/sleep", expectedSessionId: guard.expectedSessionId, expectedHistoryToken: guard.expectedHistoryToken }, guard.requireGuard);
+		if (this.phase === "suspended" && !this.client && !this.startPromise && !this.restartGate && !this.changingHistory) {
+			return { suspended: true };
+		}
+		if (this.changingHistory || this.startPromise || this.restartGate || this.phase === "starting") {
+			throw new WorkspaceError("Session is busy or starting.", "session_busy");
+		}
+		if (this.client && !this.client.exited) this.assertSuspendIdle();
+		this.changingHistory = true;
+		const { promise: gate, resolve: releaseGate } = Promise.withResolvers<void>();
+		this.restartGate = gate;
+		const clearGate = () => {
+			if (this.restartGate === gate) {
+				this.restartGate = null;
+				releaseGate();
+			}
+		};
+		try {
+			while (this.localHistoryCheck) await this.localHistoryCheck;
+			if (this.closed) throw new WorkspaceError("Session is closed", "session_closed");
+			if (guard) this.assertPromptSession({ type: "prompt", text: "/sleep", expectedSessionId: guard.expectedSessionId, expectedHistoryToken: guard.expectedHistoryToken }, guard.requireGuard);
+			const preflightClient = this.client && !this.client.exited ? this.client : null;
+			let latestState: (SlimState & { sessionId: string }) | undefined;
+			let identityChanged = false;
+			if (preflightClient) {
+				this.assertSuspendIdle();
+				try {
+					latestState = await this.readNativeState(preflightClient);
+				} catch (err) {
+					if (this.closed) throw new WorkspaceError("Session is closed", "session_closed");
+					if (preflightClient === this.client && !preflightClient.exited) throw err;
+				}
+				if (latestState) {
+					if (this.closed) throw new WorkspaceError("Session is closed", "session_closed");
+					this.assertSuspendIdle(latestState);
+					if (this.nativeIdentityChanged(latestState.sessionId, latestState.sessionFile)) {
+						if (guard) {
+							this.applyState(latestState, { emit: true, allowReload: true });
+							this.assertPromptSession({ type: "prompt", text: "/sleep", expectedSessionId: guard.expectedSessionId, expectedHistoryToken: guard.expectedHistoryToken }, guard.requireGuard);
+						} else {
+							identityChanged = true;
+							this.smallNativeHistory = false;
+							this.record.ompSessionId = latestState.sessionId;
+						}
+					}
+				}
+			}
+			const oldClient = preflightClient && this.client === preflightClient && !preflightClient.exited ? preflightClient : null;
+			if (oldClient) this.client = null;
+			clearTimeout(this.stateTimer);
+			this.stateTimer = undefined;
+			this.resetRuntimeState();
+			let warning: string | undefined;
+			if (oldClient) {
+				const shutdownErrors: string[] = [];
+				const offFrame = oldClient.onFrame(frame => {
+					if (frame.type === "error" || (frame.type === "notice" && frame.level === "error")) {
+						const msg = typeof frame.message === "string" ? frame.message : typeof frame.error === "string" ? frame.error : "";
+						shutdownErrors.push(msg || JSON.stringify(frame));
+					} else if (frame.type === "response" && frame.success === false) {
+						const msg = typeof frame.error === "string" ? frame.error : "";
+						shutdownErrors.push(msg || JSON.stringify(frame));
+					}
+				});
+				let exitInfo: RpcExitInfo | null;
+				try {
+					exitInfo = await this.closeClient(oldClient);
+				} finally {
+					offFrame();
+				}
+				if (this.closed) throw new WorkspaceError("Session is closed", "session_closed");
+				if (exitInfo?.forced || (exitInfo !== null && exitInfo.code !== 0) || shutdownErrors.length > 0) {
+					const reason = shutdownErrors.length > 0
+						? shutdownErrors.join("; ")
+						: exitInfo?.forced
+							? "omp did not exit cleanly and was terminated"
+							: `omp exited with code ${exitInfo?.code ?? "?"}`;
+					const tail = exitInfo?.stderrTail ? `\n${exitInfo.stderrTail}` : "";
+					warning = `Process stopped with errors (${reason})${tail}`;
+				}
+			}
+			if (this.closed) throw new WorkspaceError("Session is closed", "session_closed");
+			this.phase = "suspended";
+			this.record.suspended = true;
+			this.lastError = undefined;
+			this.subagents = [];
+			this.openedEdits.clear();
+			this.lastEditLeaf = undefined;
+			this.historySynced = false;
+			this.historyToken = crypto.randomUUID();
+			if (identityChanged) {
+				this.transcript = [];
+				this.firstUserText = undefined;
+				this.state = null;
+				this.btw = [];
+			} else if (latestState) {
+				this.state = {
+					...latestState,
+					isStreaming: false,
+					isCompacting: false,
+					isSettled: true,
+					hasPendingAsyncWork: false,
+					queuedMessages: { steering: [], followUp: [] },
+				};
+			} else if (this.state) {
+				this.state = {
+					...this.state,
+					isStreaming: false,
+					isCompacting: false,
+					isSettled: true,
+					hasPendingAsyncWork: false,
+					queuedMessages: { steering: [], followUp: [] },
+				};
+			}
+			this.hooks.notifyChanged();
+			await this.hooks.flushPersist?.();
+			if (this.closed) throw new WorkspaceError("Session is closed", "session_closed");
+			if (identityChanged) this.emitEvent({ kind: "reset" });
+			else this.emitEvent({ kind: "summary", summary: this.summary() });
+			if (warning) {
+				this.emitEvent({ kind: "notice", level: "warning", message: warning });
+			} else if (oldClient) {
+				this.emitEvent({ kind: "notice", level: "info", message: "Session closed (process stopped; kept in sidebar)." });
+			}
+			return warning ? { suspended: true, warning } : { suspended: true };
+		} finally {
+			clearGate();
+			this.changingHistory = false;
+		}
 	}
 	private async restart(guard?: { expectedSessionId?: string; expectedHistoryToken?: string; requireGuard: boolean }): Promise<{ sessionId: string }> {
 		if (this.closed) throw new WorkspaceError("Session is closed", "session_closed");
@@ -1291,7 +1479,7 @@ export class WorkspaceSession implements SessionHandle {
 		}
 	}
 
-	private async runCommand(cmd: Exclude<ClientCommand, EditCommand | { type: "restart" }>, origin?: CommandOrigin): Promise<unknown> {
+	private async runCommand(cmd: Exclude<ClientCommand, EditCommand | { type: "restart" | "suspend" | "wake" }>, origin?: CommandOrigin): Promise<unknown> {
 		const client = this.requireClient();
 		switch (cmd.type) {
 			case "reload_history": {

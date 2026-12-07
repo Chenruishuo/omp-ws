@@ -108,14 +108,14 @@ function Transcript({ snapshot, edit, atSource }: { snapshot: SessionSnapshot; e
 		if (!row) return view;
 		const active = edit && atSource && edit.matches(row);
 		return <div class="editable-message" key={item.key} data-message-index={row.index}>
-			{active ? <MessageEditor edit={edit} atSource pending={pending} onClose={() => {
+			{active ? <MessageEditor edit={edit} atSource pending={pending || snapshot.summary.status === "suspended"} onClose={() => {
 				edit.close();
 				focusAfterCancel.current = scrollRef.current?.querySelector<HTMLButtonElement>(`[data-message-index="${row.index}"] .message-edit-trigger`) ?? null;
 			}} /> : view}
-			<button type="button" class="btn-ghost message-edit-trigger" hidden={!!active} disabled={!!edit || !history} aria-label="Edit message"
+			<button type="button" class="btn-ghost message-edit-trigger" hidden={!!active} disabled={!!edit || !history || snapshot.summary.status === "suspended"} aria-label="Edit message"
 				onClick={() => history && app.openMessageEdit(history, row)}>Edit</button>
 		</div>;
-	}), [recorded, cwd, history, edit, atSource, edit?.phase, edit?.message, edit?.waitReason, pending]);
+	}), [recorded, cwd, history, edit, atSource, edit?.phase, edit?.message, edit?.waitReason, pending, snapshot.summary.status]);
 
 	// A reused fragment skips diffing all its descendants on text deltas. Tool partials
 	// can target *any* loaded call; replace only those groups, keeping their original keys.
@@ -252,11 +252,11 @@ export function Chat() {
 							{Math.round(context.percent)}%
 						</span>
 					)}
-					<button class="model-chip" title="Change model" onClick={() => app.setModal({ kind: "model", query: "" })}>
+					<button class="model-chip" title="Change model" disabled={status === "suspended"} onClick={() => app.setModal({ kind: "model", query: "" })}>
 						{model ? `${model.provider}/${model.id}` : "model?"}
 					</button>
 					{st?.thinkingLevels && st.thinkingLevels.length > 0 && (
-						<select class="thinking-select" title="Thinking level" value={thinking} onInput={e => app.run({ type: "set_thinking", level: (e.target as HTMLSelectElement).value })}>
+						<select class="thinking-select" title="Thinking level" value={thinking} disabled={status === "suspended"} onInput={e => app.run({ type: "set_thinking", level: (e.target as HTMLSelectElement).value })}>
 							{[...new Set([thinking, ...st.thinkingLevels])].filter(Boolean).map(level => (
 								<option key={level} value={level}>
 									{level}
@@ -267,13 +267,35 @@ export function Chat() {
 					<button
 						class={`btn-ghost ${(snapshot.btw ?? []).some(r => (r.followUps?.length ? r.followUps[r.followUps.length - 1]!.status : r.status) === "running") ? "btw-btn-active" : ""}`}
 						title="Side questions (/btw) — ask without interrupting this turn"
+						disabled={status === "suspended"}
 						onClick={() => app.setModal({ kind: "btw" })}
 					>
 						btw{(snapshot.btw?.length ?? 0) > 0 ? ` (${snapshot.btw!.length})` : ""}
 					</button>
-					<button class="btn-ghost" title="Compact the conversation" onClick={() => history && app.historyOf(snapshot) === history && app.run({ type: "compact" }, history.workspaceId)} disabled={!history || st?.isCompacting}>
+					<button class="btn-ghost" title="Compact the conversation" onClick={() => history && app.historyOf(snapshot) === history && app.run({ type: "compact" }, history.workspaceId)} disabled={!history || status === "suspended" || st?.isCompacting}>
 						{st?.isCompacting ? "compacting…" : "compact"}
 					</button>
+					{status === "suspended" ? (
+						<button
+							class="btn-ghost wake-btn"
+							title="Wake session (start omp process)"
+							onClick={() => void app.wakeSession(snapshot.summary.id).catch(err => app.toast("error", err instanceof Error ? err.message : String(err)))}
+						>
+							wake
+						</button>
+					) : status !== "dormant" && (
+						<button
+							class="btn-ghost sleep-btn"
+							title="Close process to free memory/GPU while keeping this session in the sidebar (/sleep)"
+							disabled={status === "running" || status === "waiting" || status === "starting" || (snapshot.btw ?? []).some(r => (r.followUps?.length ? r.followUps[r.followUps.length - 1]!.status : r.status) === "running")}
+							onClick={() => {
+								const guard = history ? { expectedSessionId: history.sessionId, expectedHistoryToken: history.token } : undefined;
+								void app.suspendSession(snapshot.summary.id, guard).catch(err => app.toast("error", err instanceof Error ? err.message : String(err)));
+							}}
+						>
+							sleep
+						</button>
+					)}
 					{snapshot.subagents.length > 0 && (
 						<button class="btn-ghost" onClick={() => app.setModal({ kind: "agents" })}>
 							agents ({snapshot.subagents.length})
@@ -283,13 +305,31 @@ export function Chat() {
 			</header>
 			<Transcript snapshot={snapshot} edit={edit} atSource={inlineEdit} />
 			{editPanel}
+			{status === "suspended" && (
+				<div class="suspended-banner">
+					<div class="suspended-banner-text">
+						<span class="dot st-suspended" />
+						<span>
+							Session closed — omp process stopped to free memory/GPU.
+							{snapshot.messages.length === 0 && !snapshot.state ? " Wake to load history." : " Kept in sidebar."}
+						</span>
+					</div>
+					<button
+						type="button"
+						class="btn-primary suspended-wake-btn"
+						onClick={() => void app.wakeSession(snapshot.summary.id).catch(err => app.toast("error", err instanceof Error ? err.message : String(err)))}
+					>
+						Wake session
+					</button>
+				</div>
+			)}
 			{st?.todoPhases && st.todoPhases.length > 0 && <TodoPanel phases={st.todoPhases} />}
 			<PendingUi requests={snapshot.pendingUi} />
 			<Composer key={snapshot.summary.id} snapshot={snapshot} />
-			{modal?.kind === "model" && <ModelPicker sessionId={snapshot.summary.id} initialQuery={modal.query} onClose={closeModal} />}
-			{(modal?.kind === "preset" || modal?.kind === "effort") && <QuickPick choice={modal} snapshot={snapshot} onClose={closeModal} />}
-			{modal?.kind === "agents" && <SubagentsDrawer snapshot={snapshot} selectedId={modal.selected} />}
-			{modal?.kind === "btw" && <BtwDrawer snapshot={snapshot} selectedId={modal.selected} />}
+			{status !== "suspended" && modal?.kind === "model" && <ModelPicker sessionId={snapshot.summary.id} initialQuery={modal.query} onClose={closeModal} />}
+			{status !== "suspended" && (modal?.kind === "preset" || modal?.kind === "effort") && <QuickPick choice={modal} snapshot={snapshot} onClose={closeModal} />}
+			{status !== "suspended" && modal?.kind === "agents" && <SubagentsDrawer snapshot={snapshot} selectedId={modal.selected} />}
+			{status !== "suspended" && modal?.kind === "btw" && <BtwDrawer snapshot={snapshot} selectedId={modal.selected} />}
 		</div>
 	);
 }

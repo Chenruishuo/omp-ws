@@ -479,4 +479,34 @@ describe("http server", () => {
 		const res4 = await fetch(`${s.base}/api/fs/dirs?path=${encodeURIComponent(join(root, "missing", "child"))}`);
 		expect(res4.status).toBe(404);
 	});
+
+	test("subscribing to a suspended session returns a suspended snapshot without spawning omp, and wake starts it", async () => {
+		const s = await makeStack();
+		const cwd = tempDir("omp-ws-susp-ws-");
+		const created = await s.hub.create({ cwd, name: "Parked" });
+		await created.command({ type: "suspend" });
+		expect(created.summary().status).toBe("suspended");
+
+		const ws = openWs(`ws://127.0.0.1:${s.port}/ws`, { origin: `http://127.0.0.1:${s.port}` });
+		await ws.opened;
+		await ws.waitForFrame(f => f.t === "hello");
+		await ws.waitForFrame(f => f.t === "sessions");
+
+		ws.ws.send(JSON.stringify({ t: "subscribe", sessionId: created.id }));
+		const snap = await ws.waitForFrame(f => f.t === "snapshot");
+		if (snap.t !== "snapshot") throw new Error("unreachable");
+		expect(snap.snapshot.summary.status).toBe("suspended");
+		// Confirm no background spawn happens after subscribe.
+		await Bun.sleep(100);
+		expect(created.summary().status).toBe("suspended");
+
+		// Explicit wake starts the session and emits reset for the subscribed tab.
+		const beforeWake = ws.frames.length;
+		ws.ws.send(JSON.stringify({ t: "cmd", reqId: "w1", sessionId: created.id, cmd: { type: "wake" } }));
+		const res = await ws.waitForFrame(f => f.t === "cmd_result" && f.reqId === "w1");
+		expect(res).toMatchObject({ t: "cmd_result", reqId: "w1", ok: true });
+		await ws.waitForFrame(f => ws.frames.indexOf(f, beforeWake) >= beforeWake && f.t === "event" && f.event.kind === "reset");
+		expect(created.summary().status).toBe("idle");
+		ws.ws.close();
+	});
 });

@@ -325,4 +325,29 @@ describe("feishu bridge messages", () => {
 		expect(s.transport.stopped).toBe(true);
 		expect(s.session.subscriberCount).toBe(0);
 	});
+
+	test("/sleep and /wake suspend, surface warnings, retire turn card, and wake the linked session", async () => {
+		const s = await setup();
+		await linkChat(s, "oc_1");
+		await s.transport.text("oc_1", "/sleep");
+		expect(s.session.commands.map(c => c.cmd)).toContainEqual({ type: "suspend" });
+		expect(s.transport.lastText()).toContain("Session closed");
+
+		// Suspending retires any completed turn card so a post-wake dialog sends a fresh card.
+		s.session.emit({ kind: "omp", frame: { type: "agent_start" } });
+		s.session.emit({ kind: "omp", frame: { type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "before sleep" }] } } });
+		s.session.emit({ kind: "omp", frame: { type: "agent_end" } });
+		await settle();
+		expect(s.transport.sentCards).toHaveLength(1);
+		s.session.emit({ kind: "summary", summary: { ...s.session.summary(), status: "suspended" } });
+		await settle();
+		s.session.emit({ kind: "ui_pending", pendingUi: [{ id: "wake_1", method: "confirm", title: "Wake confirm" }] });
+		s.clock.advance(1000);
+		await settle();
+		expect(s.transport.sentCards).toHaveLength(2);
+
+		await s.transport.text("oc_1", "/wake");
+		expect(s.session.commands.map(c => c.cmd)).toContainEqual({ type: "wake" });
+		expect(s.transport.lastText()).toContain("Session woken");
+	});
 });

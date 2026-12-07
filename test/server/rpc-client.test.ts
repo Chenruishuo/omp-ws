@@ -1,3 +1,6 @@
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
 import { isRecord } from "../../src/shared/messages.ts";
 import { OmpRpcClient, RpcChunkAssembler, RpcError, type RpcExitInfo } from "../../src/server/rpc-client.ts";
@@ -235,5 +238,29 @@ describe("OmpRpcClient", () => {
 		const exit = await h.exit;
 		expect(exit.code).toBe(3);
 		await expect(h.client.request({ type: "get_state" })).rejects.toMatchObject({ code: "process_exited" });
+	});
+
+	test("close() cleans up orphaned descendants in the omp process group", async () => {
+		if (process.platform === "win32") return;
+		const dir = mkdtempSync(join(tmpdir(), "omp-ws-rpc-pgid-"));
+		const script = join(dir, "spawn-child.sh");
+		const pidFile = join(dir, "child.pid");
+		writeFileSync(
+			script,
+			`#!/bin/sh\nsleep 30 </dev/null >/dev/null 2>&1 &\necho "$!" > "${pidFile}"\nprintf '{"type":"ready","protocolVersion":2,"supportedProtocolVersions":[2]}\\n'\nwhile IFS= read -r line; do\n  case "$line" in\n    *negotiate_protocol*)\n      id=$(printf '%s' "$line" | sed -n 's/.*"id":"\\([^"]*\\)".*/\\1/p')\n      printf '{"type":"response","id":"%s","command":"negotiate_protocol","success":true,"data":{"protocolVersion":2}}\\n' "$id"\n      ;;\n  esac\ndone\n`,
+		);
+		chmodSync(script, 0o755);
+		try {
+			const client = new OmpRpcClient({ ompPath: script, commandTimeoutMs: 5000 });
+			await client.start();
+			const childPid = Number(readFileSync(pidFile, "utf8").trim());
+			expect(childPid).toBeGreaterThan(0);
+			await client.close();
+			let alive = false;
+			try { process.kill(childPid, 0); alive = true; } catch { /* expected ESRCH */ }
+			expect(alive).toBe(false);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
 	});
 });
