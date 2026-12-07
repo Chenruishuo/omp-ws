@@ -32,11 +32,16 @@ function SessionRow({ summary, active }: { summary: SessionSummary; active: bool
 	};
 
 	const busy = summary.status === "running" || summary.status === "waiting" || summary.status === "starting";
-	const canSleep = summary.status !== "suspended";
+	const ephemeral = !!summary.ephemeral;
+	const canSleep = !ephemeral && summary.status !== "suspended";
+
+	const doDelete = () => {
+		void app.deleteSession(summary.id).catch(err => app.toast("error", String(err instanceof Error ? err.message : err)));
+	};
 
 	return (
 		<div
-			class={`session-row ${active ? "active" : ""} ${summary.status === "suspended" ? "suspended" : ""}`}
+			class={`session-row ${active ? "active" : ""} ${summary.status === "suspended" ? "suspended" : ""} ${ephemeral ? "ephemeral" : ""}`}
 			onClick={() => app.selectSession(summary.id)}
 			onDblClick={() => {
 				setDraft(summary.title);
@@ -65,9 +70,13 @@ function SessionRow({ summary, active }: { summary: SessionSummary; active: bool
 					</div>
 				)}
 				<div class="session-meta">
-					<span class="session-cwd" title={summary.cwd}>
-						{cwdBase}
-					</span>
+					{ephemeral ? (
+						<span class="temp-tag" title="Ephemeral session — no transcript saved, deleted when closed">temp</span>
+					) : (
+						<span class="session-cwd" title={summary.cwd}>
+							{cwdBase}
+						</span>
+					)}
 					{summary.feishuLinked && <span class="feishu-tag" title="Linked to Feishu">飞</span>}
 					{summary.pendingUi > 0 && <span class="pending-tag">?{summary.pendingUi}</span>}
 					{summary.queued > 0 && <span class="queued-tag">+{summary.queued}</span>}
@@ -76,16 +85,8 @@ function SessionRow({ summary, active }: { summary: SessionSummary; active: bool
 			</div>
 			{confirming ? (
 				<span class="confirm-close" onClick={e => e.stopPropagation()}>
-					<button
-						class="btn-danger"
-						onClick={() => {
-							void api.deleteSession(summary.id).then(
-								() => void app.refreshSessions(),
-								err => app.toast("error", String(err instanceof Error ? err.message : err)),
-							);
-						}}
-					>
-						remove
+					<button class="btn-danger" onClick={doDelete}>
+						{ephemeral ? "delete" : "remove"}
 					</button>
 					<button class="btn-ghost" onClick={() => setConfirming(false)}>
 						keep
@@ -113,9 +114,12 @@ function SessionRow({ summary, active }: { summary: SessionSummary; active: bool
 					<button
 						type="button"
 						class="session-x"
-						title="Remove session from sidebar (transcript stays on disk)"
-						aria-label="Remove session from sidebar"
-						onClick={() => setConfirming(true)}
+						title={ephemeral ? (busy ? "Delete running temp chat" : "Delete temp chat immediately") : "Remove session from sidebar (transcript stays on disk)"}
+						aria-label={ephemeral ? "Delete temp chat" : "Remove session from sidebar"}
+						onClick={() => {
+							if (ephemeral && !busy) doDelete();
+							else setConfirming(true);
+						}}
 					>
 						×
 					</button>
@@ -127,6 +131,7 @@ function SessionRow({ summary, active }: { summary: SessionSummary; active: bool
 
 export function Sidebar({ mobile = false }: { mobile?: boolean }) {
 	const state = useApp();
+	const [creatingTemp, setCreatingTemp] = useState(false);
 	const closeOrCollapse = () => {
 		if (mobile) {
 			app.phoneSidebar = false;
@@ -135,6 +140,13 @@ export function Sidebar({ mobile = false }: { mobile?: boolean }) {
 			app.toggleSidebar();
 		}
 	};
+	const openTemp = () => {
+		if (creatingTemp) return;
+		setCreatingTemp(true);
+		void app.createTempSession()
+			.catch(err => app.toast("error", err instanceof Error ? err.message : String(err)))
+			.finally(() => setCreatingTemp(false));
+	};
 	return (
 		<aside class={`sidebar ${!mobile && state.sidebarCollapsed ? "collapsed" : ""}`}>
 			<div class="sidebar-head">
@@ -142,6 +154,16 @@ export function Sidebar({ mobile = false }: { mobile?: boolean }) {
 					omp<span class="brand-accent">·</span>ws
 				</span>
 				<div class="sidebar-head-actions">
+					<button
+						type="button"
+						class="btn-ghost temp-session-btn"
+						disabled={creatingTemp}
+						title="Quick temp chat — no folder needed, deleted when closed (/temp)"
+						aria-label="New temporary chat"
+						onClick={openTemp}
+					>
+						⚡
+					</button>
 					<button class="btn-ghost new-session-btn" title="New session" onClick={() => app.setModal({ kind: "new-session" })}>
 						+ new
 					</button>

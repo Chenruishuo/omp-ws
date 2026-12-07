@@ -109,6 +109,7 @@ export class Hub implements SessionHub {
 		const hub = new Hub(options);
 		await mkdir(hub.stateDir, { recursive: true, mode: 0o700 });
 		await mkdir(join(hub.stateDir, "canvas"), { recursive: true, mode: 0o700 });
+		await rm(join(hub.stateDir, "scratch"), { recursive: true, force: true }).catch(() => {});
 		const file = Bun.file(join(hub.stateDir, "state.json"));
 		if (await file.exists()) {
 			let data: unknown;
@@ -135,38 +136,55 @@ export class Hub implements SessionHub {
 	}
 
 	async create(request: CreateSessionRequest): Promise<SessionHandle> {
-		const rawCwd = expandHome(request.cwd);
-		const trimmedCwd = expandHome(request.cwd.trim());
-		let cwd = rawCwd;
-		if (!cwd.startsWith("/")) cwd = trimmedCwd;
-		if (!cwd.startsWith("/")) throw new WorkspaceError("cwd must be an absolute path", "bad_request");
-		let st = await stat(cwd).catch(() => null);
-		if (!st?.isDirectory() && cwd !== trimmedCwd && trimmedCwd.startsWith("/")) {
-			const trimmedStat = await stat(trimmedCwd).catch(() => null);
-			if (trimmedStat?.isDirectory()) {
-				cwd = trimmedCwd;
-				st = trimmedStat;
-			}
+		const ephemeral = request.ephemeral === true;
+		if (ephemeral && request.resumeSessionId) {
+			throw new WorkspaceError("Cannot resume an existing session as ephemeral", "bad_request");
 		}
-		if (request.resumeSessionId && SESSION_ID.test(request.resumeSessionId)) {
-			// omp adopts an existing project's recorded cwd even for an id pasted from another project.
-			const stored = (await this.sessionStore.sessions()).find(s => s.id === request.resumeSessionId);
-			if (stored && stored.cwd !== cwd) {
-				const storedStat = await stat(stored.cwd).catch(() => null);
-				if (storedStat?.isDirectory()) {
-					cwd = stored.cwd;
-					st = storedStat;
+		let cwd: string;
+		let id: string;
+		let ompSessionId: string;
+		if (ephemeral && (!request.cwd || !request.cwd.trim())) {
+			id = randomUUID();
+			ompSessionId = id;
+			cwd = join(this.stateDir, "scratch", id);
+			await mkdir(cwd, { recursive: true, mode: 0o700 });
+		} else {
+			if (typeof request.cwd !== "string" || !request.cwd) {
+				throw new WorkspaceError("cwd must be an absolute path", "bad_request");
+			}
+			const rawCwd = expandHome(request.cwd);
+			const trimmedCwd = expandHome(request.cwd.trim());
+			cwd = rawCwd;
+			if (!cwd.startsWith("/")) cwd = trimmedCwd;
+			if (!cwd.startsWith("/")) throw new WorkspaceError("cwd must be an absolute path", "bad_request");
+			let st = await stat(cwd).catch(() => null);
+			if (!st?.isDirectory() && cwd !== trimmedCwd && trimmedCwd.startsWith("/")) {
+				const trimmedStat = await stat(trimmedCwd).catch(() => null);
+				if (trimmedStat?.isDirectory()) {
+					cwd = trimmedCwd;
+					st = trimmedStat;
 				}
 			}
+			if (request.resumeSessionId && SESSION_ID.test(request.resumeSessionId)) {
+				// omp adopts an existing project's recorded cwd even for an id pasted from another project.
+				const stored = (await this.sessionStore.sessions()).find(s => s.id === request.resumeSessionId);
+				if (stored && stored.cwd !== cwd) {
+					const storedStat = await stat(stored.cwd).catch(() => null);
+					if (storedStat?.isDirectory()) {
+						cwd = stored.cwd;
+						st = storedStat;
+					}
+				}
+			}
+			if (!st?.isDirectory()) throw new WorkspaceError(`Not a directory: ${cwd}`, "bad_request");
+			ompSessionId = request.resumeSessionId ?? randomUUID();
+			if (!SESSION_ID.test(ompSessionId)) throw new WorkspaceError("Session ID must be a lowercase UUID", "bad_request");
+			if ([...this.sessions.values()].some(s => !s.record.identityUnconfirmed && s.record.ompSessionId === ompSessionId)) {
+				throw new WorkspaceError(`Session ${ompSessionId} is already registered`, "conflict");
+			}
+			// Legacy registrations and native session switches can leave an unrelated workspace at this URL.
+			id = this.sessions.has(ompSessionId) ? randomUUID() : ompSessionId;
 		}
-		if (!st?.isDirectory()) throw new WorkspaceError(`Not a directory: ${cwd}`, "bad_request");
-		const ompSessionId = request.resumeSessionId ?? randomUUID();
-		if (!SESSION_ID.test(ompSessionId)) throw new WorkspaceError("Session ID must be a lowercase UUID", "bad_request");
-		if ([...this.sessions.values()].some(s => !s.record.identityUnconfirmed && s.record.ompSessionId === ompSessionId)) {
-			throw new WorkspaceError(`Session ${ompSessionId} is already registered`, "conflict");
-		}
-		// Legacy registrations and native session switches can leave an unrelated workspace at this URL.
-		const id = this.sessions.has(ompSessionId) ? randomUUID() : ompSessionId;
 		const now = Date.now();
 		const record: SessionRecord = {
 			id,
@@ -176,6 +194,7 @@ export class Hub implements SessionHub {
 			lastActivityAt: now,
 			canvasToken: canvasTokenNew(),
 			launchPending: true,
+			...(ephemeral ? { ephemeral: true as const } : {}),
 		};
 		if (request.preset !== undefined) record.preset = request.preset;
 		if (request.model !== undefined) record.model = request.model;
@@ -194,6 +213,9 @@ export class Hub implements SessionHub {
 		this.notifyChanged();
 		await session.close();
 		await rm(join(this.stateDir, "uploads", id), { recursive: true, force: true }).catch(() => {});
+		if (session.record.ephemeral) {
+			await rm(join(this.stateDir, "scratch", id), { recursive: true, force: true }).catch(() => {});
+		}
 	}
 
 	onSessionsChanged(listener: (sessions: SessionSummary[]) => void): Unsubscribe {
@@ -289,8 +311,13 @@ export class Hub implements SessionHub {
 		this.stopped = true;
 		clearTimeout(this.changedTimer);
 		clearTimeout(this.persistTimer);
+		const ephemerals = [...this.sessions.values()].filter(session => session.record.ephemeral);
 		await Promise.allSettled([...this.sessions.values()].map(session => session.close()));
 		this.canvas.dispose();
+		await Promise.allSettled([
+			rm(join(this.stateDir, "scratch"), { recursive: true, force: true }),
+			...ephemerals.map(session => rm(join(this.stateDir, "uploads", session.id), { recursive: true, force: true })),
+		]);
 		await this.persistChain;
 		await this.persistNow();
 	}
@@ -348,7 +375,7 @@ export class Hub implements SessionHub {
 	private async persistNow(): Promise<void> {
 		const payload = {
 			version: 1,
-			sessions: [...this.sessions.values()].map(session => session.record),
+			sessions: [...this.sessions.values()].filter(session => !session.record.ephemeral).map(session => session.record),
 		};
 		const path = join(this.stateDir, "state.json");
 		const tmp = `${path}.tmp-${process.pid}`;

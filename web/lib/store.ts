@@ -116,6 +116,7 @@ export class App {
 	/** Unsent input belongs to the workspace tab, including while its composer is unmounted. */
 	private drafts = new Map<string, ComposerDraft>();
 	readonly messageEdits = new Map<string, MessageEdit>();
+	private returnAfterEphemeral = new Map<string, string>();
 
 	sidebarCollapsed = localStorage.getItem(SIDEBAR_KEY) === "1";
 	mobilePane: "chat" | "board" = "chat";
@@ -363,17 +364,25 @@ export class App {
 				this.sessions = frame.sessions;
 				for (const id of this.drafts.keys()) if (!frame.sessions.some(s => s.id === id)) this.drafts.delete(id);
 				for (const id of this.messageEdits.keys()) if (!frame.sessions.some(s => s.id === id)) this.messageEdits.delete(id);
+				let preferredReturn: string | undefined;
 				const current = frame.sessions.find(s => s.id === this.currentId);
 				if (current && this.snapshot) this.snapshot.summary = this.mergeSummary(this.snapshot.summary, current);
 				if (this.currentId && !current) {
+					preferredReturn = this.returnAfterEphemeral.get(this.currentId);
+					this.returnAfterEphemeral.delete(this.currentId);
 					this.send({ t: "unsubscribe", sessionId: this.currentId });
 					this.currentId = this.snapshot = this.transcript = null;
 					if (this.modal?.kind !== "new-session") this.modal = null;
 				}
+				for (const id of this.returnAfterEphemeral.keys()) {
+					if (!frame.sessions.some(s => s.id === id)) this.returnAfterEphemeral.delete(id);
+				}
 				for (const s of frame.sessions) this.checkFinished(s);
 				if (!this.currentId) {
 					const fromHash = location.hash.replace(/^#\/?/, "");
-					const target = frame.sessions.find(s => s.id === fromHash) ?? frame.sessions[0];
+					const target = (preferredReturn ? frame.sessions.find(s => s.id === preferredReturn) : undefined)
+						?? frame.sessions.find(s => s.id === fromHash)
+						?? frame.sessions[0];
 					if (target) this.selectSession(target.id);
 				}
 				this.updateTitle();
@@ -651,6 +660,37 @@ export class App {
 		} catch {
 			/* offline; WS will push */
 		}
+	}
+
+	async createTempSession(): Promise<SessionSummary> {
+		const prevId = this.currentId;
+		const prevSummary = prevId ? this.sessions.find(s => s.id === prevId) : undefined;
+		const created = await api.createSession({ ephemeral: true });
+		if (prevId && !prevSummary?.ephemeral) this.returnAfterEphemeral.set(created.id, prevId);
+		if (!this.sessions.some(s => s.id === created.id)) this.sessions = [created, ...this.sessions];
+		this.draftFor(created.id).focusRequested = true;
+		this.selectSession(created.id);
+		return created;
+	}
+
+	async deleteSession(id: string): Promise<void> {
+		const returnTo = this.returnAfterEphemeral.get(id);
+		this.returnAfterEphemeral.delete(id);
+		await api.deleteSession(id);
+		const wasCurrent = this.currentId === id;
+		this.sessions = this.sessions.filter(s => s.id !== id);
+		this.drafts.delete(id);
+		this.messageEdits.delete(id);
+		if (wasCurrent) {
+			this.send({ t: "unsubscribe", sessionId: id });
+			this.currentId = this.snapshot = this.transcript = null;
+			if (this.modal?.kind !== "new-session") this.modal = null;
+			const target = (returnTo ? this.sessions.find(s => s.id === returnTo) : undefined) ?? this.sessions[0];
+			if (target) this.selectSession(target.id);
+			else location.hash = "";
+		}
+		this.updateTitle();
+		this.touch();
 	}
 
 	board(sessionId: string): BoardState {

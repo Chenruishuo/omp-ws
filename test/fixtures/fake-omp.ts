@@ -28,10 +28,12 @@ type Entry = Json & { id: string; parentId: string | null };
 
 const argv = process.argv.slice(2);
 let sessionId = "fake-session";
+let noSession = false;
 for (let i = 0; i < argv.length; i++) {
 	if (argv[i] === "--session-id" && argv[i + 1] !== undefined) sessionId = argv[i + 1] as string;
+	if (argv[i] === "--no-session") noSession = true;
 }
-
+if (noSession) sessionId = crypto.randomUUID();
 let spawnNumber = 1;
 if (process.env.FAKE_SPAWN_LOG) {
 	appendFileSync(process.env.FAKE_SPAWN_LOG, `${process.pid}\n`);
@@ -183,7 +185,7 @@ function stateData(): Json {
 		isSettled: process.env.FAKE_NATIVE_BUSY === "1" ? false : !streaming,
 		hasPendingAsyncWork: process.env.FAKE_NATIVE_BUSY === "1",
 		sessionId,
-		sessionFile: process.env.FAKE_EXTERNAL_FILE && stateReads >= 2 ? `/tmp/fake-omp/copied/${sessionId}.jsonl` : treeFile ?? `/tmp/fake-omp/${sessionId}.jsonl`,
+		...(noSession ? {} : { sessionFile: process.env.FAKE_EXTERNAL_FILE && stateReads >= 2 ? `/tmp/fake-omp/copied/${sessionId}.jsonl` : treeFile ?? `/tmp/fake-omp/${sessionId}.jsonl` }),
 		...(sessionName !== undefined ? { sessionName } : {}),
 		messageCount: messages.length,
 		queuedMessages: { steering: [], followUp: [] },

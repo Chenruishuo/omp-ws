@@ -57,6 +57,8 @@ export interface SessionRecord {
 	launchPending?: true;
 	/** Explicitly closed by the user; stays parked without spawning omp until woken or messaged. */
 	suspended?: true;
+	/** Ephemeral scratch session: spawned with `--no-session`, never written to state.json, cleaned up on close. */
+	ephemeral?: true;
 	createdAt: number;
 	lastActivityAt: number;
 	lastAssistantAt?: number;
@@ -219,6 +221,7 @@ export class WorkspaceSession implements SessionHandle {
 		const percent = state?.contextUsage?.percent;
 		if (typeof percent === "number") summary.contextPercent = percent;
 		if (this.feishuLinked) summary.feishuLinked = true;
+		if (this.record.ephemeral) summary.ephemeral = true;
 		return summary;
 	}
 
@@ -437,7 +440,9 @@ export class WorkspaceSession implements SessionHandle {
 		this.phase = "starting";
 		this.lastError = undefined;
 		this.hooks.notifyChanged();
-		const args = ["--mode", "rpc-ui", "--session-id", this.record.ompSessionId, "--cwd", this.record.cwd];
+		const args = this.record.ephemeral
+			? ["--mode", "rpc-ui", "--no-session", "--cwd", this.record.cwd]
+			: ["--mode", "rpc-ui", "--session-id", this.record.ompSessionId, "--cwd", this.record.cwd];
 		if (this.fresh) {
 			if (this.record.preset !== undefined) args.push("--preset", this.record.preset);
 			if (this.record.model !== undefined) args.push("--model", this.record.model);
@@ -1014,6 +1019,7 @@ export class WorkspaceSession implements SessionHandle {
 		const sessionName = this.state?.sessionName;
 		if (typeof sessionName === "string" && sessionName !== "") return clampTitle(sessionName);
 		if (this.firstUserText !== undefined) return clampTitle(this.firstUserText);
+		if (this.record.ephemeral) return "Temp chat";
 		return basename(this.record.cwd) || this.record.cwd;
 	}
 
@@ -1057,7 +1063,7 @@ export class WorkspaceSession implements SessionHandle {
 		const trimmed = text.trimStart();
 		const token = /^\/(\S+)/.exec(trimmed)?.[1];
 		if (!token) return undefined;
-		if (editing && (token === "clear" || token === "queue" || /^(?:restart|sleep|suspend|wake)$/i.test(token) || this.hooks.resolveWorkspaceCommand(token))) {
+		if (editing && (token === "clear" || token === "queue" || /^(?:restart|sleep|suspend|wake|temp|tmp|scratch|done|discard)$/i.test(token) || this.hooks.resolveWorkspaceCommand(token))) {
 			throw new WorkspaceError("Workspace commands cannot be sent as an edited message.", "unsupported_command");
 		}
 		const base = token.split(":", 1)[0]!;
@@ -1103,6 +1109,7 @@ export class WorkspaceSession implements SessionHandle {
 
 	private async suspend(guard?: { expectedSessionId?: string; expectedHistoryToken?: string; requireGuard: boolean }): Promise<{ suspended: true; warning?: string }> {
 		if (this.closed) throw new WorkspaceError("Session is closed", "session_closed");
+		if (this.record.ephemeral) throw new WorkspaceError("Ephemeral sessions cannot be suspended — delete when finished.", "unsupported_command");
 		if (guard) this.assertPromptSession({ type: "prompt", text: "/sleep", expectedSessionId: guard.expectedSessionId, expectedHistoryToken: guard.expectedHistoryToken }, guard.requireGuard);
 		if (this.phase === "suspended" && !this.client && !this.startPromise && !this.restartGate && !this.changingHistory) {
 			return { suspended: true };
@@ -1235,6 +1242,7 @@ export class WorkspaceSession implements SessionHandle {
 	}
 	private async restart(guard?: { expectedSessionId?: string; expectedHistoryToken?: string; requireGuard: boolean }): Promise<{ sessionId: string }> {
 		if (this.closed) throw new WorkspaceError("Session is closed", "session_closed");
+		if (this.record.ephemeral) throw new WorkspaceError("Ephemeral sessions cannot be restarted in place — open a new temp chat instead.", "unsupported_command");
 		if (this.record.identityUnconfirmed) throw new WorkspaceError("Native identity was lost after branching. Resume the saved branch separately.", "stale_session");
 		if (guard) this.assertPromptSession({ type: "prompt", text: "/restart", expectedSessionId: guard.expectedSessionId, expectedHistoryToken: guard.expectedHistoryToken }, guard.requireGuard);
 		if (this.changingHistory || this.startPromise || this.restartGate || this.phase === "starting") {

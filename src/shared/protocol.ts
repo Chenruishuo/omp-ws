@@ -225,6 +225,8 @@ export interface SessionSummary {
 	queued: number;
 	/** Feishu chat linked to this session, if any (display only). */
 	feishuLinked?: boolean;
+	/** Ephemeral scratch session: runs with `--no-session`, not persisted, deleted when closed. */
+	ephemeral?: boolean;
 }
 
 /** A message in the display transcript. `index` is its position in the full transcript. */
@@ -371,7 +373,10 @@ export type ServerFrame =
 // ---------------------------------------------------------------------------
 
 export interface CreateSessionRequest {
-	cwd: string;
+	/** Working directory. Required for normal sessions; omitted for `ephemeral` to use an isolated temp dir. */
+	cwd?: string;
+	/** Ephemeral scratch session (`--no-session`, isolated temp dir, deleted when closed). */
+	ephemeral?: boolean;
 	/** omp `modelPresets` key from ~/.omp/agent/config.yml (`--preset`). */
 	preset?: string;
 	/** `provider/modelId` (`--model`), overrides the preset's default role. */

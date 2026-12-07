@@ -586,4 +586,29 @@ describe("http server", () => {
 		expect(del.status).toBe(200);
 		expect(await Bun.file(info.path).exists()).toBe(false);
 	});
+
+	test("POST /api/sessions with ephemeral:true requires no cwd and cleans up scratch on DELETE", async () => {
+		const s = await makeStack();
+		const res = await fetch(`${s.base}/api/sessions`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ ephemeral: true }),
+		});
+		expect(res.status).toBe(201);
+		const created = await res.json() as { id: string; cwd: string; ephemeral?: boolean; title: string };
+		expect(created.ephemeral).toBe(true);
+		expect(created.title).toBe("Temp chat");
+		expect(created.cwd).toBe(join(s.hub.stateDir, "scratch", created.id));
+
+		const scratchFile = join(created.cwd, "tmp.txt");
+		await Bun.write(scratchFile, "scratch");
+		expect(await Bun.file(scratchFile).exists()).toBe(true);
+
+		const del = await fetch(`${s.base}/api/sessions/${created.id}`, {
+			method: "DELETE",
+			headers: { "Content-Type": "application/json" },
+		});
+		expect(del.status).toBe(200);
+		expect(await Bun.file(scratchFile).exists()).toBe(false);
+	});
 });

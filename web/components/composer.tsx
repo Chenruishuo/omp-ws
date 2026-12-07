@@ -22,6 +22,7 @@ import {
 const sessionSelectors: SlashCommandInfo[] = [
 	{ name: "new", description: "Open the new session dialog" },
 	{ name: "resume", description: "Choose a past conversation to resume" },
+	{ name: "temp", aliases: ["tmp", "scratch"], description: "Open a quick ephemeral chat (deleted when closed)" },
 ];
 
 const workspaceCommands: SlashCommandInfo[] = [
@@ -31,10 +32,15 @@ const workspaceCommands: SlashCommandInfo[] = [
 	{ name: "wake", description: "Wake a closed session's omp process" },
 ];
 
+const ephemeralCommands: SlashCommandInfo[] = [
+	{ name: "btw", description: "Ask a side question without interrupting the main turn", input: { hint: "<question>" } },
+	{ name: "done", aliases: ["discard"], description: "Delete this temp chat & clean up" },
+];
+
 /** Workspace commands always apply; advertised RPC commands take precedence over TUI-only selectors. */
-function slashCatalog(commands: SlashCommandInfo[]) {
+function slashCatalog(commands: SlashCommandInfo[], ephemeral = false) {
 	const names = new Map<string, SlashCommandInfo>();
-	for (const cmd of workspaceCommands) {
+	for (const cmd of ephemeral ? ephemeralCommands : workspaceCommands) {
 		names.set(cmd.name.toLowerCase(), cmd);
 		for (const alias of cmd.aliases ?? []) {
 			if (!names.has(alias.toLowerCase())) names.set(alias.toLowerCase(), { ...cmd, name: alias });
@@ -49,7 +55,12 @@ function slashCatalog(commands: SlashCommandInfo[]) {
 			if (!names.has(alias.toLowerCase())) names.set(alias.toLowerCase(), { ...cmd, name: alias });
 		}
 	}
-	for (const cmd of sessionSelectors) if (!names.has(cmd.name)) names.set(cmd.name, cmd);
+	for (const cmd of sessionSelectors) {
+		if (!names.has(cmd.name)) names.set(cmd.name, cmd);
+		for (const alias of cmd.aliases ?? []) {
+			if (!names.has(alias.toLowerCase())) names.set(alias.toLowerCase(), { ...cmd, name: alias });
+		}
+	}
 	return names;
 }
 
@@ -103,7 +114,7 @@ export function Composer({ snapshot }: { snapshot: SessionSnapshot }) {
 	const pendingUploads = useRef(0);
 	const dragDepth = useRef(0);
 	const navRef = useRef<HistoryNavState>(INITIAL_HISTORY_NAV);
-	const catalog = useMemo(() => slashCatalog(snapshot.commands), [snapshot.commands]);
+	const catalog = useMemo(() => slashCatalog(snapshot.commands, !!snapshot.summary.ephemeral), [snapshot.commands, snapshot.summary.ephemeral]);
 	const historyEntries = useMemo(() => buildPromptHistory(snapshot.messages, globalHistory), [snapshot.messages, globalHistory]);
 
 	const resetHistoryNav = () => {
@@ -221,10 +232,14 @@ export function Composer({ snapshot }: { snapshot: SessionSnapshot }) {
 		const name = match[1]!.toLowerCase();
 		const rest = (match[2] ?? "").trim();
 		const cmd = catalog.get(name);
-		if (cmd && sessionSelectors.includes(cmd)) {
+		if (cmd && (sessionSelectors.includes(cmd) || sessionSelectors.some(s => s.aliases?.includes(cmd.name)))) {
 			if (rest || images.length || files.length) {
 				app.toast("warning", `Use /${name} without arguments or attachments. Nothing was sent.`);
 				return "keep";
+			}
+			if (name === "temp" || name === "tmp" || name === "scratch") {
+				void app.createTempSession().catch(err => app.toast("error", err instanceof Error ? err.message : String(err)));
+				return "consume";
 			}
 			app.setModal({ kind: "new-session", resumeOnly: name === "resume" });
 			return "consume";
@@ -251,6 +266,17 @@ export function Composer({ snapshot }: { snapshot: SessionSnapshot }) {
 		if (!body && images.length === 0 && files.length === 0) return;
 		if (pendingUploads.current > 0) {
 			app.toast("warning", "Wait for file uploads to finish before sending.");
+			return;
+		}
+		const doneMatch = /^\/(?:done|discard)(?:\s+([\s\S]*))?$/i.exec(body);
+		if (doneMatch && snapshot.summary.ephemeral) {
+			if (doneMatch[1]?.trim() || images.length || files.length || pendingImages.current > 0) {
+				app.toast("warning", "Use /done without arguments or attachments. Nothing was sent.");
+				return;
+			}
+			resetHistoryNav();
+			editDraft({ text: "" });
+			void app.deleteSession(snapshot.summary.id).catch(err => app.toast("error", err instanceof Error ? err.message : String(err)));
 			return;
 		}
 		const restartMatch = /^\/restart(?:\s+([\s\S]*))?$/i.exec(body);
@@ -314,7 +340,7 @@ export function Composer({ snapshot }: { snapshot: SessionSnapshot }) {
 			});
 			return;
 		}
-		if (/^\/(?:new|resume)(?:\s|$)/i.test(body)) {
+		if (/^\/(?:new|resume|temp|tmp|scratch)(?:\s|$)/i.test(body)) {
 			const action = interceptUiCommand(body, snapshot.summary.ompSessionId, snapshot.summary.historyToken);
 			if (action === "consume") {
 				resetHistoryNav();

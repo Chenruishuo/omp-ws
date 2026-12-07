@@ -240,4 +240,49 @@ describe("Hub", () => {
 		expect(again?.summary().status).toBe("suspended");
 		expect(again?.summary().title).toBe("Sleepy");
 	});
+
+	test("ephemeral sessions use an isolated scratch dir, omit state.json persistence, and clean up on close and reload", async () => {
+		const stateDir = tempDir("omp-ws-hub-ephem-");
+		const hub = await makeHub(stateDir);
+		const handle = await hub.create({ ephemeral: true });
+		const sum = handle.summary();
+		expect(sum.ephemeral).toBe(true);
+		expect(sum.title).toBe("Temp chat");
+		expect(sum.cwd).toBe(join(stateDir, "scratch", handle.id));
+		// Scratch directory exists and can hold temp files.
+		const scratchFile = join(sum.cwd, "note.txt");
+		await Bun.write(scratchFile, "ephemeral scratch\n");
+		expect(await Bun.file(scratchFile).exists()).toBe(true);
+
+		// Spawning runs omp with --no-session and cleanly reaches idle.
+		const snap = await handle.snapshot();
+		expect(snap.summary.status).toBe("idle");
+		expect(snap.summary.ephemeral).toBe(true);
+		expect(snap.state?.sessionFile).toBeUndefined();
+
+		// Suspend and restart are rejected for ephemeral sessions.
+		await expect(handle.command({ type: "suspend" })).rejects.toThrow(/Ephemeral sessions cannot be suspended/);
+		await expect(handle.command({ type: "restart" })).rejects.toThrow(/Ephemeral sessions cannot be restarted/);
+
+		// Ephemeral sessions are NOT persisted to state.json even after stop/reload.
+		const normalCwd = tempDir("omp-ws-cwd-normal-");
+		const normal = await hub.create({ cwd: normalCwd, name: "KeepMe" });
+		await hub.close(handle.id);
+		expect(await Bun.file(scratchFile).exists()).toBe(false);
+
+		// Create another ephemeral session and leave it open across stop + reload; it must vanish and sweep scratch/.
+		const handle2 = await hub.create({ ephemeral: true });
+		await Bun.write(join(handle2.summary().cwd, "leftover.txt"), "bye\n");
+		await hub.stop();
+		const persisted = JSON.parse(await Bun.file(join(stateDir, "state.json")).text()) as { sessions: { id: string }[] };
+		expect(persisted.sessions.map(s => s.id)).toEqual([normal.id]);
+		expect(await Bun.file(join(handle2.summary().cwd, "leftover.txt")).exists()).toBe(false);
+
+		// Even an orphaned scratch/ dir left by a crash is cleaned on Hub.load().
+		const orphan = join(stateDir, "scratch", "orphaned-dir", "junk.txt");
+		await Bun.write(orphan, "junk");
+		const reloaded = await makeHub(stateDir);
+		expect(reloaded.list().map(s => s.id)).toEqual([normal.id]);
+		expect(await Bun.file(orphan).exists()).toBe(false);
+	});
 });

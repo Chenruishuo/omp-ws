@@ -200,6 +200,18 @@ export function Chat() {
 			<div class="chat-empty">
 				<div class="empty-logo">omp·ws</div>
 				<p>Create a session to start.</p>
+				<div class="empty-actions">
+					<button type="button" class="btn-primary" onClick={() => app.setModal({ kind: "new-session" })}>
+						+ New session
+					</button>
+					<button
+						type="button"
+						class="btn-ghost"
+						onClick={() => void app.createTempSession().catch(err => app.toast("error", err instanceof Error ? err.message : String(err)))}
+					>
+						⚡ Quick temp chat
+					</button>
+				</div>
 			</div>
 		);
 	}
@@ -233,9 +245,12 @@ export function Chat() {
 		<div class="chat">
 			<header class="chat-header">
 				<div class="chat-titles">
-					<span class="chat-title" title={snapshot.summary.cwd}>
+					<span class="chat-title" title={snapshot.summary.ephemeral ? "Ephemeral scratch directory (deleted when closed)" : snapshot.summary.cwd}>
 						{snapshot.summary.title || "untitled"}
 					</span>
+					{snapshot.summary.ephemeral && (
+						<span class="temp-pill" title="Ephemeral session — no transcript saved, deleted when closed">temp</span>
+					)}
 					<span class={`status-pill st-${status}`}>{status}</span>
 					{(status === "running" || status === "waiting") && (
 						<RunTelemetry summary={snapshot.summary} runningTools={snapshot.runningTools} />
@@ -275,7 +290,17 @@ export function Chat() {
 					<button class="btn-ghost" title="Compact the conversation" onClick={() => history && app.historyOf(snapshot) === history && app.run({ type: "compact" }, history.workspaceId)} disabled={!history || status === "suspended" || st?.isCompacting}>
 						{st?.isCompacting ? "compacting…" : "compact"}
 					</button>
-					{status === "suspended" ? (
+					{snapshot.summary.ephemeral ? (
+						<button
+							class="btn-ghost temp-delete-btn"
+							title="Delete this temp chat & clean up (/done)"
+							onClick={() => {
+								void app.deleteSession(snapshot.summary.id).catch(err => app.toast("error", err instanceof Error ? err.message : String(err)));
+							}}
+						>
+							delete
+						</button>
+					) : status === "suspended" ? (
 						<button
 							class="btn-ghost wake-btn"
 							title="Wake session (start omp process)"

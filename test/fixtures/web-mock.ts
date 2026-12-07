@@ -365,7 +365,7 @@ const server = Bun.serve<SocketData, never>({
 			const id = input.resumeSessionId ?? crypto.randomUUID();
 			if (input.resumeSessionId && id !== pastConversation.id) return json({ error: "No such fixture conversation" }, 404);
 			if (createdSessions.has(id)) return json({ error: "Session is already open" }, 409);
-			const session = { ...summary("idle"), id, ompSessionId: id, title: input.name || (input.resumeSessionId ? pastConversation.title : "New fixture session"), cwd: input.cwd };
+			const session = { ...summary("idle"), id, ompSessionId: id, title: input.name || (input.ephemeral ? "Temp chat" : input.resumeSessionId ? pastConversation.title : "New fixture session"), cwd: input.cwd ?? `/tmp/scratch/${id}`, ...(input.ephemeral ? { ephemeral: true } : {}) };
 			fixtureSessions.push(session);
 			createdSessions.add(id);
 			return json(session, 201);

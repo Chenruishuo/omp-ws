@@ -2852,3 +2852,56 @@ button.file-row {
 	opacity: 0.4;
 	cursor: not-allowed;
 }
+
+/* Ephemeral / temp sessions */
+.temp-session-btn {
+	padding: 2px 7px;
+	font-size: 13px;
+	line-height: 1.2;
+	color: var(--wait);
+}
+.temp-session-btn:hover:not(:disabled) {
+	color: var(--accent);
+	border-color: color-mix(in srgb, var(--wait) 55%, var(--line));
+	background: color-mix(in srgb, var(--wait) 10%, transparent);
+}
+.session-row.ephemeral {
+	border-style: dashed;
+	border-color: color-mix(in srgb, var(--wait) 35%, transparent);
+}
+.session-row.ephemeral.active {
+	border-style: dashed;
+	border-color: color-mix(in srgb, var(--wait) 60%, var(--line));
+}
+.temp-tag {
+	border: 1px dashed color-mix(in srgb, var(--wait) 65%, var(--line));
+	border-radius: 4px;
+	padding: 0 4px;
+	font-size: 9.5px;
+	color: var(--wait);
+	letter-spacing: 0.04em;
+}
+.temp-pill {
+	font-size: 10px;
+	text-transform: uppercase;
+	letter-spacing: 0.08em;
+	padding: 2px 7px;
+	border-radius: 999px;
+	border: 1px dashed color-mix(in srgb, var(--wait) 70%, var(--line));
+	color: var(--wait);
+	background: color-mix(in srgb, var(--wait) 8%, transparent);
+}
+.temp-delete-btn {
+	color: var(--err);
+	border-color: color-mix(in srgb, var(--err) 40%, var(--line));
+}
+.temp-delete-btn:hover:not(:disabled) {
+	background: color-mix(in srgb, var(--err) 10%, transparent);
+	border-color: var(--err);
+}
+.empty-actions {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	margin-top: 10px;
+}

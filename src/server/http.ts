@@ -268,8 +268,11 @@ export function startHttpServer(options: HttpServerOptions): HttpServer {
 		if (method === "POST" && pathname === "/api/sessions") {
 			const body = await readJsonBody();
 			if (body instanceof Response) return body;
-			if (!isRecord(body) || typeof body.cwd !== "string") return errorJson("Body must be a CreateSessionRequest with `cwd`", 400);
-			const request: CreateSessionRequest = { cwd: body.cwd };
+			const ephemeral = isRecord(body) && body.ephemeral === true;
+			if (!isRecord(body) || (!ephemeral && typeof body.cwd !== "string")) return errorJson("Body must be a CreateSessionRequest with `cwd`", 400);
+			const request: CreateSessionRequest = ephemeral
+				? { ephemeral: true, ...(typeof body.cwd === "string" && body.cwd.trim() ? { cwd: body.cwd } : {}) }
+				: { cwd: body.cwd as string };
 			if (typeof body.preset === "string") request.preset = body.preset;
 			if (typeof body.model === "string") request.model = body.model;
 			if (typeof body.thinkingLevel === "string") request.thinkingLevel = body.thinkingLevel;
