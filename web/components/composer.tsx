@@ -19,7 +19,10 @@ import {
 	type PromptHistoryItem,
 } from "../lib/prompt-history.ts";
 
+const browseSkills: SlashCommandInfo = { name: "skills", description: "Browse this session's skills", input: { hint: "[search]" } };
+
 const sessionSelectors: SlashCommandInfo[] = [
+	browseSkills,
 	{ name: "new", description: "Open the new session dialog" },
 	{ name: "resume", description: "Choose a past conversation to resume" },
 	{ name: "temp", aliases: ["tmp", "scratch"], description: "Open a quick ephemeral chat (deleted when closed)" },
@@ -160,6 +163,14 @@ export function Composer({ snapshot }: { snapshot: SessionSnapshot }) {
 			if (cmd !== exact && name.startsWith(slashWord)) completions.push(cmd);
 			if (completions.length === 12) break;
 		}
+		// Native commands win; a bare skill-name prefix completes to its actual RPC invocation.
+		if (slashWord && !slashWord.includes(":") && completions.length < 12) {
+			const prefix = `skill:${slashWord}`;
+			for (const cmd of snapshot.commands) {
+				if (cmd.source === "skill" && cmd.name.toLowerCase().startsWith(prefix) && !completions.includes(cmd)) completions.push(cmd);
+				if (completions.length === 12) break;
+			}
+		}
 	}
 	const popupOpen = completions.length > 0;
 
@@ -232,6 +243,10 @@ export function Composer({ snapshot }: { snapshot: SessionSnapshot }) {
 		const name = match[1]!.toLowerCase();
 		const rest = (match[2] ?? "").trim();
 		const cmd = catalog.get(name);
+		if (cmd === browseSkills) {
+			app.setModal({ kind: "skills", query: rest });
+			return "consume";
+		}
 		if (cmd && (sessionSelectors.includes(cmd) || sessionSelectors.some(s => s.aliases?.includes(cmd.name)))) {
 			if (rest || images.length || files.length) {
 				app.toast("warning", `Use /${name} without arguments or attachments. Nothing was sent.`);

@@ -10,6 +10,7 @@ import { historyRecoveryFor, type MessageEdit } from "../lib/message-edit.ts";
 import { prepareTranscript, projectToolGroups, toolContinuation } from "../lib/transcript.ts";
 import { BtwDrawer } from "./btw-drawer.tsx";
 import { Composer } from "./composer.tsx";
+import { SkillPicker } from "./skill-picker.tsx";
 import { TranscriptItemView } from "./messages.tsx";
 import { MessageEditor } from "./message-editor.tsx";
 import { HistoryRecovery } from "./history-recovery.tsx";
@@ -257,6 +258,7 @@ export function Chat() {
 					)}
 				</div>
 				<div class="chat-tools">
+					<button type="button" class="btn-ghost" disabled={status === "suspended"} title="Choose a skill to insert into your draft (/skills)" onClick={() => app.setModal({ kind: "skills", query: "" })}>skills</button>
 					{goal && (
 						<span class="goal-chip" title={goal}>
 							◎ {goal}
@@ -351,6 +353,16 @@ export function Chat() {
 			{st?.todoPhases && st.todoPhases.length > 0 && <TodoPanel phases={st.todoPhases} />}
 			<PendingUi requests={snapshot.pendingUi} />
 			<Composer key={snapshot.summary.id} snapshot={snapshot} />
+			{status !== "suspended" && modal?.kind === "skills" && <SkillPicker commands={snapshot.commands} initialQuery={modal.query}
+				onPick={cmd => {
+					if (app.modal !== modal || app.currentId !== snapshot.summary.id) return;
+					const draft = app.draftFor(snapshot.summary.id);
+					// Switching skills replaces just the leading invocation, not its arguments or attachments.
+					const args = draft.text.replace(/^\/skill:\S+[ \t]?/, "");
+					draft.text = `/${cmd.name} ${args}`;
+					draft.focusRequested = true;
+					closeModal();
+				}} onClose={() => { app.draftFor(snapshot.summary.id).focusRequested = true; closeModal(); }} />}
 			{status !== "suspended" && modal?.kind === "model" && <ModelPicker sessionId={snapshot.summary.id} initialQuery={modal.query} onClose={closeModal} />}
 			{status !== "suspended" && (modal?.kind === "preset" || modal?.kind === "effort") && <QuickPick choice={modal} snapshot={snapshot} onClose={closeModal} />}
 			{status !== "suspended" && modal?.kind === "agents" && <SubagentsDrawer snapshot={snapshot} selectedId={modal.selected} />}

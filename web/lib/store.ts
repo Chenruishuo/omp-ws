@@ -31,6 +31,7 @@ export type QuickChoice = { kind: "preset"; expectedSessionId: string; expectedH
 type Modal =
 	| QuickChoice
 	| { kind: "model"; query: string }
+	| { kind: "skills"; query: string }
 	| { kind: "agents"; selected?: string }
 	| { kind: "btw"; selected?: string }
 	| { kind: "new-session"; resumeOnly?: boolean };
