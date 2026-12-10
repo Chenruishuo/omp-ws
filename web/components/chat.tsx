@@ -91,6 +91,7 @@ function WorkingBanner({ summary }: { summary: SessionSummary }) {
 
 function Transcript({ snapshot, edit, atSource }: { snapshot: SessionSnapshot; edit?: MessageEdit; atSource: boolean }) {
 	const scrollRef = useRef<HTMLDivElement>(null);
+	const bodyRef = useRef<HTMLDivElement>(null);
 	const atBottom = useRef(true);
 	const focusAfterCancel = useRef<HTMLButtonElement | null>(null);
 	const history = app.historyOf(snapshot);
@@ -139,21 +140,25 @@ function Transcript({ snapshot, edit, atSource }: { snapshot: SessionSnapshot; e
 
 	useEffect(() => {
 		const el = scrollRef.current;
-		if (!el || edit) return;
-		// A resized composer or drawer changes the viewport without changing transcript rows.
+		const body = bodyRef.current;
+		if (!el || !body || edit) return;
+		// A resized composer or drawer changes the viewport, and late content (images, rendered
+		// blocks) grows the rows without a re-render; either way stay pinned when at the bottom.
 		const resize = new ResizeObserver(() => { if (atBottom.current) el.scrollTop = el.scrollHeight; });
 		resize.observe(el);
+		resize.observe(body);
 		return () => resize.disconnect();
 	}, [edit]);
 
-	// Jump to bottom when switching sessions.
-	useEffect(() => {
+	// Layout effects, not effects: the scroll must land before the first paint, or a switch shows
+	// the top of the transcript for a frame or more and then visibly jumps to the bottom.
+	useLayoutEffect(() => {
 		atBottom.current = true;
 		const el = scrollRef.current;
 		if (el) el.scrollTop = el.scrollHeight;
 	}, [snapshot.summary.id, history?.token]);
 
-	useEffect(() => {
+	useLayoutEffect(() => {
 		const el = scrollRef.current;
 		if (el && atBottom.current && !edit) el.scrollTop = el.scrollHeight;
 	}, [committed, live, working, edit, snapshot.hasMore]);
@@ -179,14 +184,16 @@ function Transcript({ snapshot, edit, atSource }: { snapshot: SessionSnapshot; e
 
 	return (
 		<div ref={scrollRef} class="transcript" onScroll={onScroll}>
-			{snapshot.hasMore && (
-				<button class="load-older" disabled={!history || history.loadingOlder} onClick={loadOlder}>
-					{history?.loadingOlder ? "loading…" : "↑ load older messages"}
-				</button>
-			)}
-			{committed}
-			{live.map((item, i) => i === 0 && continuation ? null : <TranscriptItemView key={item.key} item={item} cwd={cwd} />)}
-			{working && <WorkingBanner summary={snapshot.summary} />}
+			<div ref={bodyRef}>
+				{snapshot.hasMore && (
+					<button class="load-older" disabled={!history || history.loadingOlder} onClick={loadOlder}>
+						{history?.loadingOlder ? "loading…" : "↑ load older messages"}
+					</button>
+				)}
+				{committed}
+				{live.map((item, i) => i === 0 && continuation ? null : <TranscriptItemView key={item.key} item={item} cwd={cwd} />)}
+				{working && <WorkingBanner summary={snapshot.summary} />}
+			</div>
 		</div>
 	);
 }
