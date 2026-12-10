@@ -3,22 +3,37 @@ import { useEffect, useState } from "preact/hooks";
 import type { DirListing } from "../../src/shared/protocol.ts";
 import { api, rawUrl } from "../lib/api.ts";
 import { isImagePath } from "../lib/lang.ts";
+import { cacheGeneration, dirListings, LISTING_CACHE_MAX_ROWS } from "../lib/listing-cache.ts";
 import { formatRelativeRef } from "../lib/mention.ts";
 import type { BoardState } from "../lib/store.ts";
 import { app } from "../lib/store.ts";
 import { fmtBytes, relAge } from "../lib/time.ts";
 export function FilesPane({ board, cwd }: { board: BoardState; cwd: string }) {
 	const path = board.filesPath ?? cwd;
-	const [listing, setListing] = useState<DirListing | null>(null);
+	const [listing, setListing] = useState<DirListing | null>(() => dirListings.get(path) ?? null);
 	const [error, setError] = useState("");
 
 	useEffect(() => {
 		let cancelled = false;
 		setError("");
-		setListing(null);
+		// Show the last listing of this directory while the fresh one loads.
+		setListing(dirListings.get(path) ?? null);
+		const since = cacheGeneration();
 		api.fsList(path).then(
-			data => !cancelled && setListing(data),
-			err => !cancelled && setError(err instanceof Error ? err.message : String(err)),
+			data => {
+				// A superseded request must not overwrite the newer answer in the cache either.
+				if (cancelled) return;
+				if (data.entries.length <= LISTING_CACHE_MAX_ROWS) dirListings.set(path, data, since);
+				else dirListings.delete(path);
+				setListing(data);
+			},
+			err => {
+				if (cancelled) return;
+				// Never leave last time's entries clickable next to an error about this directory.
+				dirListings.delete(path);
+				setListing(null);
+				setError(err instanceof Error ? err.message : String(err));
+			},
 		);
 		return () => {
 			cancelled = true;

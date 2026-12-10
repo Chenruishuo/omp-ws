@@ -1,5 +1,5 @@
 // Right board: Canvas | Files | Git | Viewer tabs.
-import type { SessionSnapshot } from "../../src/shared/protocol.ts";
+import type { CanvasInfo } from "../../src/shared/protocol.ts";
 import { useApp } from "../lib/hooks.ts";
 import type { BoardTab } from "../lib/store.ts";
 import { app } from "../lib/store.ts";
@@ -14,8 +14,9 @@ const TABS: { id: BoardTab; label: string }[] = [
 	{ id: "viewer", label: "Viewer" },
 ];
 
-function CanvasPane({ snapshot }: { snapshot: SessionSnapshot }) {
-	const canvas = snapshot.canvas;
+/** `canvas` is undefined while the session loads: draw nothing rather than a flash of "No canvas yet". */
+function CanvasPane({ canvas }: { canvas: CanvasInfo | null | undefined }) {
+	if (canvas === undefined) return null;
 	if (!canvas) {
 		return (
 			<div class="empty-note">
@@ -49,9 +50,10 @@ function CanvasPane({ snapshot }: { snapshot: SessionSnapshot }) {
 	);
 }
 
-export function Board({ snapshot }: { snapshot: SessionSnapshot }) {
+/** Needs only the session's identity and cwd, so it renders before the session's snapshot arrives. */
+export function Board({ sessionId, cwd, canvas }: { sessionId: string; cwd: string; canvas: CanvasInfo | null | undefined }) {
 	useApp();
-	const board = app.board(snapshot.summary.id);
+	const board = app.board(sessionId);
 	return (
 		<div class="board">
 			<div class="board-tabs">
@@ -63,10 +65,10 @@ export function Board({ snapshot }: { snapshot: SessionSnapshot }) {
 				))}
 			</div>
 			<div class="board-body">
-				{board.tab === "canvas" && <CanvasPane snapshot={snapshot} />}
-				{board.tab === "files" && <FilesPane board={board} cwd={snapshot.summary.cwd} />}
-				{board.tab === "git" && <GitPane cwd={snapshot.summary.cwd} />}
-				{board.tab === "viewer" && <Viewer target={board.viewer} cwd={snapshot.summary.cwd} />}
+				{board.tab === "canvas" && <CanvasPane canvas={canvas} />}
+				{board.tab === "files" && <FilesPane board={board} cwd={cwd} />}
+				{board.tab === "git" && <GitPane cwd={cwd} />}
+				{board.tab === "viewer" && <Viewer target={board.viewer} cwd={cwd} />}
 			</div>
 		</div>
 	);

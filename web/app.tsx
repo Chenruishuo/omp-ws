@@ -105,6 +105,7 @@ export function App() {
 	}
 
 	const snapshot = state.snapshot;
+	const current = snapshot?.summary ?? state.sessions.find(s => s.id === state.currentId);
 
 	return (
 		<div class={`app ${narrow ? "narrow" : ""}`}>
@@ -143,11 +144,12 @@ export function App() {
 						<Chat />
 					</section>
 				)}
-				{/* Keep the pane while a session loads, so switching does not reflow the chat twice. */}
-				{!narrow && (snapshot || state.currentId) && <Splitter containerRef={mainRef} />}
-				{(snapshot || state.currentId) && (!narrow || state.mobilePane === "board") && (
+				{/* The board needs only the session's cwd: render it at once on a switch, keyed so no pane shows another session's state. */}
+				{!narrow && current && <Splitter containerRef={mainRef} />}
+				{current && (!narrow || state.mobilePane === "board") && (
 					<section class="board-pane" style={!narrow && state.splitPx > 0 ? { width: `${state.splitPx}px`, flex: "none" } : undefined}>
-						{snapshot && <Board snapshot={snapshot} />}
+						{/* No canvas until the snapshot: its document is always the current one, so a preview's title/version would mislabel it. */}
+						<Board key={current.id} sessionId={current.id} cwd={current.cwd} canvas={snapshot ? snapshot.canvas : undefined} />
 					</section>
 				)}
 			</div>

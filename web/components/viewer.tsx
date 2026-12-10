@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { FileContent, GitDiff } from "../../src/shared/protocol.ts";
 import { api, rawUrl } from "../lib/api.ts";
+import { cacheGeneration, fileContents, gitDiffs, VIEWER_CACHE_MAX_CHARS } from "../lib/listing-cache.ts";
 import { isHtmlPath, isImagePath, isMarkdownPath, languageForPath } from "../lib/lang.ts";
 import { highlightCode } from "../lib/markdown.ts";
 import { parseUnifiedDiff } from "../lib/diff.ts";
@@ -80,20 +81,40 @@ function TextView({ text, language, path, line, endLine }: { text: string; langu
 	);
 }
 
+/** Distinct id per fetched object: content-version keys for views whose selection must not outlive the text. */
+const versions = new WeakMap<object, number>();
+let nextVersion = 0;
+function versionOf(value: object): number {
+	let v = versions.get(value);
+	if (v === undefined) versions.set(value, (v = ++nextVersion));
+	return v;
+}
+
 function FileView({ path, line, endLine, cwd }: { path: string; line?: number; endLine?: number; cwd: string }) {
-	const [content, setContent] = useState<FileContent | null>(null);
+	const [content, setContent] = useState<FileContent | null>(() => fileContents.get(path) ?? null);
 	const [error, setError] = useState("");
 	const [mdMode, setMdMode] = useState<"rendered" | "source">("rendered");
 	const [htmlMode, setHtmlMode] = useState<"source" | "render">("source");
 
+	// The text's identity, not the fetch's: TextView remounts (dropping selection and scroll) only when the shown text changes.
+	const textVersion = useMemo(() => ++nextVersion, [content?.text]);
+
+	// FileView is keyed by path, so this runs once per opened file; the cache already seeded `content`.
 	useEffect(() => {
 		let cancelled = false;
-		setContent(null);
-		setError("");
-		setHtmlMode("source");
+		const since = cacheGeneration();
 		api.fsRead(path).then(
-			data => !cancelled && setContent(data),
-			err => !cancelled && setError(err instanceof Error ? err.message : String(err)),
+			data => {
+				if (cancelled) return;
+				if ((data.text?.length ?? 0) <= VIEWER_CACHE_MAX_CHARS) fileContents.set(path, data, since);
+				else fileContents.delete(path);
+				setContent(data);
+			},
+			err => {
+				if (cancelled) return;
+				fileContents.delete(path);
+				setError(err instanceof Error ? err.message : String(err));
+			},
 		);
 		return () => {
 			cancelled = true;
@@ -169,6 +190,7 @@ function FileView({ path, line, endLine, cwd }: { path: string; line?: number; e
 				<iframe class="html-frame" src={rawUrl(path, true)} sandbox="allow-scripts allow-forms allow-popups allow-modals allow-downloads" title={path} />
 			) : (
 				<TextView
+					key={textVersion}
 					text={content.text}
 					language={content.language ?? languageForPath(path)}
 					path={path}
@@ -222,21 +244,33 @@ function DiffFileSection({ file }: { file: DiffFile }) {
 
 function DiffView({ rev, path, cwd }: { rev: string; path?: string; cwd: string }) {
 	const scrollRef = useRef<HTMLDivElement>(null);
-	const [diff, setDiff] = useState<GitDiff | null>(null);
+	const key = `${cwd}\0${rev}\0${path ?? ""}`;
+	const [diff, setDiff] = useState<GitDiff | null>(() => gitDiffs.get(key) ?? null);
 	const [error, setError] = useState("");
 
 	useEffect(() => {
 		let cancelled = false;
-		setDiff(null);
+		setDiff(gitDiffs.get(key) ?? null);
 		setError("");
+		const since = cacheGeneration();
 		api.gitDiff(cwd, rev, path).then(
-			data => !cancelled && setDiff(data),
-			err => !cancelled && setError(err instanceof Error ? err.message : String(err)),
+			data => {
+				if (cancelled) return;
+				if (data.diff.length <= VIEWER_CACHE_MAX_CHARS) gitDiffs.set(key, data, since);
+				else gitDiffs.delete(key);
+				setDiff(prev => prev && prev.diff === data.diff && prev.label === data.label ? prev : data);
+			},
+			err => {
+				if (cancelled) return;
+				gitDiffs.delete(key);
+				setError(err instanceof Error ? err.message : String(err));
+			},
 		);
 		return () => {
 			cancelled = true;
 		};
-	}, [cwd, rev, path]);
+	}, [key]);
+	const files = useMemo(() => (diff ? parseUnifiedDiff(diff.diff) : []), [diff]);
 
 	if (error) return <div class="empty-note">⚠ {error}</div>;
 	if (!diff) {
@@ -246,9 +280,9 @@ function DiffView({ rev, path, cwd }: { rev: string; path?: string; cwd: string 
 			</div>
 		);
 	}
-	const files = parseUnifiedDiff(diff.diff);
+	// Remount on new content: a selection made in the previous text must not be inserted.
 	return (
-		<div ref={scrollRef} class="diff-view">
+		<div ref={scrollRef} class="diff-view" key={versionOf(diff)}>
 			<div class="viewer-subbar">
 				<span class="diff-label">{diff.label}</span>
 				{diff.truncated && <span class="trunc-note">truncated</span>}
@@ -269,10 +303,11 @@ function DiffView({ rev, path, cwd }: { rev: string; path?: string; cwd: string 
 export function Viewer({ target, cwd }: { target: ViewerTarget | null; cwd: string }) {
 	if (!target) return <div class="empty-note">Open a file from Files/Git, or follow a link from the chat.</div>;
 	if (target.type === "diff") {
-		return <DiffView rev={target.rev} {...(target.path !== undefined ? { path: target.path } : {})} cwd={cwd} />;
+		return <DiffView key={`${cwd}\0${target.rev}\0${target.path ?? ""}`} rev={target.rev} {...(target.path !== undefined ? { path: target.path } : {})} cwd={cwd} />;
 	}
 	return (
 		<FileView
+			key={target.path}
 			path={target.path}
 			{...(target.line !== undefined ? { line: target.line } : {})}
 			{...(target.endLine !== undefined ? { endLine: target.endLine } : {})}

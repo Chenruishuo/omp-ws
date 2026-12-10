@@ -191,6 +191,12 @@ function Transcript({ snapshot, edit, atSource }: { snapshot: SessionSnapshot; e
 	);
 }
 
+// Stable empties for the loading composer, so its memoized catalog and history are not rebuilt every render.
+const NO_MESSAGES: SessionSnapshot["messages"] = [];
+const NO_TOOLS: SessionSnapshot["runningTools"] = [];
+const NO_UI: SessionSnapshot["pendingUi"] = [];
+const NO_SUBAGENTS: SessionSnapshot["subagents"] = [];
+const NO_COMMANDS: SessionSnapshot["commands"] = [];
 export function Chat() {
 	const state = useApp();
 	const snapshot = state.snapshot;
@@ -225,29 +231,46 @@ export function Chat() {
 	const editPanel = edit && !inlineEdit ? <div class="detached-edit"><MessageEditor edit={edit} atSource={false} pending={!!snapshot?.pendingUi.length}
 		onClose={() => edit.close()}>{recovery}</MessageEditor></div> : recovery;
 	if (!snapshot) {
-		const preview = state.preview;
-		if (preview && !editPanel) {
+		if (!summary) {
 			return (
-				<div class="chat chat-preview" aria-busy="true">
-					<header class="chat-header">
-						<div class="chat-titles">
-							<span class="chat-title">{preview.summary.title || "untitled"}</span>
-							<span class="spinner" title="Loading the current state…" />
-						</div>
-					</header>
-					<Transcript key={`preview:${preview.summary.id}`} snapshot={preview} atSource={false} />
+				<div class="chat-empty">
+					{editPanel ?? <><span class="spinner" /><p>Loading session…</p></>}
 				</div>
 			);
 		}
+		// Same element structure as the loaded view, so the composer stays mounted (and focused) when the snapshot lands.
+		const preview = state.preview;
 		return (
-			<div class="chat-empty">
-				{editPanel ?? <><span class="spinner" /><p>{summary?.status === "dormant" ? "Waking session…" : "Loading session…"}</p></>}
+			<div class="chat loading" aria-busy="true">
+				<header class="chat-header">
+					<div class="chat-titles">
+						<span class="chat-title">{summary.title || "untitled"}</span>
+						<span class={`status-pill st-${summary.status}`}>{summary.status}</span>
+						<span class="spinner" title="Loading the current state…" />
+					</div>
+					{summary.model && (
+						<div class="chat-tools">
+							<button class="model-chip" disabled>{`${summary.model.provider}/${summary.model.id}`}</button>
+						</div>
+					)}
+				</header>
+				{preview ? <Transcript key={`preview:${preview.summary.id}`} snapshot={preview} atSource={false} /> : (
+					<div class="chat-empty">
+						<span class="spinner" />
+						<p>{summary.status === "dormant" ? "Waking session…" : "Loading session…"}</p>
+					</div>
+				)}
+				{editPanel}
+				<Composer key={state.currentId} loading snapshot={{
+					summary, messages: preview?.messages ?? NO_MESSAGES, hasMore: false, streaming: null, runningTools: NO_TOOLS, pendingUi: NO_UI,
+					state: null, subagents: NO_SUBAGENTS, canvas: null, commands: preview?.commands ?? NO_COMMANDS,
+				}} />
 			</div>
 		);
 	}
 
 	const st = snapshot.state;
-	const model = st?.model;
+	const model = st?.model ?? snapshot.summary.model;
 	const thinking = st?.configuredThinkingLevel ?? st?.thinkingLevel ?? snapshot.summary.thinkingLevel ?? "";
 	const context = st?.contextUsage;
 	const goal = goalText(st?.goal);
@@ -366,7 +389,7 @@ export function Chat() {
 			)}
 			{st?.todoPhases && st.todoPhases.length > 0 && <TodoPanel phases={st.todoPhases} />}
 			<PendingUi requests={snapshot.pendingUi} />
-			<Composer key={snapshot.summary.id} snapshot={snapshot} />
+			<Composer key={state.currentId} snapshot={snapshot} />
 			{status !== "suspended" && modal?.kind === "skills" && <SkillPicker commands={snapshot.commands} initialQuery={modal.query}
 				onPick={cmd => {
 					if (app.modal !== modal || app.currentId !== snapshot.summary.id) return;

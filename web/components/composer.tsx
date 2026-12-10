@@ -95,7 +95,9 @@ function readImageFile(file: File): Promise<ImageContent | null> {
 function formatAttachedFiles(files: UploadedFileInfo[]): string {
 	return files.map(f => `[file: ${f.path} (${f.name}, ${fmtBytes(f.size)})]`).join("\n");
 }
-export function Composer({ snapshot }: { snapshot: SessionSnapshot }) {
+/** `loading`: the session's snapshot has not arrived. The draft stays editable, but no prompt or slash command is
+ * submitted and ↑/↓ do not browse history (its reset on load would lose the draft). Stop, Wake and uploads still act. */
+export function Composer({ snapshot, loading = false }: { snapshot: SessionSnapshot; loading?: boolean }) {
 	const state = useApp();
 	const draft = state.draftFor(snapshot.summary.id);
 	const history = state.historyOf(snapshot);
@@ -107,18 +109,16 @@ export function Composer({ snapshot }: { snapshot: SessionSnapshot }) {
 	const [mentionDismissedAt, setMentionDismissedAt] = useState<number | null>(null);
 	const [mentionResult, setMentionResult] = useState<FileSearchResponse | null>(null);
 	const [mentionIndex, setMentionIndex] = useState(0);
-	const [uploadingCount, setUploadingCount] = useState(0);
 	const [dragging, setDragging] = useState(false);
 	const [globalHistory, setGlobalHistory] = useState<PromptHistoryItem[]>(() => loadPromptHistory());
 	const [browsingHistory, setBrowsingHistory] = useState(false);
 	const taRef = useRef<HTMLTextAreaElement>(null);
 	const fileInputRef = useRef<HTMLInputElement>(null);
-	const pendingImages = useRef(0);
-	const pendingUploads = useRef(0);
 	const dragDepth = useRef(0);
 	const navRef = useRef<HistoryNavState>(INITIAL_HISTORY_NAV);
 	const catalog = useMemo(() => slashCatalog(snapshot.commands, !!snapshot.summary.ephemeral), [snapshot.commands, snapshot.summary.ephemeral]);
-	const historyEntries = useMemo(() => buildPromptHistory(snapshot.messages, globalHistory), [snapshot.messages, globalHistory]);
+	// ↑/↓ browsing is off while loading; skip the walk over the preview's messages until then.
+	const historyEntries = useMemo(() => loading ? [] : buildPromptHistory(snapshot.messages, globalHistory), [loading, snapshot.messages, globalHistory]);
 
 	const resetHistoryNav = () => {
 		if (navRef.current.index !== -1) {
@@ -276,16 +276,20 @@ export function Composer({ snapshot }: { snapshot: SessionSnapshot }) {
 	};
 
 	const send = (modeOverride?: "steer" | "followUp") => {
-		if (snapshot.summary.id !== app.currentId || text !== draft.text || images !== draft.images || files !== draft.files) return;
+		if (loading || snapshot.summary.id !== app.currentId || text !== draft.text || images !== draft.images || files !== draft.files) return;
 		const body = text.trim();
 		if (!body && images.length === 0 && files.length === 0) return;
-		if (pendingUploads.current > 0) {
+		if (draft.pendingUploads > 0) {
 			app.toast("warning", "Wait for file uploads to finish before sending.");
+			return;
+		}
+		if (draft.pendingImages > 0) {
+			app.toast("warning", "Wait for pasted images to finish loading before sending.");
 			return;
 		}
 		const doneMatch = /^\/(?:done|discard)(?:\s+([\s\S]*))?$/i.exec(body);
 		if (doneMatch && snapshot.summary.ephemeral) {
-			if (doneMatch[1]?.trim() || images.length || files.length || pendingImages.current > 0) {
+			if (doneMatch[1]?.trim() || images.length || files.length) {
 				app.toast("warning", "Use /done without arguments or attachments. Nothing was sent.");
 				return;
 			}
@@ -296,7 +300,7 @@ export function Composer({ snapshot }: { snapshot: SessionSnapshot }) {
 		}
 		const restartMatch = /^\/restart(?:\s+([\s\S]*))?$/i.exec(body);
 		if (restartMatch) {
-			if (restartMatch[1]?.trim() || images.length || files.length || pendingImages.current > 0) {
+			if (restartMatch[1]?.trim() || images.length || files.length) {
 				app.toast("warning", "Use /restart without arguments or attachments. Nothing was sent.");
 				return;
 			}
@@ -323,7 +327,7 @@ export function Composer({ snapshot }: { snapshot: SessionSnapshot }) {
 		}
 		const sleepMatch = /^\/(?:sleep|suspend)(?:\s+([\s\S]*))?$/i.exec(body);
 		if (sleepMatch) {
-			if (sleepMatch[1]?.trim() || images.length || files.length || pendingImages.current > 0) {
+			if (sleepMatch[1]?.trim() || images.length || files.length) {
 				app.toast("warning", "Use /sleep without arguments or attachments. Nothing was sent.");
 				return;
 			}
@@ -343,7 +347,7 @@ export function Composer({ snapshot }: { snapshot: SessionSnapshot }) {
 		}
 		const wakeMatch = /^\/wake(?:\s+([\s\S]*))?$/i.exec(body);
 		if (wakeMatch) {
-			if (wakeMatch[1]?.trim() || images.length || files.length || pendingImages.current > 0) {
+			if (wakeMatch[1]?.trim() || images.length || files.length) {
 				app.toast("warning", "Use /wake without arguments or attachments. Nothing was sent.");
 				return;
 			}
@@ -369,7 +373,7 @@ export function Composer({ snapshot }: { snapshot: SessionSnapshot }) {
 		}
 		const btwMatch = /^\/btw(?:\s+([\s\S]*))?$/i.exec(body);
 		if (btwMatch) {
-			if (images.length || files.length || pendingImages.current > 0) {
+			if (images.length || files.length) {
 				app.toast("warning", "Use /btw without attachments. Nothing was sent.");
 				return;
 			}
@@ -508,7 +512,7 @@ export function Composer({ snapshot }: { snapshot: SessionSnapshot }) {
 				return;
 			}
 		}
-		if ((event.key === "ArrowUp" || event.key === "ArrowDown") && !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey) {
+		if (!loading && (event.key === "ArrowUp" || event.key === "ArrowDown") && !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey) {
 			const el = taRef.current;
 			const dir = event.key === "ArrowUp" ? "up" : "down";
 			if (el && canStepHistory(dir, text, el.selectionStart, el.selectionEnd, navRef.current)) {
@@ -545,19 +549,21 @@ export function Composer({ snapshot }: { snapshot: SessionSnapshot }) {
 		}
 		const imageFiles = incoming.filter(isRasterImageFile);
 		const otherFiles = incoming.filter(f => !isRasterImageFile(f));
+		// Pending counts live on the draft: a remounted composer (after a session switch) must still wait for them.
 		if (imageFiles.length > 0) {
-			pendingImages.current++;
+			draft.pendingImages++;
+			editDraft({}); // the send button waits for it
 			void Promise.all(imageFiles.map(readImageFile))
 				.then(list => {
 					const good = list.filter((i): i is ImageContent => i !== null);
 					if (good.length) editDraft({ images: [...draft.images, ...good] });
 				})
-				.finally(() => { pendingImages.current--; });
+				.finally(() => { draft.pendingImages--; editDraft({}); });
 		}
 		if (otherFiles.length > 0) {
 			const sessionId = snapshot.summary.id;
-			pendingUploads.current += otherFiles.length;
-			setUploadingCount(c => c + otherFiles.length);
+			draft.pendingUploads += otherFiles.length;
+			editDraft({}); // redraw the uploading chip
 			for (const file of otherFiles) {
 				void api.uploadFile(sessionId, file).then(
 					uploaded => {
@@ -567,8 +573,8 @@ export function Composer({ snapshot }: { snapshot: SessionSnapshot }) {
 						app.toast("error", `Upload failed (${file.name}): ${err instanceof Error ? err.message : String(err)}`);
 					},
 				).finally(() => {
-					pendingUploads.current = Math.max(0, pendingUploads.current - 1);
-					setUploadingCount(c => Math.max(0, c - 1));
+					draft.pendingUploads = Math.max(0, draft.pendingUploads - 1);
+					editDraft({});
 				});
 			}
 		}
@@ -617,7 +623,7 @@ export function Composer({ snapshot }: { snapshot: SessionSnapshot }) {
 					))}
 				</div>
 			)}
-			{(images.length > 0 || files.length > 0 || uploadingCount > 0) && (
+			{(images.length > 0 || files.length > 0 || draft.pendingUploads > 0) && (
 				<div class="composer-attachments">
 					{images.map((img, i) => (
 						<span key={`img-${i}`} class="composer-thumb">
@@ -636,10 +642,10 @@ export function Composer({ snapshot }: { snapshot: SessionSnapshot }) {
 							</button>
 						</span>
 					))}
-					{uploadingCount > 0 && (
+					{draft.pendingUploads > 0 && (
 						<span class="composer-file-chip uploading">
 							<span class="spinner" />
-							<span>uploading{uploadingCount > 1 ? ` (${uploadingCount})` : "…"}</span>
+							<span>uploading{draft.pendingUploads > 1 ? ` (${draft.pendingUploads})` : "…"}</span>
 						</span>
 					)}
 				</div>
@@ -753,7 +759,7 @@ export function Composer({ snapshot }: { snapshot: SessionSnapshot }) {
 							wake
 						</button>
 					) : (
-						<button class="btn-primary btn-send" title="Send (Enter)" disabled={uploadingCount > 0} onClick={() => send()}>
+						<button class="btn-primary btn-send" title={loading ? "Loading the session…" : "Send (Enter)"} disabled={loading || draft.pendingUploads > 0 || draft.pendingImages > 0} onClick={() => send()}>
 							send ↵
 						</button>
 					)}

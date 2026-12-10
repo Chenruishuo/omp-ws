@@ -22,6 +22,7 @@ import { api } from "./api.ts";
 import { EditOutcomeUnknown, MessageEdit } from "./message-edit.ts";
 import { clearPromptHistory } from "./prompt-history.ts";
 import { clearRenderedMarkdown } from "./markdown.ts";
+import { clearListingCaches } from "./listing-cache.ts";
 import { DisplayedHistory } from "./displayed-history.ts";
 
 export type ConnState = "boot" | "login" | "connecting" | "open" | "closed";
@@ -42,6 +43,9 @@ interface ComposerDraft {
 	images: ImageContent[];
 	files: UploadedFileInfo[];
 	focusRequested: boolean;
+	/** Attachments still being read or uploaded; they land in this draft, so sending waits for them. */
+	pendingImages: number;
+	pendingUploads: number;
 }
 
 export type ViewerTarget =
@@ -276,6 +280,7 @@ export class App {
 						this.snapshot = this.preview = null;
 						this.recentSnapshots.clear();
 						clearRenderedMarkdown();
+						clearListingCaches();
 						this.modal = null;
 						this.drafts.clear();
 						this.messageEdits.clear();
@@ -769,7 +774,7 @@ export class App {
 	draftFor(id: string): ComposerDraft {
 		let draft = this.drafts.get(id);
 		if (!draft) {
-			draft = { text: "", images: [], files: [], focusRequested: false };
+			draft = { text: "", images: [], files: [], focusRequested: false, pendingImages: 0, pendingUploads: 0 };
 			this.drafts.set(id, draft);
 		}
 		return draft;

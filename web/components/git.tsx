@@ -2,6 +2,7 @@
 import { useEffect, useState } from "preact/hooks";
 import type { GitStatus } from "../../src/shared/protocol.ts";
 import { api, ApiError } from "../lib/api.ts";
+import { cacheGeneration, gitStatuses, LISTING_CACHE_MAX_ROWS } from "../lib/listing-cache.ts";
 import { app } from "../lib/store.ts";
 
 function codeClass(code: string): string {
@@ -13,24 +14,26 @@ function codeClass(code: string): string {
 }
 
 export function GitPane({ cwd }: { cwd: string }) {
-	const [status, setStatus] = useState<GitStatus | null>(null);
+	const [status, setStatus] = useState<GitStatus | null>(() => gitStatuses.get(cwd) ?? null);
 	const [error, setError] = useState("");
 	const [seq, setSeq] = useState(0);
 
 	useEffect(() => {
 		let cancelled = false;
+		const since = cacheGeneration();
 		api.gitStatus(cwd).then(
 			data => {
-				if (!cancelled) {
-					setStatus(data);
-					setError("");
-				}
+				if (cancelled) return;
+				if (data.files.length <= LISTING_CACHE_MAX_ROWS) gitStatuses.set(cwd, data, since);
+				else gitStatuses.delete(cwd);
+				setStatus(data);
+				setError("");
 			},
 			err => {
-				if (!cancelled) {
-					setStatus(null);
-					setError(err instanceof ApiError && err.status === 404 ? "Not a git repository." : String(err instanceof Error ? err.message : err));
-				}
+				if (cancelled) return;
+				gitStatuses.delete(cwd);
+				setStatus(null);
+				setError(err instanceof ApiError && err.status === 404 ? "Not a git repository." : String(err instanceof Error ? err.message : err));
 			},
 		);
 		return () => {
