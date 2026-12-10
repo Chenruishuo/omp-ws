@@ -2,7 +2,7 @@
 import DOMPurify from "dompurify";
 import hljs from "highlight.js/lib/common";
 import katex from "katex";
-import { Marked } from "marked";
+import { Marked, Renderer } from "marked";
 import type { TokenizerAndRendererExtension } from "marked";
 import { imageSrc } from "./links.ts";
 import { matchDisplayMath, matchInlineMath } from "./math.ts";
@@ -11,9 +11,19 @@ export function escapeHtml(text: string): string {
 	return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
 
+// Raw HTML is legal Markdown too. Only compiler-emitted spans may substitute clipboard text.
+// getRandomValues, unlike randomUUID, is available on plain HTTP. The proof is not kept in the DOM/cache.
+const mathProof = Array.from(crypto.getRandomValues(new Uint32Array(4)), n => n.toString(16).padStart(8, "0")).join("");
+
+let inTableCell = false;
+
+/** KaTeX output tagged with the source it was written as, so copying a formula yields its LaTeX. */
 function renderTex(tex: string, raw: string, display: boolean): string {
 	try {
-		return katex.renderToString(tex, { displayMode: display, output: "html", throwOnError: true });
+		const html = katex.renderToString(tex, { displayMode: display, output: "html", throwOnError: true });
+		// Marked's GFM cell lexer has already removed one backslash from every escaped pipe.
+		if (inTableCell) raw = raw.replace(/\|/g, "\\|");
+		return `<span class="math-src${display ? " math-display" : ""}" data-math-proof="${mathProof}" data-tex="${escapeHtml(raw)}">${html}</span>`;
 	} catch {
 		// KaTeX error → fall back to the raw source text.
 		return `<span class="math-error">${escapeHtml(raw)}</span>`;
@@ -65,6 +75,12 @@ const marked = new Marked({ gfm: true, async: false });
 marked.use({
 	extensions: mathExtensions,
 	renderer: {
+		tablecell(cell) {
+			inTableCell = true;
+			try { return Renderer.prototype.tablecell.call(this, cell); } finally { inTableCell = false; }
+		},
+		// Active form controls are forbidden in chat. Keep task state visible and copyable.
+		checkbox({ checked }) { return `<span class="task-marker">[${checked ? "x" : " "}]</span> `; },
 		code({ text, lang }) {
 			const language = (lang ?? "").split(/\s+/)[0] ?? "";
 			return `<pre class="codeblock"><code class="hljs${language ? ` language-${escapeHtml(language)}` : ""}">${highlightCode(text, language)}</code></pre>\n`;
@@ -82,11 +98,32 @@ function installHooks(): void {
 	DOMPurify.addHook("uponSanitizeAttribute", (node, attr) => {
 		// Bare filenames with a line suffix resemble URI schemes to the sanitizer/browser.
 		if (node.tagName === "A" && attr.attrName === "href" && /^[a-z][a-z\d.+-]*:\d+(?:-\d+)?$/i.test(attr.attrValue)) attr.attrValue = `./${attr.attrValue}`;
+		// DOMPurify deliberately rejects some attribute values (even the inequality `a[i]>0`).
+		// Preserve such source as inert JSON with no markup delimiters; do not weaken its policy.
+		if (attr.attrName === "data-tex" && node.getAttribute("data-math-proof") === mathProof &&
+			!DOMPurify.isValidAttribute("span", attr.attrName, attr.attrValue)) {
+			node.setAttribute("data-tex-json", JSON.stringify(attr.attrValue).replace(/</g, "\\u003c").replace(/>/g, "\\u003e"));
+			attr.keepAttr = false;
+		}
 	});
 	DOMPurify.addHook("afterSanitizeAttributes", node => {
+		if (node.hasAttribute("data-math-proof") || node.hasAttribute("data-tex") || node.hasAttribute("data-tex-json")) {
+			if (node.getAttribute("data-math-proof") !== mathProof) {
+				node.removeAttribute("data-tex");
+				node.removeAttribute("data-tex-json");
+			}
+			node.removeAttribute("data-math-proof");
+		}
 		if (node.tagName === "IMG") {
 			const src = node.getAttribute("src") ?? "";
-			if (src) node.setAttribute("src", imageSrc(src, currentCwd));
+			node.removeAttribute("data-original-src");
+			if (src) {
+				const url = imageSrc(src, currentCwd);
+				if (src !== url) {
+					node.setAttribute("data-original-src", src);
+					node.setAttribute("src", url);
+				}
+			}
 			node.setAttribute("loading", "lazy");
 		}
 		if (node.tagName === "A") {
@@ -116,6 +153,11 @@ export function clearRenderedMarkdown(): void {
 	rendered.clear();
 }
 
+/** Markdown → HTML before sanitizing: what `renderMarkdown` cleans. Never insert it into the page as is. */
+export function markdownToUnsafeHtml(src: string): string {
+	return marked.parse(src) as string;
+}
+
 /** Renders trusted-ish Markdown (chat, previews) to sanitized HTML. `cache: false` for text still streaming,
  * whose every delta is a new text that would evict finished ones. */
 export function renderMarkdown(src: string, cwd: string, cache = true): string {
@@ -128,7 +170,7 @@ export function renderMarkdown(src: string, cwd: string, cache = true): string {
 	}
 	installHooks();
 	currentCwd = cwd || "/";
-	const html = DOMPurify.sanitize(marked.parse(src) as string, CHAT_SANITIZE);
+	const html = DOMPurify.sanitize(markdownToUnsafeHtml(src), CHAT_SANITIZE);
 	if (key !== undefined) {
 		rendered.set(key, html);
 		if (rendered.size > RENDERED_MAX) rendered.delete(rendered.keys().next().value!);

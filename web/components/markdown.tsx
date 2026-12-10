@@ -1,5 +1,6 @@
 // Rendered Markdown with workspace link handling.
-import { useEffect, useMemo, useRef } from "preact/hooks";
+import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { copyToClipboard, toCleanHtml } from "../lib/copy.ts";
 import { parseLink } from "../lib/links.ts";
 import { renderMarkdown } from "../lib/markdown.ts";
 import { app } from "../lib/store.ts";
@@ -48,14 +49,7 @@ export function Md({ text, cwd, className, streaming = false }: { text: string; 
 						btn.classList.remove("copied");
 					}, 1500);
 				};
-				if (!navigator.clipboard?.writeText) {
-					showStatus("unavailable", false);
-					return;
-				}
-				void navigator.clipboard.writeText(code).then(
-					() => showStatus("copied", true),
-					() => showStatus("failed", false),
-				);
+				void copyToClipboard(code).then(ok => showStatus(ok ? "copied" : "failed", ok));
 			});
 			pre.appendChild(btn);
 		}
@@ -69,4 +63,24 @@ export function Md({ text, cwd, className, streaming = false }: { text: string; 
 	};
 	// eslint-disable-next-line react/no-danger
 	return <div ref={hostRef} class={`md ${className ?? ""}`} onClick={onClick} dangerouslySetInnerHTML={{ __html: html }} />;
+}
+
+/** Copies a whole rendered message: its Markdown source as text, its rendering (LaTeX as written) as HTML. */
+export function CopyButton({ text }: { text: string }) {
+	const [status, setStatus] = useState<"copied" | "failed" | null>(null);
+	const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+	useEffect(() => () => clearTimeout(timer.current), []);
+	const onClick = (event: MouseEvent) => {
+		const md = (event.currentTarget as HTMLElement).closest("[data-copy-scope]")?.querySelector(".md");
+		void copyToClipboard(text, md ? toCleanHtml(md) : undefined).then(ok => {
+			setStatus(ok ? "copied" : "failed");
+			clearTimeout(timer.current);
+			timer.current = setTimeout(() => setStatus(null), 1500);
+		});
+	};
+	return (
+		<button type="button" class={`btn-ghost msg-copy ${status ?? ""}`} title="Copy as Markdown" onClick={onClick}>
+			{status ?? "copy"}
+		</button>
+	);
 }

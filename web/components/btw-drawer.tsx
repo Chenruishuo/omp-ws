@@ -5,7 +5,7 @@ import type { BtwHistoryRecord, BtwHistoryTurn, SessionSnapshot } from "../../sr
 import { useClock } from "../lib/hooks.ts";
 import { app } from "../lib/store.ts";
 import { fmtDuration, relAge } from "../lib/time.ts";
-import { Md } from "./markdown.tsx";
+import { CopyButton, Md } from "./markdown.tsx";
 
 function latestTurn(rec: BtwHistoryRecord): BtwHistoryTurn {
 	return rec.followUps?.length ? rec.followUps[rec.followUps.length - 1]! : rec;
@@ -24,7 +24,7 @@ function TurnView({ turn, cwd, recordId }: { turn: BtwHistoryTurn; cwd: string; 
 				<span class="btw-q-tag">Q</span>
 				<div class="btw-q-text">{turn.question}</div>
 			</div>
-			<div class={`btw-a btw-status-${turn.status}`}>
+			<div class={`btw-a btw-status-${turn.status}`} data-copy-scope>
 				{turn.answer ? (
 					<Md text={turn.answer} cwd={cwd} streaming={running} />
 				) : running ? (
@@ -56,6 +56,7 @@ function TurnView({ turn, cwd, recordId }: { turn: BtwHistoryTurn; cwd: string; 
 								<span class={`btw-badge btw-badge-${turn.status}`}>{turn.status}</span>
 							)}
 							<span class="btw-age">{relAge(turn.updatedAt)}</span>
+							{turn.answer && <CopyButton text={turn.answer} />}
 						</>
 					)}
 				</div>

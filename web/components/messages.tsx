@@ -6,7 +6,7 @@ import { useClock } from "../lib/hooks.ts";
 import { app } from "../lib/store.ts";
 import { fmtDuration } from "../lib/time.ts";
 import { toolResultText, type ToolRow, type TranscriptItem } from "../lib/transcript.ts";
-import { Md } from "./markdown.tsx";
+import { CopyButton, Md } from "./markdown.tsx";
 
 function UserBubble({ message, cwd }: { message: UserMessage; cwd: string }) {
 	const blocks: ContentBlock[] = typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content;
@@ -158,8 +158,9 @@ export function TranscriptItemView({ item, cwd }: { item: TranscriptItem; cwd: s
 			return <UserBubble message={item.message} cwd={cwd} />;
 		case "text":
 			return (
-				<div class={`msg-assistant ${item.streaming ? "streaming" : ""}`}>
+				<div class={`msg-assistant ${item.streaming ? "streaming" : ""}`} data-copy-scope>
 					<Md text={item.text} cwd={cwd} streaming={item.streaming} />
+					{!item.streaming && <CopyButton text={item.text} />}
 				</div>
 			);
 		case "thinking":
