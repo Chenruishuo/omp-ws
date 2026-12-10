@@ -415,6 +415,13 @@ function handleCommand(cmd: Json): void {
 					case "retained_suffix": messages.push(...old.slice(messages.length + 1)); break;
 					case "missing_prefix": messages.shift(); break;
 					case "missing_reply": messages.pop(); break;
+					case "reinject": { // a hook appends an abandoned message (FAKE_REINJECT) as a new entry
+						const back = JSON.parse(process.env.FAKE_REINJECT!) as Json;
+						saveMessage(back);
+						messages.push(back);
+						persistTree();
+						break;
+					}
 					case "missing_kept_root": messages.splice(1, 1); break;
 					case "wrong_leaf": leafId = target.id; break; // correct live prefix, wrong durable location
 					case "old_notice": leafId = [...entries.keys()].at(-1)!; messages = branchMessages(); break;
@@ -487,9 +494,23 @@ function handleCommand(cmd: Json): void {
 		case "get_model_picker":
 			respond(cmd, { rows: [{ provider: "fake", id: "fake-model-1" }], recent: 0, total: 1 });
 			return;
-		case "compact":
+		case "compact": {
+			// Native compaction: a summary stands in for everything before the last user request. The live
+			// context changes, the rows a client already shows do not (no history frame).
+			out({ type: "manual_compaction_start" });
+			let kept = "";
+			for (let id: string | null = leafId; id !== null && !kept;) {
+				const entry: Entry = entries.get(id)!;
+				if (entry.type === "message" && (entry.message as Json).role === "user") kept = entry.id;
+				id = entry.parentId;
+			}
+			appendEntry({ type: "compaction", firstKeptEntryId: kept, summary: "compacted" });
+			messages = branchMessages();
+			persistTree();
+			out({ type: "manual_compaction_end", result: { summary: "compacted" }, aborted: false });
 			respond(cmd, { summary: "compacted" });
 			return;
+		}
 		case "abort":
 			if (heldTicket) { out({ type: "prompt_result", id: heldTicket, agentInvoked: false, status: "aborted" }); heldTicket = undefined; }
 			releaseEntries?.();

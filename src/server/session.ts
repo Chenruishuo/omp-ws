@@ -27,7 +27,7 @@ import type {
 } from "../shared/protocol.ts";
 import { WorkspaceError, type CommandOrigin, type SessionHandle, type WorkspaceCommandHandler } from "./hub-types.ts";
 import { CANVAS_TOOL, type CanvasManager, type CanvasRecord, type SessionCanvas } from "./canvas.ts";
-import { displayMessage, isTranscriptPrefix, NativeHistory, staleSelection } from "./native-history.ts";
+import { displayMessage, isTranscriptPrefix, NativeHistory, sameContextItem, staleSelection } from "./native-history.ts";
 import { OmpRpcClient, RpcError, type LogFn, type PreparedRequest, type RpcExitInfo } from "./rpc-client.ts";
 
 export const WORKSPACE_SYSTEM_PROMPT = [
@@ -165,6 +165,9 @@ export class WorkspaceSession implements SessionHandle {
 	private inFlightCommands = 0;
 	private readonly admittedPrompts = new Set<string>();
 	private compacting = false;
+	/** Native context rewrites (completed compactions) seen, and how many the shown rows were read after. */
+	private contextEpoch = 0;
+	private shownEpoch = 0;
 	private feishuLinked = false;
 	private stateTimer: Timer | undefined;
 
@@ -552,6 +555,8 @@ export class WorkspaceSession implements SessionHandle {
 		const client = this.requireClient();
 		let epoch = this.historyToken;
 		const load = ++this.historyLoad;
+		// Rows read across a compaction may predate it: they count as read before it.
+		const readEpoch = this.contextEpoch;
 		const current = () => client === this.client && epoch === this.historyToken && load === this.historyLoad;
 		let bytes = 0;
 		const rows: DisplayMessage[] = [];
@@ -565,7 +570,7 @@ export class WorkspaceSession implements SessionHandle {
 			this.smallNativeHistory = bytes <= 768 * 1024;
 			if (stage) { stage(rows); return; }
 			const rewritten = opaqueChange || (!this.record.historyPending && !isTranscriptPrefix(this.transcript, rows));
-			this.installHistory(rows);
+			this.installHistory(rows, true, readEpoch);
 			if (rewritten) {
 				epoch = this.historyToken = crypto.randomUUID();
 				this.subagents = [];
@@ -614,8 +619,9 @@ export class WorkspaceSession implements SessionHandle {
 		return current();
 	}
 
-	private installHistory(rows: DisplayMessage[], synced = true): void {
+	private installHistory(rows: DisplayMessage[], synced = true, readEpoch = this.contextEpoch): void {
 		this.openedEdits.clear();
+		this.shownEpoch = readEpoch;
 		this.lastEditLeaf = undefined;
 		this.transcript = rows;
 		this.historySynced = synced;
@@ -765,6 +771,9 @@ export class WorkspaceSession implements SessionHandle {
 			case "auto_compaction_end":
 			case "manual_compaction_end":
 				this.compacting = false;
+				// A completed compaction or shake (which elides finished replies, with no result; even one that then
+				// reports falling short of its target has already rewritten) changes the native context.
+				if ((isRecord(frame.result) || frame.action === "shake") && frame.aborted !== true && frame.skipped !== true) this.contextEpoch++;
 				this.touchProgress();
 				this.maybeClearRunTelemetry();
 				this.forward(frame);
@@ -1424,6 +1433,25 @@ export class WorkspaceSession implements SessionHandle {
 				return source;
 			}
 			if (typeof cmd.text !== "string" || (!cmd.text.trim() && !source.images.length)) throw new WorkspaceError("Enter a message to send.", "invalid_message");
+			// The navigation proof compares the moved context with the live context before the move. The shown
+			// rows are that context unless a compaction rewrote it since they were read: then read it, and find
+			// the target in it. Absent (or not alone) there, only a crossed compaction can still prove the move.
+			let proofSource = sourceTranscript, proofCut = row.index, abandoned: DisplayMessage[] | undefined;
+			if (this.shownEpoch !== this.contextEpoch) {
+				const readEpoch = this.contextEpoch;
+				let live: DisplayMessage[] | undefined;
+				if (!await this.loadHistory(rows => { live = rows; }) || !live || this.contextEpoch !== readEpoch) throw staleSelection();
+				const found = live.flatMap((r, i) => sameContextItem(r, row) ? [i] : []);
+				if (found.length === 1) {
+					proofSource = live;
+					proofCut = found[0]!;
+					// What the user abandons is also what the screen showed after the target.
+					abandoned = [...live.slice(proofCut), ...sourceTranscript.slice(row.index)];
+				} else if (history.compactedAfter(source.entryId)) {
+					// The whole live context lies past the target (its summary included): none of it may come back.
+					abandoned = [...live, ...sourceTranscript.slice(row.index)];
+				} else throw staleSelection();
+			}
 			this.rpcPromptCommand(cmd.text, true);
 			const prompt = client.prepareRequest({ type: "prompt", message: cmd.text, ...(source.images.length ? { images: source.images } : {}) });
 			let data: unknown;
@@ -1449,6 +1477,7 @@ export class WorkspaceSession implements SessionHandle {
 				this.applyState(current, { emit: true, allowReload: false });
 				this.assertResendIdle(current);
 				const pendingRows = this.transcript, pendingLength = pendingRows.length;
+				const readEpoch = this.contextEpoch;
 				let checkedRows: DisplayMessage[] | undefined;
 				if (!await this.loadHistory(rows => { checkedRows = rows; }) || !checkedRows) throw staleSelection();
 				const rows = checkedRows, count = rows.length;
@@ -1456,20 +1485,21 @@ export class WorkspaceSession implements SessionHandle {
 				const final = await this.readNativeState(client);
 				if (final.sessionId !== sourceSessionId || final.sessionFile !== state.sessionFile) throw staleSelection();
 				const verify = (since?: string) => client.request({ type: "get_entries", since }, { onData: data => {
-					if (this.client !== client || this.transcript !== pendingRows || pendingRows.length !== pendingLength) throw staleSelection();
+					if (this.client !== client || this.transcript !== pendingRows || pendingRows.length !== pendingLength || this.contextEpoch !== readEpoch) throw staleSelection();
 					this.assertResendIdle(final);
 					const restored = new NativeHistory(data, since);
-					if (!restored.verifyNavigationFrom(history, source.entryId, sourceTranscript, row.index, rows)) return;
+					if (!restored.verifyNavigationFrom(history, source.entryId, proofSource, proofCut, rows, abandoned)) return;
 					this.rpcPromptCommand(cmd.text, true);
 					this.lastError = undefined;
 					// Install on the last proof response, before any following native event can be delivered.
-					this.installHistory(rows);
+					this.installHistory(rows, true, readEpoch);
 					this.finishHistoryRecovery();
 					this.emitEvent({ kind: "history" });
 				} });
 				await verify(history.cursor);
 				if (this.transcript === pendingRows) await verify(); // compaction / native error sanitization: reread real ancestors
-				if (this.transcript !== rows || rows.length !== count) throw staleSelection();
+				// A compaction since the read would send the prompt into a context nobody proved.
+				if (this.transcript !== rows || rows.length !== count || this.contextEpoch !== readEpoch) throw staleSelection();
 				this.assertResendIdle(final);
 				this.rpcPromptCommand(cmd.text, true);
 				void this.refreshSubagents();

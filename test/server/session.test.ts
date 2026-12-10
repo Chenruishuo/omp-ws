@@ -679,6 +679,55 @@ describe("WorkspaceSession", () => {
 		expect(h.events.some(e => isFakeReceived(e, "new request"))).toBe(summarized);
 	});
 
+	test.each(["intact", "late_read", "missing_reply", "missing_prefix"])("an edit after a live compaction is proven against the summarized context, not the rows still shown (%s)", async variant => {
+		const seed = [{ role: "user", content: "first request", timestamp: 1 }, { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "first answer" }], timestamp: 2 },
+			{ role: "user", content: "second request", timestamp: 3 }, { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "second answer" }], timestamp: 4 }];
+		const sends = variant === "intact" || variant === "late_read";
+		const h = makeHarness({ env: { FAKE_HISTORY_JSON: JSON.stringify(seed), FAKE_ECHO_COMMANDS: "1", ...(sends ? {} : { FAKE_TREE_CONTEXT: variant }) } });
+		await h.session.snapshot();
+		if (variant === "late_read") {
+			// A history read issued before the compaction lands after it: its rows still predate the summary.
+			await h.session.command({ type: "prompt", text: "DELAY_HISTORY_RELOAD" });
+			await h.waitForEvent(e => e.kind === "omp" && e.frame.type === "fake_history_waiting");
+		}
+		await h.session.command({ type: "compact" });
+		if (variant === "late_read") await h.session.command({ type: "abort" }); // releases the pre-compaction page
+		await h.session.command({ type: "prompt", text: "SAY next" });
+		await h.waitForEvent(e => e.kind === "omp" && e.frame.type === "session_settled");
+		const before = await h.session.snapshot();
+		// The summary replaced the first turn in the live context only; the transcript still shows it.
+		expect(before.messages.map(m => m.message.content)).toEqual(["first request", [{ type: "text", text: "first answer" }], "second request",
+			[{ type: "text", text: "second answer" }], [{ type: "text", text: "SAY next" }], [{ type: "text", text: "next" }]]);
+		const edit = await openEdit(h, before.messages[4]!);
+		const settled = (e: SessionEvent) => e.kind === "omp" && e.frame.type === "session_settled";
+		const turns = h.events.filter(settled).length;
+		const result = await h.session.command({ type: "resend_message", ...editGuard(before.summary), entryId: edit.entryId, text: "SAY revised" });
+		if (!sends) {
+			// Dropping the summary or an authored turn after it is not a restore.
+			expect(result).toMatchObject({ status: "not_sent" });
+			expect(h.events.some(e => isFakeReceived(e, "SAY revised"))).toBe(false);
+			return;
+		}
+		expect(result).toEqual({ status: "sent" });
+		await h.waitForEvent(e => settled(e) && h.events.filter(settled).length > turns);
+		expect(h.session.currentSnapshot().messages.map(m => m.message.content ?? m.message.summary)).toEqual(["compacted", "second request",
+			[{ type: "text", text: "second answer" }], [{ type: "text", text: "SAY revised" }], [{ type: "text", text: "revised" }]]);
+	});
+
+	test("a hook cannot re-inject a reply that only the screen still shows after a compaction", async () => {
+		const failed = { role: "assistant", stopReason: "error", content: [], timestamp: 4 };
+		const seed = [{ role: "user", content: "first request", timestamp: 1 }, { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "first answer" }], timestamp: 2 },
+			{ role: "user", content: "edit me", timestamp: 3 }, failed];
+		const h = makeHarness({ env: { FAKE_HISTORY_JSON: JSON.stringify(seed), FAKE_ECHO_COMMANDS: "1", FAKE_TREE_CONTEXT: "reinject", FAKE_REINJECT: JSON.stringify(failed) } });
+		await h.session.snapshot();
+		await h.session.command({ type: "compact" }); // the rebuilt live context filters the failed reply
+		const before = await h.session.snapshot();
+		expect(before.messages.at(-1)?.message.stopReason).toBe("error");
+		const edit = await openEdit(h, before.messages[2]!);
+		expect(await h.session.command({ type: "resend_message", ...editGuard(before.summary), entryId: edit.entryId, text: "SAY revised" })).toMatchObject({ status: "not_sent" });
+		expect(h.events.some(e => isFakeReceived(e, "SAY revised"))).toBe(false);
+	});
+
 	test.each(["get_entries", "get_state", "get_messages", "prompt"])("explicit post-move %s failure is unsent and cannot reuse the old edit", async failure => {
 		const h = makeHarness({ env: { FAKE_HISTORY_COUNT: "4", FAKE_AFTER_TREE_FAIL: failure, FAKE_ECHO_COMMANDS: "1" } });
 		const before = await h.session.snapshot();

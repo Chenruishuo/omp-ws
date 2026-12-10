@@ -44,12 +44,21 @@ function matches(row: DisplayMessage, entry: Entry): boolean {
 		(m.customType !== "skill-prompt" || skillPromptText(m) === skillPromptText(seen));
 }
 
-function sameContextItem(a: DisplayMessage, b: DisplayMessage): boolean {
+export function sameContextItem(a: DisplayMessage, b: DisplayMessage): boolean {
 	if (a.editKey?.startsWith("entry:") && b.editKey?.startsWith("entry:")) return a.editKey === b.editKey;
 	const x = a.message, y = b.message;
 	return x.role === y.role && x.timestamp === y.timestamp && x.attribution === y.attribution && x.customType === y.customType && x.toolCallId === y.toolCallId &&
 		x.synthetic === y.synthetic && x.excludeFromContext === y.excludeFromContext && skillPromptText(x) === skillPromptText(y) &&
 		(x.content === undefined ? isDeepStrictEqual(x, y) : isDeepStrictEqual(x.content, y.content));
+}
+
+/** What the model reads of a compaction summary; display and accounting fields (`warning`, `tokensAfter`) and the
+ * replay offset derived from the path below (`historyRewriteAt`) can differ between projections of the same one. */
+const SUMMARY_INPUT = ["summary", "timestamp", "blocks", "retainedPrompts", "images", "method", "providerPayload"] as const;
+
+function sameSummary(a: DisplayMessage, b: DisplayMessage): boolean {
+	const x = a.message as Record<string, unknown>, y = b.message as Record<string, unknown>;
+	return y.role === "compactionSummary" && SUMMARY_INPUT.every(k => isDeepStrictEqual(x[k], y[k]));
 }
 
 export function isTranscriptPrefix(source: DisplayMessage[], current: DisplayMessage[], count = source.length): boolean {
@@ -128,8 +137,21 @@ export class NativeHistory {
 		return leaf === null;
 	}
 
-	/** False requests a full post-hook read: the live context needs proof against retained native ancestors. */
-	verifyNavigationFrom(before: NativeHistory, selected: string, source: DisplayMessage[], cut: number, rows: DisplayMessage[]): boolean {
+	/** A compaction appended after `selected` on the current path: the live context may summarize `selected` away. */
+	compactedAfter(selected: string): boolean {
+		for (const e of this.path()) {
+			if (e.id === selected) return false;
+			if (e.type === "compaction") return true;
+		}
+		return false;
+	}
+
+	/**
+	 * False requests a full post-hook read: the live context needs proof against retained native ancestors.
+	 * `abandoned`: what the move leaves behind and a hook must not re-inject (default: the source after `cut`).
+	 */
+	verifyNavigationFrom(before: NativeHistory, selected: string, source: DisplayMessage[], cut: number, rows: DisplayMessage[],
+		abandoned = source.slice(cut)): boolean {
 		const parent = before.entry(selected)?.parentId;
 		if (parent !== null && typeof parent !== "string") throw staleSelection();
 		// Only entries appended AFTER the pre-navigation read can be hook additions. An old sibling is
@@ -148,31 +170,27 @@ export class NativeHistory {
 			id = e.parentId;
 		}
 		// A compaction appended AFTER this target used to project a summary in place of its earlier ancestors.
-		let crossedCompaction = false;
-		for (const e of before.path()) {
-			if (e.id === selected) break;
-			if (e.type === "compaction") { crossedCompaction = true; break; }
-		}
+		const crossedCompaction = before.compactedAfter(selected);
 		if (crossedCompaction || prefix !== cut || !isTranscriptPrefix(source, rows, cut)) {
 			if (this.since !== undefined) return false;
 			this.assertAncestorContext(parent, rows, prefix, crossedCompaction);
 			if (!crossedCompaction) {
-				// Rebuild can sanitize failed/incomplete work even without compaction. It must still retain
-				// the user's earlier requests and completed text replies; a truncated hook context is not a restore.
+				// Rebuild can sanitize failed/incomplete work even without compaction. It must still retain the live
+				// summary, the user's earlier requests and completed text replies; a truncated hook context is not a restore.
 				let next = 0;
 				for (let i = 0; i < cut; i++) {
 					const old = source[i]!, m = old.message;
-					if (!old.editKey && !(m.role === "assistant" && (m.stopReason === "stop" || m.stopReason === "length") &&
+					if (!old.editKey && m.role !== "compactionSummary" && !(m.role === "assistant" && (m.stopReason === "stop" || m.stopReason === "length") &&
 						Array.isArray(m.content) && m.content.some(block => block.type === "text" && block.text))) continue;
-					while (next < prefix && !sameContextItem(old, rows[next]!)) next++;
+					while (next < prefix && !(m.role === "compactionSummary" ? sameSummary(old, rows[next]!) : sameContextItem(old, rows[next]!))) next++;
 					if (next === prefix) throw staleSelection();
 					next++;
 				}
 			}
 		}
 		// A hook may add an independent entry, but must not re-inject one of the abandoned messages.
-		for (let i = prefix; i < rows.length; i++) for (let j = cut; j < source.length; j++) {
-			if (sameContextItem(rows[i]!, source[j]!)) throw staleSelection();
+		for (let i = prefix; i < rows.length; i++) for (const gone of abandoned) {
+			if (sameContextItem(rows[i]!, gone)) throw staleSelection();
 		}
 		return true;
 	}
