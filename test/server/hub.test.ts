@@ -106,6 +106,14 @@ describe("Hub", () => {
 		expect(hub.get(id)!.summary().historyRecovery).toBeUndefined();
 	});
 
+	test("hidden /btw topics survive a restart and drop malformed ids", async () => {
+		const dir = tempDir("omp-ws-hidden-btw-");
+		const id = crypto.randomUUID();
+		await Bun.write(join(dir, "state.json"), JSON.stringify({ version: 1, sessions: [{ id, cwd: dir, ompSessionId: id, hiddenBtw: ["btw-1", 7, "", "btw-2"] }] }));
+		const hub = await makeHub(dir);
+		expect(hub.get(id)!.currentSnapshot().btwHidden).toEqual(["btw-1", "btw-2"]);
+	});
+
 	test("persists state.json and restores sessions as dormant; lazy respawn works", async () => {
 		const stateDir = tempDir("omp-ws-hub-");
 		const cwd = tempDir("omp-ws-cwd-");

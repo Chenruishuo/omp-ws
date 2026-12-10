@@ -185,6 +185,12 @@ const HISTORY: DisplayMessage[] = [
 	{ index: 11, message: { role: "user", content: "Nice. Now draw me a latency dashboard and prep the deploy.", timestamp: now - 600_000 } },
 ];
 
+const BTW: NonNullable<SessionSnapshot["btw"]> = [
+	{ id: "btw-lock", leafId: null, question: "What does the ranking lock protect?", answer: "It serializes writes to the **rank cache**.", status: "complete", createdAt: now - 300_000, updatedAt: now - 290_000 },
+	{ id: "btw-old", leafId: null, question: "Old scratch question", answer: "An old answer.", status: "complete", createdAt: now - 900_000, updatedAt: now - 890_000 },
+];
+const btwHidden = new Set<string>();
+
 function snapshot(): SessionSnapshot {
 	return {
 		summary: summary("running", 1),
@@ -226,6 +232,8 @@ function snapshot(): SessionSnapshot {
 			{ name: "model", description: "Switch model", input: { hint: "<provider/model>" } },
 			{ name: "security", description: "Run a security scan", input: { hint: "<plan|scan|status>" } },
 		],
+		btw: BTW,
+		btwHidden: [...btwHidden],
 	};
 }
 
@@ -661,6 +669,12 @@ const server = Bun.serve<SocketData, never>({
 								{ role: "assistant", content: [{ type: "text", text: "Drafted the v0.4 section with the ranking fix." }] },
 							],
 						});
+						return;
+					case "btw_hide":
+						if (cmd.hidden) btwHidden.add(cmd.recordId);
+						else btwHidden.delete(cmd.recordId);
+						ok({ hidden: [...btwHidden] });
+						sendEvent(ws, { kind: "btw_hidden", ids: [...btwHidden] });
 						return;
 					default:
 						ok();

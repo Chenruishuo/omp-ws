@@ -48,6 +48,8 @@ export interface SessionRecord {
 	identityUnconfirmed?: true;
 	/** Native ID is known, but the current conversation has not been reloaded. */
 	historyPending?: true;
+	/** Side-question records the user hid in this workspace (omp keeps them). */
+	hiddenBtw?: string[];
 	cwd: string;
 	preset?: string;
 	model?: string;
@@ -120,7 +122,7 @@ const COMMANDS = {
 	prompt: true, abort: true, abort_and_restore_queue: true, remove_queued: true, promote_queued: true,
 	ui_response: true, set_model: true, set_thinking: true, model_picker: true, compact: true,
 	edit_message: true, resend_message: true, reload_history: true, restart: true, suspend: true, wake: true, rename: true, older_messages: true, tool_detail: true,
-	steer_subagent: true, cancel_subagent: true, subagent_messages: true, btw: true, btw_cancel: true,
+	steer_subagent: true, cancel_subagent: true, subagent_messages: true, btw: true, btw_cancel: true, btw_hide: true,
 } satisfies Record<ClientCommand["type"], true>;
 
 export class WorkspaceSession implements SessionHandle {
@@ -249,6 +251,7 @@ export class WorkspaceSession implements SessionHandle {
 			canvas: this.canvas.info(),
 			commands: this.commands,
 			btw: this.btw,
+			btwHidden: this.record.hiddenBtw ?? [],
 		};
 	}
 
@@ -260,6 +263,8 @@ export class WorkspaceSession implements SessionHandle {
 	async command(cmd: ClientCommand, origin?: CommandOrigin): Promise<unknown> {
 		try {
 			if (!Object.hasOwn(COMMANDS, cmd.type)) throw new WorkspaceError(`Unknown command: ${cmd.type}`, "unknown_command");
+			// Workspace-only display state: needs no process and never touches the conversation.
+			if (cmd.type === "btw_hide") return this.hideBtw(cmd.recordId, cmd.hidden);
 			if (this.changingHistory && cmd.type !== "ui_response") throw new WorkspaceError("Conversation history is changing", "session_busy");
 			if (this.extensionCommandId && (cmd.type === "resend_message" || cmd.type === "reload_history" || cmd.type === "restart" || cmd.type === "suspend" || cmd.type === "wake" || cmd.type === "btw")) {
 				throw new WorkspaceError("A native extension command is still changing or checking the conversation", "session_busy");
@@ -1135,6 +1140,23 @@ export class WorkspaceSession implements SessionHandle {
 		return this.btw.some(r => (r.followUps?.length ? r.followUps[r.followUps.length - 1]!.status : r.status) === "running");
 	}
 
+	private hideBtw(recordId: unknown, hidden: unknown): { hidden: string[] } {
+		if (typeof recordId !== "string" || !recordId || typeof hidden !== "boolean") throw new WorkspaceError("Invalid side question", "invalid_command");
+		const rec = this.btw.find(r => r.id === recordId);
+		if (hidden && rec && (rec.followUps?.length ? rec.followUps[rec.followUps.length - 1]!.status : rec.status) === "running") {
+			throw new WorkspaceError("Stop this side question before hiding it.", "session_busy");
+		}
+		const ids = new Set(this.record.hiddenBtw);
+		if (hidden) ids.add(recordId);
+		else ids.delete(recordId);
+		if (ids.size) this.record.hiddenBtw = [...ids];
+		else delete this.record.hiddenBtw;
+		this.hooks.notifyChanged();
+		const list = this.record.hiddenBtw ?? [];
+		this.emitEvent({ kind: "btw_hidden", ids: list });
+		return { hidden: list };
+	}
+
 	private assertRestartIdle(state?: SlimState | null): void {
 		this.assertIdle("Wait for the session to finish or stop it before restarting.", state);
 		if (this.hasRunningBtw()) throw new WorkspaceError("Stop the active /btw side question before restarting.", "session_busy");
@@ -1684,6 +1706,9 @@ export class WorkspaceSession implements SessionHandle {
 				return this.olderMessages(cmd.before, cmd.limit);
 			case "tool_detail":
 				return this.toolDetail(cmd.toolCallId);
+			case "btw_hide":
+				// handled before spawn in command(); kept for exhaustiveness
+				return this.hideBtw(cmd.recordId, cmd.hidden);
 			default: {
 				const unreachable: never = cmd;
 				throw new WorkspaceError(`Unknown command: ${JSON.stringify(unreachable)}`, "unknown_command");

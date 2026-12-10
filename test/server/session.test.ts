@@ -1131,6 +1131,39 @@ describe("WorkspaceSession", () => {
 		await cancelled;
 	});
 
+	test("hiding a /btw topic is workspace-only: kept in omp, refused while it runs, and needs no process", async () => {
+		const dormant = makeHarness();
+		// A dormant session hides without spawning omp: the setting lives in the workspace record.
+		expect(await dormant.session.command({ type: "btw_hide", recordId: "elsewhere", hidden: true })).toEqual({ hidden: ["elsewhere"] });
+		expect(dormant.session.summary().status).toBe("dormant");
+		await dormant.cleanup();
+
+		const h = makeHarness();
+		await h.session.snapshot();
+		const done = h.waitForEvent(e => e.kind === "btw_record" && e.record.status === "complete");
+		await h.session.command({ type: "prompt", text: "/btw what does this lock do?" });
+		const finished = await done;
+		const recordId = finished.kind === "btw_record" ? finished.record.id : "";
+		expect(await h.session.command({ type: "btw_hide", recordId, hidden: true })).toEqual({ hidden: [recordId] });
+		expect(h.events.at(-1)).toEqual({ kind: "btw_hidden", ids: [recordId] });
+		const snap = h.session.currentSnapshot();
+		expect(snap.btwHidden).toEqual([recordId]);
+		expect(snap.btw?.map(r => r.id)).toContain(recordId); // omp's record is still there
+		expect(h.session.record.hiddenBtw).toEqual([recordId]);
+
+		const started = h.waitForEvent(e => e.kind === "btw_record" && e.record.question === "HOLD_BTW" && e.record.status === "running");
+		await h.session.command({ type: "prompt", text: "/btw HOLD_BTW" });
+		const held = await started;
+		const holdId = held.kind === "btw_record" ? held.record.id : "";
+		await expect(h.session.command({ type: "btw_hide", recordId: holdId, hidden: true })).rejects.toMatchObject({ code: "session_busy" });
+		const cancelled = h.waitForEvent(e => e.kind === "btw_record" && e.record.id === holdId && e.record.status === "cancelled");
+		await h.session.command({ type: "btw_cancel", recordId: holdId });
+		await cancelled;
+
+		expect(await h.session.command({ type: "btw_hide", recordId, hidden: false })).toEqual({ hidden: [] });
+		expect(h.session.record.hiddenBtw).toBeUndefined();
+	});
+
 	test("suspend stops omp process while preserving session record, blocks while busy, allows rename without spawning, and wake restores it", async () => {
 		const spawnLog = join(tmpdir(), `omp-ws-suspend-${crypto.randomUUID()}.log`);
 		try {

@@ -2606,6 +2606,23 @@ button.file-row {
 	color: var(--accent);
 	border-style: dashed;
 }
+.btw-topic-toggle {
+	margin-left: auto;
+	color: var(--ink-faint);
+	border-style: dashed;
+}
+.btw-topic-hidden:not(.active) {
+	opacity: 0.7;
+}
+.btw-topic-actions {
+	display: flex;
+	justify-content: flex-end;
+	margin-bottom: -10px;
+}
+.btw-topic-actions .btn-ghost {
+	font-size: 11px;
+	padding: 2px 8px;
+}
 .btw-topic-label {
 	overflow: hidden;
 	text-overflow: ellipsis;

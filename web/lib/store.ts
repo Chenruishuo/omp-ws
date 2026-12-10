@@ -499,6 +499,9 @@ export class App {
 			case "btw_history":
 				if (snap) snap.btw = event.records;
 				break;
+			case "btw_hidden":
+				if (snap) snap.btwHidden = event.ids;
+				break;
 			case "canvas": {
 				if (snap) snap.canvas = event.canvas;
 				const board = this.board(sessionId);

@@ -431,6 +431,8 @@ export function Chat() {
 	// Token counts only beside the percentage they produced.
 	const contextTitle = context && contextPercent === context.percent
 		? `${context.tokens.toLocaleString()} / ${context.contextWindow.toLocaleString()} tokens` : "Context used";
+	const hiddenBtw = new Set(view.btwHidden ?? []);
+	const visibleBtw = (view.btw ?? []).filter(r => !hiddenBtw.has(r.id)).length;
 	const goal = goalText(st?.goal);
 	const status = view.summary.status;
 	const modal = state.modal;
@@ -484,7 +486,7 @@ export function Chat() {
 						disabled={loading || status === "suspended"}
 						onClick={() => app.setModal({ kind: "btw" })}
 					>
-						btw{(view.btw?.length ?? 0) > 0 ? ` (${view.btw!.length})` : ""}
+						btw{visibleBtw > 0 ? ` (${visibleBtw})` : ""}
 					</button>
 					<button class="btn-ghost" title="Compact the conversation" onClick={() => history && app.historyOf(view) === history && app.run({ type: "compact" }, history.workspaceId)} disabled={!history || status === "suspended" || st?.isCompacting}>
 						{st?.isCompacting ? "compacting…" : "compact"}

@@ -276,6 +276,8 @@ export interface SessionSnapshot {
 	canvas: CanvasInfo | null;
 	commands: SlashCommandInfo[];
 	btw?: BtwHistoryRecord[];
+	/** Side-question records hidden in this workspace; omp keeps them. */
+	btwHidden?: string[];
 }
 
 // ---------------------------------------------------------------------------
@@ -331,7 +333,9 @@ export type ClientCommand =
 	| { type: "subagent_messages"; subagentId: string; fromByte?: number }
 	/** Ask an ephemeral side question (`/btw`) over the current context without interrupting the main turn. */
 	| { type: "btw"; question: string; recordId?: string; expectedSessionId?: string; expectedHistoryToken?: string }
-	| { type: "btw_cancel"; recordId?: string };
+	| { type: "btw_cancel"; recordId?: string }
+	/** Hide (or show again) a side-question record in this workspace only; omp's record is untouched. Result: `{ hidden: string[] }`. */
+	| { type: "btw_hide"; recordId: string; hidden: boolean };
 
 // ---------------------------------------------------------------------------
 // WebSocket frames
@@ -355,6 +359,7 @@ export type SessionEvent =
 	| { kind: "btw_record"; record: BtwHistoryRecord }
 	| { kind: "btw_delta"; recordId: string; delta: string }
 	| { kind: "btw_history"; records: BtwHistoryRecord[] }
+	| { kind: "btw_hidden"; ids: string[] }
 	| { kind: "canvas"; canvas: CanvasInfo }
 	| { kind: "ui_pending"; pendingUi: UiRequest[] }
 	| { kind: "summary"; summary: SessionSummary }

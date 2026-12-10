@@ -64,6 +64,10 @@ function parseSessionRecord(value: unknown): SessionRecord | null {
 	if (value.identityUnconfirmed === true) record.identityUnconfirmed = true;
 	if (value.historyPending === true || value.branchHistoryPending === true) record.historyPending = true;
 	if (typeof value.lastAssistantAt === "number") record.lastAssistantAt = value.lastAssistantAt;
+	if (Array.isArray(value.hiddenBtw)) {
+		const hidden = value.hiddenBtw.filter((id): id is string => typeof id === "string" && id.length > 0);
+		if (hidden.length) record.hiddenBtw = hidden;
+	}
 	if (isRecord(value.canvas) && typeof value.canvas.version === "number") {
 		record.canvas = {
 			version: value.canvas.version,

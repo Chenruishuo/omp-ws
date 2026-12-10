@@ -67,7 +67,13 @@ function TurnView({ turn, cwd, recordId }: { turn: BtwHistoryTurn; cwd: string; 
 
 export function BtwDrawer({ snapshot, selectedId }: { snapshot: SessionSnapshot; selectedId?: string }) {
 	const records = snapshot.btw ?? [];
-	const [activeId, setActiveId] = useState<string | null>(selectedId ?? records[0]?.id ?? null);
+	// Hidden topics stay in omp; this workspace only leaves them out unless asked to list them.
+	const hidden = new Set(snapshot.btwHidden ?? []);
+	const hiddenCount = records.filter(r => hidden.has(r.id)).length;
+	const [showHidden, setShowHidden] = useState(false);
+	const listing = showHidden && hiddenCount > 0;
+	const shown = records.filter(r => hidden.has(r.id) === listing);
+	const [activeId, setActiveId] = useState<string | null>(selectedId ?? shown[0]?.id ?? null);
 	const [question, setQuestion] = useState("");
 	const [submitting, setSubmitting] = useState(false);
 	const drawerRef = useRef<HTMLDivElement>(null);
@@ -84,7 +90,7 @@ export function BtwDrawer({ snapshot, selectedId }: { snapshot: SessionSnapshot;
 		prevTopRef.current = topId;
 	}, [topId]);
 
-	const active = activeId ? records.find(r => r.id === activeId) ?? null : null;
+	const active = activeId ? shown.find(r => r.id === activeId) ?? null : null;
 	const runningRecord = records.find(r => latestTurn(r).status === "running") ?? null;
 	const anyRunning = runningRecord !== null;
 
@@ -106,6 +112,16 @@ export function BtwDrawer({ snapshot, selectedId }: { snapshot: SessionSnapshot;
 	}, [question]);
 
 	const close = () => app.setModal(null);
+
+	const setHidden = async (rec: BtwHistoryRecord, hide: boolean) => {
+		try {
+			await app.cmd({ type: "btw_hide", recordId: rec.id, hidden: hide }, snapshot.summary.id);
+			setActiveId(null);
+			if (!hide && hiddenCount <= 1) setShowHidden(false);
+		} catch (err) {
+			app.toast("error", err instanceof Error ? err.message : String(err));
+		}
+	};
 
 	const submit = async () => {
 		const q = question.trim();
@@ -161,23 +177,25 @@ export function BtwDrawer({ snapshot, selectedId }: { snapshot: SessionSnapshot;
 					</button>
 				</div>
 
-				{records.length > 0 && (
+				{(shown.length > 0 || hiddenCount > 0) && (
 					<div class="btw-topics">
-						<button
-							type="button"
-							class={`btw-topic-pill btw-topic-new ${active === null ? "active" : ""}`}
-							onClick={() => setActiveId(null)}
-							title="Start a new side question topic"
-						>
-							+ new
-						</button>
-						{records.map(rec => {
+						{!listing && (
+							<button
+								type="button"
+								class={`btw-topic-pill btw-topic-new ${active === null ? "active" : ""}`}
+								onClick={() => setActiveId(null)}
+								title="Start a new side question topic"
+							>
+								+ new
+							</button>
+						)}
+						{shown.map(rec => {
 							const st = latestTurn(rec).status;
 							return (
 								<button
 									key={rec.id}
 									type="button"
-									class={`btw-topic-pill ${active?.id === rec.id ? "active" : ""}`}
+									class={`btw-topic-pill ${active?.id === rec.id ? "active" : ""} ${listing ? "btw-topic-hidden" : ""}`}
 									onClick={() => setActiveId(rec.id)}
 									title={rec.question}
 								>
@@ -186,14 +204,44 @@ export function BtwDrawer({ snapshot, selectedId }: { snapshot: SessionSnapshot;
 								</button>
 							);
 						})}
+						{hiddenCount > 0 && (
+							<button
+								type="button"
+								class="btw-topic-pill btw-topic-toggle"
+								onClick={() => {
+									setShowHidden(!listing);
+									setActiveId(null);
+								}}
+								title={listing ? "Back to visible topics" : "List topics hidden in this workspace (omp still keeps them)"}
+							>
+								{listing ? "← visible" : `hidden (${hiddenCount})`}
+							</button>
+						)}
 					</div>
 				)}
 
 				<div ref={bodyRef} class="drawer-body btw-body">
 					{active ? (
-						turns.map((turn, i) => (
-							<TurnView key={`${active.id}-${i}`} turn={turn} cwd={snapshot.summary.cwd} recordId={active.id} />
-						))
+						<>
+							<div class="btw-topic-actions">
+								<button
+									type="button"
+									class="btn-ghost"
+									disabled={latestTurn(active).status === "running"}
+									title={listing ? "Show this topic again" : "Hide this topic in omp-ws; omp keeps its record"}
+									onClick={() => void setHidden(active, !listing)}
+								>
+									{listing ? "unhide" : "hide"}
+								</button>
+							</div>
+							{turns.map((turn, i) => (
+								<TurnView key={`${active.id}-${i}`} turn={turn} cwd={snapshot.summary.cwd} recordId={active.id} />
+							))}
+						</>
+					) : listing ? (
+						<div class="btw-empty">
+							<p>Hidden topics are left out of this workspace; omp still keeps them. Pick one to read or show it again.</p>
+						</div>
 					) : (
 						<div class="btw-empty">
 							<p>Ask a quick side question about the current conversation without interrupting or polluting the main turn.</p>
@@ -208,13 +256,15 @@ export function BtwDrawer({ snapshot, selectedId }: { snapshot: SessionSnapshot;
 						class="ui-input btw-input"
 						rows={1}
 						value={question}
-						disabled={anyRunning || submitting}
+						disabled={anyRunning || submitting || listing}
 						placeholder={
-							anyRunning
-								? "Waiting for current /btw answer…"
-								: active
-									? "Ask a follow-up in this side thread… (Enter to send)"
-									: "Ask a side question… (Enter to send)"
+							listing
+								? "Showing hidden topics — go back to ask"
+								: anyRunning
+									? "Waiting for current /btw answer…"
+									: active
+										? "Ask a follow-up in this side thread… (Enter to send)"
+										: "Ask a side question… (Enter to send)"
 						}
 						onInput={e => setQuestion((e.target as HTMLTextAreaElement).value)}
 						onKeyDown={e => {
@@ -234,7 +284,7 @@ export function BtwDrawer({ snapshot, selectedId }: { snapshot: SessionSnapshot;
 							stop
 						</button>
 					) : (
-						<button type="button" class="btn-primary" disabled={!question.trim() || submitting} onClick={() => void submit()}>
+						<button type="button" class="btn-primary" disabled={!question.trim() || submitting || listing} onClick={() => void submit()}>
 							ask ↵
 						</button>
 					)}
