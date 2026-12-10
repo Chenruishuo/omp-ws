@@ -48,6 +48,12 @@ export type TranscriptItem =
 	| { kind: "error"; key: string; message: string }
 	| { kind: "divider"; key: string; role: string; text: string };
 
+/** The message index a committed row key starts at: `m12`, `m12.3` (a block), `tools-m12…` (a tool group). Live rows have none. */
+export function rowMessageIndex(key: string): number | undefined {
+	const m = /^(?:tools-)?m(\d+)/.exec(key);
+	return m ? Number(m[1]) : undefined;
+}
+
 function isToolCall(block: ContentBlock): block is ToolCallContent {
 	return block.type === "toolCall";
 }

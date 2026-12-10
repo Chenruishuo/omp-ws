@@ -23,7 +23,8 @@ import { EditOutcomeUnknown, MessageEdit } from "./message-edit.ts";
 import { clearPromptHistory } from "./prompt-history.ts";
 import { clearRenderedMarkdown } from "./markdown.ts";
 import { clearListingCaches } from "./listing-cache.ts";
-import { DisplayedHistory } from "./displayed-history.ts";
+import { DisplayedHistory, historyIdentity, type ScrollAnchor } from "./displayed-history.ts";
+import { rowMessageIndex } from "./transcript.ts";
 
 export type ConnState = "boot" | "login" | "connecting" | "open" | "closed";
 
@@ -74,6 +75,10 @@ const SPLIT_KEY = "ompws.split";
 const RECENT_SNAPSHOTS = 8;
 /** Rows kept per preview: the snapshot tail size, not pages loaded with "load older". */
 const PREVIEW_ROWS = 200;
+/** Requests (each up to the server's 500-row page) spent paging back to a remembered scroll anchor. */
+const ANCHOR_FETCH_REQUESTS = 10;
+/** Rows fetched beyond the anchor, so the rows above it are there too. */
+const ANCHOR_CONTEXT_ROWS = 50;
 
 function loadSeen(): Record<string, number> {
 	try {
@@ -134,6 +139,19 @@ export class App {
 	 * snapshot lands. Never a `snapshot`: it carries no history authority, dialogs, or run controls.
 	 */
 	preview: SessionSnapshot | null = null;
+	/**
+	 * Where each session's transcript was left when not at its bottom: the first visible row and its
+	 * offset from the viewport top. No entry means "at the bottom", which is also where a new session opens.
+	 */
+	readonly scrollAnchors = new Map<string, ScrollAnchor>();
+	/** The history identity a snapshot's (or preview's) rows were loaded under. Later frames relabel its summary. */
+	private readonly rowIdentity = new WeakMap<SessionSnapshot, string>();
+	/** Previews whose rows stop before the conversation's end (a window around an older scroll anchor). */
+	private readonly cutPreviews = new WeakSet<SessionSnapshot>();
+	/** The landed snapshot being paged back to its scroll anchor; the preview stays up until it is there. */
+	anchorFetch: SessionSnapshot | null = null;
+	/** A (re)subscription is out: its snapshot will replace the current one. */
+	awaitingSnapshot = false;
 
 	sidebarCollapsed = localStorage.getItem(SIDEBAR_KEY) === "1";
 	mobilePane: "chat" | "board" = "chat";
@@ -277,8 +295,9 @@ export class App {
 						this.authenticated = false;
 						this.passwordRequired = true;
 						this.conn = "login";
-						this.snapshot = this.preview = null;
+						this.snapshot = this.preview = this.anchorFetch = null;
 						this.recentSnapshots.clear();
+						this.scrollAnchors.clear();
 						clearRenderedMarkdown();
 						clearListingCaches();
 						this.modal = null;
@@ -362,6 +381,7 @@ export class App {
 
 	private subscribeTranscript(sessionId: string): void {
 		this.transcript = null;
+		this.awaitingSnapshot = true;
 		this.send({ t: "subscribe", sessionId });
 		this.touch();
 	}
@@ -382,9 +402,11 @@ export class App {
 				break;
 			case "sessions": {
 				this.sessions = frame.sessions;
-				for (const id of this.drafts.keys()) if (!frame.sessions.some(s => s.id === id)) this.drafts.delete(id);
-				for (const id of this.messageEdits.keys()) if (!frame.sessions.some(s => s.id === id)) this.messageEdits.delete(id);
-				for (const id of this.recentSnapshots.keys()) if (!frame.sessions.some(s => s.id === id)) this.recentSnapshots.delete(id);
+				const live = new Set(frame.sessions.map(s => s.id));
+				for (const id of this.drafts.keys()) if (!live.has(id)) this.drafts.delete(id);
+				for (const id of this.messageEdits.keys()) if (!live.has(id)) this.messageEdits.delete(id);
+				for (const id of this.recentSnapshots.keys()) if (!live.has(id)) this.recentSnapshots.delete(id);
+				for (const id of this.scrollAnchors.keys()) if (!live.has(id)) this.scrollAnchors.delete(id);
 				let preferredReturn: string | undefined;
 				const current = frame.sessions.find(s => s.id === this.currentId);
 				if (current && this.snapshot) this.snapshot.summary = this.mergeSummary(this.snapshot.summary, current);
@@ -392,7 +414,7 @@ export class App {
 					preferredReturn = this.returnAfterEphemeral.get(this.currentId);
 					this.returnAfterEphemeral.delete(this.currentId);
 					this.send({ t: "unsubscribe", sessionId: this.currentId });
-					this.currentId = this.snapshot = this.transcript = this.preview = null;
+					this.currentId = this.snapshot = this.transcript = this.preview = this.anchorFetch = null;
 					if (this.modal?.kind !== "new-session") this.modal = null;
 				}
 				for (const id of this.returnAfterEphemeral.keys()) {
@@ -411,11 +433,17 @@ export class App {
 			}
 			case "snapshot":
 				if (frame.sessionId === this.currentId) {
-					this.snapshot = frame.snapshot;
-					this.preview = null;
-					this.recentSnapshots.delete(frame.sessionId); // superseded; never preview an older state again
-					this.transcript = new DisplayedHistory(frame.snapshot);
+					const snap = frame.snapshot;
+					this.snapshot = snap;
+					this.awaitingSnapshot = false;
+					this.rowIdentity.set(snap, historyIdentity(snap.summary));
+					this.transcript = new DisplayedHistory(snap);
 					this.markSeen(frame.sessionId);
+					if (!this.revealAtAnchor(snap)) {
+						this.anchorFetch = null;
+						this.preview = null;
+						this.recentSnapshots.delete(frame.sessionId); // superseded; never preview an older state again
+					}
 				}
 				break;
 			case "event":
@@ -665,15 +693,40 @@ export class App {
 		if (this.currentId) {
 			this.send({ t: "unsubscribe", sessionId: this.currentId });
 			const left = this.snapshot;
-			if (left && this.historyOf(left)) {
-				const messages = left.messages.slice(-PREVIEW_ROWS);
-				this.recentSnapshots.delete(this.currentId);
-				// Only what a read-only transcript draws; live state is stale once unsubscribed, so no run banner either.
-				const summary = left.summary.status === "running" ? { ...left.summary, status: "idle" as const } : left.summary;
-				this.recentSnapshots.set(this.currentId, { ...left, summary, messages, hasMore: left.hasMore || messages.length < left.messages.length, streaming: null, runningTools: [], pendingUi: [] });
+			const rows = left ? this.rowIdentity.get(left) : undefined;
+			// Any snapshot can be drawn read-only, including a sleeping session's (no history authority needed).
+			if (left && rows !== undefined && left.summary.id === this.currentId) {
+				// The rows around where the user left off: the tail, or a window around a remembered scroll anchor.
+				const anchor = this.scrollAnchors.get(this.currentId);
+				const want = anchor?.history === rows ? rowMessageIndex(anchor.key) : undefined;
+				const all = left.messages;
+				const shown = this.preview;
+				if (want !== undefined && !(all[0] && all[0].index <= want) && shown && this.rowIdentity.get(shown) === rows && shown.messages[0] && shown.messages[0].index <= want) {
+					// Left while still paging back to the anchor: the preview on screen holds it, the snapshot does not.
+					this.recentSnapshots.delete(this.currentId);
+					this.recentSnapshots.set(this.currentId, shown);
+				} else {
+					let start = Math.max(0, all.length - PREVIEW_ROWS);
+					if (want !== undefined) {
+						const at = all.findIndex(m => m.index >= want);
+						if (at >= 0 && at < start) start = Math.max(0, at - PREVIEW_ROWS / 4);
+					}
+					// Never cut between a tool call and its results: the cut-off call would read as still running.
+					let end = Math.min(all.length, start + PREVIEW_ROWS);
+					while (end < all.length && all[end]!.message.role === "toolResult") end++;
+					const messages = all.slice(start, end);
+					// Only what a read-only transcript draws; live state is stale once unsubscribed, so no run banner either.
+					const summary = left.summary.status === "running" ? { ...left.summary, status: "idle" as const } : left.summary;
+					const preview: SessionSnapshot = { ...left, summary, messages, hasMore: left.hasMore || start > 0, streaming: null, runningTools: [], pendingUi: [] };
+					this.rowIdentity.set(preview, rows);
+					if (end < all.length) this.cutPreviews.add(preview);
+					this.recentSnapshots.delete(this.currentId);
+					this.recentSnapshots.set(this.currentId, preview);
+				}
 				if (this.recentSnapshots.size > RECENT_SNAPSHOTS) this.recentSnapshots.delete(this.recentSnapshots.keys().next().value!);
 			}
 		}
+		this.anchorFetch = null;
 		this.currentId = id;
 		this.snapshot = null;
 		// Like a terminal tab: show where the session was at once, read-only, until its fresh snapshot lands.
@@ -686,6 +739,67 @@ export class App {
 		this.subscribeTranscript(id);
 		this.markSeen(id);
 		this.touch();
+	}
+
+	/** The history identity `snapshot`'s rows (or a preview's) were loaded under. */
+	rowsIdentity(snapshot: SessionSnapshot): string | undefined {
+		return this.rowIdentity.get(snapshot);
+	}
+
+	/** A preview that is a window above the conversation's end: its bottom is not the session's bottom. */
+	previewEndsEarly(preview: SessionSnapshot): boolean {
+		return this.cutPreviews.has(preview);
+	}
+
+	/**
+	 * The user left this history scrolled into rows older than the landed tail (paged in on that visit):
+	 * page back to them before showing the snapshot, keeping the preview (already at that place) up meanwhile.
+	 * Pages by raw message index, so hidden rows never stall it. False when there is nothing to fetch.
+	 */
+	private revealAtAnchor(snap: SessionSnapshot): boolean {
+		const history = this.historyOf(snap);
+		const rows = this.rowIdentity.get(snap);
+		// The anchor is reread each round: the user can keep scrolling the preview meanwhile.
+		const target = (): number | undefined => {
+			const anchor = this.scrollAnchors.get(snap.summary.id);
+			return anchor && anchor.history === rows ? rowMessageIndex(anchor.key) : undefined;
+		};
+		const first = snap.messages[0]?.index;
+		const want = target();
+		if (!history || want === undefined || first === undefined || want >= first || !snap.hasMore) return false;
+		this.anchorFetch = snap;
+		void (async () => {
+			let superseded = false;
+			try {
+				for (let n = 0; n < ANCHOR_FETCH_REQUESTS && snap.hasMore; n++) {
+					if (this.historyOf(snap) !== history) {
+						superseded = true;
+						break;
+					}
+					const head = snap.messages[0]!.index;
+					const goal = target();
+					if (goal === undefined || head <= goal) break;
+					if (!(await history.loadOlder(this, head - goal + ANCHOR_CONTEXT_ROWS))) {
+						superseded = this.historyOf(snap) !== history;
+						break;
+					}
+				}
+			} catch (err) {
+				// A request refused because its rows were replaced is superseded like any other; only a real failure is reported.
+				if (this.historyOf(snap) !== history) superseded = true;
+				else if (this.snapshot === snap) this.toast("error", err instanceof Error ? err.message : String(err));
+			} finally {
+				// Rows replaced under the fetch (history reload, switch): the preview on screen stays until the
+				// next snapshot decides. Otherwise the loaded rows now reach as far back as they can: show them.
+				if (this.anchorFetch === snap && !superseded) {
+					this.anchorFetch = null;
+					this.preview = null;
+					this.recentSnapshots.delete(snap.summary.id);
+					this.touch();
+				}
+			}
+		})();
+		return true;
 	}
 
 	async refreshSessions(): Promise<void> {
@@ -719,7 +833,7 @@ export class App {
 		this.messageEdits.delete(id);
 		if (wasCurrent) {
 			this.send({ t: "unsubscribe", sessionId: id });
-			this.currentId = this.snapshot = this.transcript = null;
+			this.currentId = this.snapshot = this.transcript = this.anchorFetch = null;
 			if (this.modal?.kind !== "new-session") this.modal = null;
 			const target = (returnTo ? this.sessions.find(s => s.id === returnTo) : undefined) ?? this.sessions[0];
 			if (target) this.selectSession(target.id);

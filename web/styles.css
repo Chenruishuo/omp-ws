@@ -392,6 +392,10 @@ a {
 	display: flex;
 	flex-direction: column;
 }
+/* Until the session's snapshot lands, the chat shows its last state read-only. */
+.chat.loading .status-pill {
+	animation: pulse 1.2s ease-in-out infinite;
+}
 .chat-empty {
 	flex: 1;
 	display: flex;
