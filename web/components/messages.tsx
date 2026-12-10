@@ -51,9 +51,10 @@ function ToolRowView({ row }: { row: ToolRow }) {
 		<div class={`tool-row tr-${row.status}`}>
 			<button class="tool-head" onClick={() => setOpen(v => !v)} title={row.name}>
 				<span class="tool-ind">
-					{row.status === "running" ? <span class="spinner" /> : row.status === "ok" ? "✓" : row.status === "error" ? "✗" : "·"}
+					{row.status === "running" ? <span class="spinner" /> : row.status === "ok" ? "✓" : row.status === "error" ? "✗" : row.status === "soft" ? "!" : "·"}
 				</span>
 				<span class="tool-label">{row.label}</span>
+				{row.note && <span class="tool-note">{row.note}</span>}
 				{row.status === "running" && row.startedAt !== undefined && <ToolElapsed startedAt={row.startedAt} />}
 				<span class="tool-caret">{open ? "▾" : "▸"}</span>
 			</button>

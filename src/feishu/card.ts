@@ -14,7 +14,9 @@ export const TRIM_NOTE = "… *(earlier output trimmed)*";
 export interface ToolLine {
 	toolCallId: string;
 	label: string;
-	state: "running" | "ok" | "error";
+	/** `soft`: an error result that is an ordinary outcome (non-zero exit, refused edit), described by `note`. */
+	state: "running" | "ok" | "error" | "soft";
+	note?: string;
 }
 
 export interface TurnCardModel {
@@ -206,8 +208,8 @@ function buildWithBudget(model: TurnCardModel, replyLimit: number): JsonRecord {
 	if (model.tools.length > 0) {
 		const shown = model.tools.slice(-MAX_TOOL_LINES);
 		const lines = shown.map((t) => {
-			const mark = t.state === "ok" ? "✓" : t.state === "error" ? "✗" : "…";
-			return `${mark} ${t.label}`;
+			const mark = t.state === "ok" ? "✓" : t.state === "error" ? "✗" : t.state === "soft" ? "!" : "…";
+			return t.note ? `${mark} ${t.label} (${t.note})` : `${mark} ${t.label}`;
 		});
 		if (model.tools.length > shown.length) lines.unshift(`… ${model.tools.length - shown.length} earlier tool calls`);
 		elements.push(markdownEl(lines.map((l) => `\`${l.replace(/`/g, "'")}\``).join("\n"), "tools_md"));

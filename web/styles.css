@@ -895,6 +895,16 @@ a {
 .tr-error .tool-label {
 	color: var(--err);
 }
+.tr-soft .tool-ind {
+	color: var(--run);
+	font-weight: 700;
+}
+.tool-note {
+	flex: none;
+	font-size: 10.5px;
+	color: var(--run);
+	margin-right: 4px;
+}
 .tool-label {
 	flex: 1;
 	min-width: 0;

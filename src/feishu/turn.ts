@@ -1,7 +1,7 @@
 // Tracks one linked session's current turn from SessionEvents and produces the
 // TurnCardModel rendered into the Feishu card. Pure state machine: no I/O.
 import type { AssistantDeltaEvent, AssistantMessage, SessionEvent, SessionSummary, UiRequest } from "../shared/protocol.ts";
-import { applyAssistantDelta, isRecord, messageText, toolCallLabel, type JsonRecord } from "../shared/messages.ts";
+import { applyAssistantDelta, expectedFailureNote, isRecord, messageText, toolCallLabel, type JsonRecord } from "../shared/messages.ts";
 import type { ToolLine, TurnCardModel } from "./card.ts";
 
 export interface TurnUpdate {
@@ -84,7 +84,7 @@ export class TurnTracker {
 					return { changed: true, turnStarted: false, turnEnded: false };
 				}
 				if (message.role === "toolResult" && typeof message.toolCallId === "string") {
-					return this.markTool(message.toolCallId, message.isError === true);
+					return this.markTool(message.toolCallId, message.isError === true, typeof message.toolName === "string" ? message.toolName : "", messageText(message));
 				}
 				return NO_UPDATE;
 			}
@@ -149,8 +149,10 @@ export class TurnTracker {
 			}
 			case "tool_execution_end": {
 				if (typeof frame.toolCallId !== "string") return NO_UPDATE;
-				const isError = frame.isError === true || (isRecord(frame.result) && frame.result.isError === true);
-				return this.markTool(frame.toolCallId, isError);
+				const result = isRecord(frame.result) ? frame.result : {};
+				const isError = frame.isError === true || result.isError === true;
+				const toolName = typeof frame.toolName === "string" ? frame.toolName : "";
+				return this.markTool(frame.toolCallId, isError, toolName, messageText({ role: "toolResult", content: result.content }));
 			}
 			case "agent_end": {
 				if ((frame.yielded ?? frame.isTerminal) === false || !this.open) return NO_UPDATE;
@@ -192,10 +194,12 @@ export class TurnTracker {
 		this.note = undefined;
 	}
 
-	private markTool(toolCallId: string, isError: boolean): TurnUpdate {
+	private markTool(toolCallId: string, isError: boolean, toolName: string, text: string): TurnUpdate {
 		const tool = this.tools.find((t) => t.toolCallId === toolCallId);
 		if (!tool || tool.state !== "running") return NO_UPDATE;
-		tool.state = isError ? "error" : "ok";
+		const note = isError ? expectedFailureNote(toolName, text) : undefined;
+		tool.state = !isError ? "ok" : note ? "soft" : "error";
+		if (note) tool.note = note;
 		return { changed: true, turnStarted: false, turnEnded: false };
 	}
 

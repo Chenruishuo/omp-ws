@@ -12,9 +12,10 @@ import type {
 	ToolResultMessage,
 	UserMessage,
 } from "../../src/shared/protocol.ts";
-import { isRecord, messageText, skillPromptText, toolCallLabel } from "../../src/shared/messages.ts";
+import { expectedFailureNote, isRecord, messageText, skillPromptText, toolCallLabel } from "../../src/shared/messages.ts";
 
-export type ToolStatus = "running" | "ok" | "error" | "pending";
+/** `soft`: an error result that is an ordinary outcome (non-zero exit, refused edit); `note` says which. */
+export type ToolStatus = "running" | "ok" | "error" | "soft" | "pending";
 
 export interface ToolRow {
 	key: string;
@@ -23,9 +24,16 @@ export interface ToolRow {
 	args: unknown;
 	label: string;
 	status: ToolStatus;
+	note?: string;
 	result?: ToolResultMessage;
 	partial?: unknown;
 	startedAt?: number;
+}
+
+function resultStatus(result: ToolResultMessage): Pick<ToolRow, "status" | "note"> {
+	if (!result.isError) return { status: "ok" };
+	const note = expectedFailureNote(result.toolName, messageText(result));
+	return note ? { status: "soft", note } : { status: "error" };
 }
 
 export type TranscriptItem =
@@ -92,14 +100,14 @@ export function prepareTranscript(messages: DisplayMessage[]) {
 				const result = results.get(block.id);
 				if (result && !live) paired.add(block.id);
 				const tool = running?.get(block.id);
-				const status: ToolStatus = result ? (result.isError ? "error" : "ok") : tool || live ? "running" : "pending";
+				const status = result ? resultStatus(result) : { status: tool || live ? "running" as const : "pending" as const };
 				appendTool(out, {
 					key: blockKey,
 					toolCallId: block.id,
 					name: block.name,
 					args: block.arguments,
 					label: toolCallLabel(block.name, block.arguments),
-					status,
+					...status,
 					...(result ? { result } : {}),
 					...(tool ? { partial: tool.partial } : {}),
 					...(tool ? { startedAt: tool.startedAt } : {}),
@@ -120,7 +128,7 @@ export function prepareTranscript(messages: DisplayMessage[]) {
 		if (isToolResult(message)) {
 			// The call can be outside the loaded page. Keep its result visible until it is paired.
 			if (!paired.has(message.toolCallId)) appendTool(items, { key, toolCallId: message.toolCallId, name: message.toolName, args: {}, label: message.toolName,
-				status: message.isError ? "error" : "ok", result: message });
+				...resultStatus(message), result: message });
 			continue;
 		}
 		if (isUser(message)) {

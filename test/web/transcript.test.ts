@@ -38,6 +38,27 @@ describe("buildTranscript", () => {
 		expect(tools.rows[0]?.status).toBe("error");
 	});
 
+	test("ordinary failures (non-zero exit, refused edit) are soft with a note; tool faults stay errors", () => {
+		const cases: [string, string, string, string | undefined][] = [
+			["bash", "(no output)\n\n[exit code 1]", "soft", "exit 1"],
+			["bash", "out\n\nWall time: 2 seconds\n\nCommand exited with code 2", "soft", "exit 2"],
+			["bash", "sh: foo: command not found\n\n[exit code 127]", "error", undefined],
+			["bash", "Command timed out after 300s", "error", undefined],
+			["edit", "This edit anchors to lines 30 of a.py that [a.py#406D] never displayed", "soft", "rejected"],
+			["edit", "`PUT 1.=2:` rejected: the body restates lines next to the range", "soft", "rejected"],
+			["edit", "EAGAIN: resource temporarily unavailable, open 'a.py'", "error", undefined],
+		];
+		const items = buildTranscript({
+			messages: cases.flatMap(([name, text], i) => [
+				dm(2 * i, { role: "assistant", content: [{ type: "toolCall", id: `t${i}`, name, arguments: {} }] }),
+				dm(2 * i + 1, { role: "toolResult", toolCallId: `t${i}`, toolName: name, content: [{ type: "text", text }], isError: true }),
+			]),
+		});
+		const tools = items[0];
+		if (tools?.kind !== "tools") throw new Error("expected tools");
+		expect(tools.rows.map(r => [r.status, r.note])).toEqual(cases.map(([, , status, note]) => [status, note]));
+	});
+
 	test("running tools spin; unresolved historical calls are pending", () => {
 		const items = buildTranscript({
 			messages: [

@@ -179,6 +179,22 @@ export function messageText(message: AgentMessage): string {
 	return text;
 }
 
+const BASH_EXIT = /(?:\[exit code (\d+)\]|Command exited with code (\d+))\s*$/;
+const EDIT_REFUSAL = /\brejected\b|never displayed|were not fully displayed|already targeted by another hunk|does not exist \(file has \d+ lines\)/;
+
+/**
+ * Note for an error result that is an ordinary outcome, not a tool fault: a bash command that ran and
+ * exited non-zero (126/127 mean it could not run), or an edit its guards refused. Undefined otherwise.
+ */
+export function expectedFailureNote(toolName: string, text: string): string | undefined {
+	if (toolName === "bash") {
+		const m = BASH_EXIT.exec(text.slice(-200));
+		const code = m ? m[1] ?? m[2] : undefined;
+		return code !== undefined && code !== "126" && code !== "127" ? `exit ${code}` : undefined;
+	}
+	return toolName === "edit" && EDIT_REFUSAL.test(text) ? "rejected" : undefined;
+}
+
 /** Short one-line label for a tool call, e.g. `bash: git status`. */
 export function toolCallLabel(name: string, args: unknown): string {
 	const a = isRecord(args) ? args : {};

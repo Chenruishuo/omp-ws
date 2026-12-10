@@ -110,11 +110,14 @@ describe("card throttling", () => {
 		s.session.emit({ kind: "omp", frame: { type: "tool_execution_end", toolCallId: "t1", toolName: "bash", result: {} } });
 		s.session.emit({ kind: "omp", frame: { type: "tool_execution_start", toolCallId: "t2", toolName: "bash", args: { command: "false" } } });
 		s.session.emit({ kind: "omp", frame: { type: "tool_execution_end", toolCallId: "t2", toolName: "bash", result: { isError: true } } });
+		s.session.emit({ kind: "omp", frame: { type: "tool_execution_start", toolCallId: "t3", toolName: "bash", args: { command: "rg nothing" } } });
+		s.session.emit({ kind: "omp", frame: { type: "tool_execution_end", toolCallId: "t3", toolName: "bash", isError: true, result: { content: [{ type: "text", text: "(no output)\n\n[exit code 1]" }] } } });
 		s.session.emit({ kind: "omp", frame: { type: "agent_end" } });
 		await settle();
 		const json = JSON.stringify(s.transport.lastCard());
 		expect(json).toContain("✓ bash: git status");
 		expect(json).toContain("✗ bash: false");
+		expect(json).toContain("! bash: rg nothing (exit 1)");
 	});
 });
 
