@@ -112,7 +112,7 @@ Deliberately not included (yet): multi-machine router / peer profiles, remote-te
 - In omp 19.4.2, navigating to a skill/collaboration prompt that is itself the current leaf can report success without moving. In that case **Send** refuses to replay it rather than duplicating the prompt or creating a new session.
 - Feishu event dedupe is in-memory (last 500 message ids): a bridge restart inside Feishu's redelivery window can turn one message into two prompts.
 - The subagent drawer loads a transcript when opened; it does not tail it live while open.
-- Session snapshots cap at 200 messages but not at a byte budget; a transcript of huge messages makes the first paint heavy.
+- Session snapshots cap at 200 messages but not at a byte budget. Tool output, tool-result images and long tool arguments are cut on the browser wire and loaded on expand, but a transcript of very long assistant replies still makes the first paint heavy.
 - The login rate limit keys on the TCP peer address: behind a reverse proxy all users share one bucket (`X-Forwarded-For` is deliberately not trusted).
 - A linked Feishu **group** chat lets every member drive the session — that agent has a shell on the host; link private chats unless the whole group is trusted.
 

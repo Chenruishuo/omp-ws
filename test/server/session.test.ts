@@ -416,6 +416,20 @@ describe("WorkspaceSession", () => {
 		expect(rest.hasMore).toBe(false);
 	});
 
+	test("tool_detail returns a call's full arguments and result without images", async () => {
+		const output = "o".repeat(10_000);
+		const history = [
+			{ role: "user", content: "go", timestamp: 1 },
+			{ role: "assistant", content: [{ type: "toolCall", id: "c1", name: "write", arguments: { path: "a", content: "w".repeat(9000) } }], timestamp: 2 },
+			{ role: "toolResult", toolCallId: "c1", toolName: "write", content: [{ type: "text", text: output }, { type: "image", mimeType: "image/png", data: "AAAA" }], timestamp: 3 },
+		];
+		const h = makeHarness({ env: { FAKE_HISTORY_JSON: JSON.stringify(history) } });
+		await h.session.snapshot();
+		const detail = await h.session.command({ type: "tool_detail", toolCallId: "c1" });
+		expect(detail).toMatchObject({ args: { path: "a", content: "w".repeat(9000) }, result: { toolCallId: "c1", content: [{ type: "text", text: output }] } });
+		await expect(h.session.command({ type: "tool_detail", toolCallId: "gone" })).rejects.toMatchObject({ code: "not_found" });
+	});
+
 	test("multiple edits keep the source and earlier siblings in one file, and reject stale views of common ancestors", async () => {
 		const user = { role: "user", content: "same", timestamp: 1 };
 		const h = makeHarness({ env: { FAKE_HISTORY_JSON: JSON.stringify([user, { ...user, timestamp: 2 }]), FAKE_HISTORY_COUNT: "200", FAKE_ECHO_COMMANDS: "1", FAKE_PERSIST_TREE: "1" } });

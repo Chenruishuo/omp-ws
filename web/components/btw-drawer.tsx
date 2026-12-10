@@ -26,7 +26,7 @@ function TurnView({ turn, cwd, recordId }: { turn: BtwHistoryTurn; cwd: string; 
 			</div>
 			<div class={`btw-a btw-status-${turn.status}`}>
 				{turn.answer ? (
-					<Md text={turn.answer} cwd={cwd} />
+					<Md text={turn.answer} cwd={cwd} streaming={running} />
 				) : running ? (
 					<div class="btw-thinking">
 						<span class="spinner" /> thinking…

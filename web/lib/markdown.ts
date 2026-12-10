@@ -106,12 +106,34 @@ const CHAT_SANITIZE = {
 	ALLOWED_URI_REGEXP: /^(?:(?:(?:f|ht)tps?|mailto|tel|callto|sms|cid|xmpp|file|diff):|[^a-z]|[a-z+.-]+(?:[^a-z+.:-]|$))/i,
 };
 
-/** Renders trusted-ish Markdown (chat, previews) to sanitized HTML. */
-export function renderMarkdown(src: string, cwd: string): string {
+/** Rendered HTML of finished texts, so returning to a session or remounting a message skips parsing. */
+const rendered = new Map<string, string>();
+const RENDERED_MAX = 1000;
+/** Larger texts (file previews) are rare to revisit and would dominate the cache's memory. */
+const RENDERED_MAX_CHARS = 64 * 1024;
+
+export function clearRenderedMarkdown(): void {
+	rendered.clear();
+}
+
+/** Renders trusted-ish Markdown (chat, previews) to sanitized HTML. `cache: false` for text still streaming,
+ * whose every delta is a new text that would evict finished ones. */
+export function renderMarkdown(src: string, cwd: string, cache = true): string {
+	const key = cache && src.length <= RENDERED_MAX_CHARS ? `${cwd}\0${src}` : undefined;
+	const hit = key === undefined ? undefined : rendered.get(key);
+	if (key !== undefined && hit !== undefined) {
+		rendered.delete(key);
+		rendered.set(key, hit);
+		return hit;
+	}
 	installHooks();
 	currentCwd = cwd || "/";
-	const html = marked.parse(src) as string;
-	return DOMPurify.sanitize(html, CHAT_SANITIZE);
+	const html = DOMPurify.sanitize(marked.parse(src) as string, CHAT_SANITIZE);
+	if (key !== undefined) {
+		rendered.set(key, html);
+		if (rendered.size > RENDERED_MAX) rendered.delete(rendered.keys().next().value!);
+	}
+	return html;
 }
 
 /** Sanitizes an agent-provided `form` UiRequest: form controls allowed, no scripts/handlers. */

@@ -143,10 +143,11 @@ export function App() {
 						<Chat />
 					</section>
 				)}
-				{!narrow && snapshot && <Splitter containerRef={mainRef} />}
-				{snapshot && (!narrow || state.mobilePane === "board") && (
+				{/* Keep the pane while a session loads, so switching does not reflow the chat twice. */}
+				{!narrow && (snapshot || state.currentId) && <Splitter containerRef={mainRef} />}
+				{(snapshot || state.currentId) && (!narrow || state.mobilePane === "board") && (
 					<section class="board-pane" style={!narrow && state.splitPx > 0 ? { width: `${state.splitPx}px`, flex: "none" } : undefined}>
-						<Board snapshot={snapshot} />
+						{snapshot && <Board snapshot={snapshot} />}
 					</section>
 				)}
 			</div>

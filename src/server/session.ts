@@ -119,7 +119,7 @@ type EditCommand = Extract<ClientCommand, { type: "edit_message" | "resend_messa
 const COMMANDS = {
 	prompt: true, abort: true, abort_and_restore_queue: true, remove_queued: true, promote_queued: true,
 	ui_response: true, set_model: true, set_thinking: true, model_picker: true, compact: true,
-	edit_message: true, resend_message: true, reload_history: true, restart: true, suspend: true, wake: true, rename: true, older_messages: true,
+	edit_message: true, resend_message: true, reload_history: true, restart: true, suspend: true, wake: true, rename: true, older_messages: true, tool_detail: true,
 	steer_subagent: true, cancel_subagent: true, subagent_messages: true, btw: true, btw_cancel: true,
 } satisfies Record<ClientCommand["type"], true>;
 
@@ -315,6 +315,7 @@ export class WorkspaceSession implements SessionHandle {
 				this.assertPromptSession({ type: "prompt", text: `/btw ${cmd.question}`, expectedSessionId: cmd.expectedSessionId, expectedHistoryToken: cmd.expectedHistoryToken }, false);
 			}
 			if (cmd.type === "older_messages") return this.olderMessages(cmd.before, cmd.limit);
+			if (cmd.type === "tool_detail") return this.toolDetail(cmd.toolCallId);
 			// session_start hooks may be waiting for this reply before negotiation can finish.
 			if (cmd.type === "ui_response") {
 				if (this.client && !this.closed && !this.client.exited) return await this.runCommand(cmd);
@@ -1052,6 +1053,24 @@ export class WorkspaceSession implements SessionHandle {
 		return { messages: this.transcript.slice(start, end), hasMore: start > 0 };
 	}
 
+	private toolDetail(toolCallId: string): { args?: Record<string, unknown>; result?: AgentMessage } {
+		let args: Record<string, unknown> | undefined;
+		let result: AgentMessage | undefined;
+		for (let i = this.transcript.length - 1; i >= 0 && (args === undefined || result === undefined); i--) {
+			const message = this.transcript[i]!.message;
+			if (result === undefined && message.role === "toolResult" && message.toolCallId === toolCallId) {
+				// The browser renders only the text; images and details stay out of the reply like the wire projection.
+				const { details: _details, ...rest } = message;
+				result = Array.isArray(message.content) ? { ...rest, content: message.content.filter(block => !isRecord(block) || block.type !== "image") } as AgentMessage : rest as AgentMessage;
+			} else if (args === undefined && message.role === "assistant" && Array.isArray(message.content)) {
+				const call = message.content.find(block => isRecord(block) && block.type === "toolCall" && block.id === toolCallId);
+				if (isRecord(call) && isRecord(call.arguments)) args = call.arguments;
+			}
+		}
+		if (args === undefined && result === undefined) throw new WorkspaceError("This tool call is no longer in the loaded conversation.", "not_found");
+		return { ...(args ? { args } : {}), ...(result ? { result } : {}) };
+	}
+
 	private requireClient(): OmpRpcClient {
 		const client = this.client;
 		if (!client || client.exited) throw new WorkspaceError("omp process is not running", "process_exited");
@@ -1633,6 +1652,8 @@ export class WorkspaceSession implements SessionHandle {
 			case "older_messages":
 				// handled before spawn in command(); kept for exhaustiveness
 				return this.olderMessages(cmd.before, cmd.limit);
+			case "tool_detail":
+				return this.toolDetail(cmd.toolCallId);
 			default: {
 				const unreachable: never = cmd;
 				throw new WorkspaceError(`Unknown command: ${JSON.stringify(unreachable)}`, "unknown_command");

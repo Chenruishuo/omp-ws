@@ -28,6 +28,8 @@ export interface ToolCallContent {
 	id: string;
 	name: string;
 	arguments: Record<string, unknown>;
+	/** Browser wire only: long string arguments were cut; `tool_detail` returns them. */
+	argsElided?: boolean;
 	[k: string]: unknown;
 }
 export type ContentBlock = TextContent | ThinkingContent | ImageContent | ToolCallContent | { type: string; [k: string]: unknown };
@@ -68,6 +70,8 @@ export interface ToolResultMessage {
 	details?: unknown;
 	isError?: boolean;
 	timestamp?: number;
+	/** Browser wire only: output was cut (images and details are never sent); `tool_detail` returns it. */
+	elided?: boolean;
 	[k: string]: unknown;
 }
 /** Any other role omp emits (bashExecution, custom, compactionSummary, ...). Render generically. */
@@ -320,6 +324,8 @@ export type ClientCommand =
 	| { type: "rename"; name: string }
 	/** Result: `{ messages: DisplayMessage[], hasMore: boolean }` — messages with index < `before`, newest last. */
 	| { type: "older_messages"; before: number; limit?: number }
+	/** Result: `{ args?, result? }` — a transcript tool call's full arguments and result (images dropped). */
+	| { type: "tool_detail"; toolCallId: string }
 	| { type: "steer_subagent"; subagentId: string; message: string }
 	| { type: "cancel_subagent"; subagentId: string }
 	| { type: "subagent_messages"; subagentId: string; fromByte?: number }

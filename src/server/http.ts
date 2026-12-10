@@ -2,11 +2,12 @@
 import { stat } from "node:fs/promises";
 import { join, normalize } from "node:path";
 import { isRecord } from "../shared/messages.ts";
-import { MAX_UPLOAD_BYTES, MAX_WS_COMMAND_BYTES, WS_PATH, type ClientFrame, type CreateSessionRequest, type ServerFrame } from "../shared/protocol.ts";
+import { MAX_UPLOAD_BYTES, MAX_WS_COMMAND_BYTES, WS_PATH, type ClientFrame, type CreateSessionRequest, type DisplayMessage, type ServerFrame } from "../shared/protocol.ts";
 import { WorkspaceError } from "./hub-types.ts";
 import type { Auth } from "./auth.ts";
 import { handleFsDirs, handleFsList, handleFsRaw, handleFsRead, handleFsSearch, handleGitDiff, handleGitStatus, handleSessionUpload } from "./fs-api.ts";
 import type { Hub } from "./hub.ts";
+import { wireEvent, wireRows, wireSnapshot } from "./wire.ts";
 import type { LogFn } from "./rpc-client.ts";
 
 export interface HttpServerOptions {
@@ -31,6 +32,9 @@ interface WsData {
 	subs: Map<string, () => void>;
 	authToken: string | null;
 }
+
+/** Frames below this are mostly streaming deltas, where deflate costs more than it saves. */
+const COMPRESS_MIN_CHARS = 1024;
 
 const NOT_BUILT_PAGE = `<!doctype html><meta charset="utf-8"><title>omp-ws</title><body style="font-family:system-ui;padding:2rem"><h1>omp-ws</h1><p>The web UI is not built. Run <code>bun run build:web</code>, then reload.</p></body>`;
 
@@ -79,11 +83,12 @@ export function startHttpServer(options: HttpServerOptions): HttpServer {
 	const unsubscribeHub = hub.onSessionsChanged(sessions => {
 		const frame: ServerFrame = { t: "sessions", sessions };
 		const text = JSON.stringify(frame);
-		for (const ws of sockets) ws.send(text);
+		for (const ws of sockets) ws.send(text, text.length >= COMPRESS_MIN_CHARS);
 	});
 
 	const send = (ws: Bun.ServerWebSocket<WsData>, frame: ServerFrame): void => {
-		ws.send(JSON.stringify(frame));
+		const text = JSON.stringify(frame);
+		ws.send(text, text.length >= COMPRESS_MIN_CHARS);
 	};
 
 	const subscribeSession = (ws: Bun.ServerWebSocket<WsData>, sessionId: string): void => {
@@ -101,7 +106,7 @@ export function startHttpServer(options: HttpServerOptions): HttpServer {
 			if (ws.data.subs.get(sessionId) !== unsub) return;
 			const snap = handle.currentSnapshot();
 			if (["idle", "waiting", "running"].includes(snap.summary.status)) publishedFinal = true;
-			send(ws, { t: "snapshot", sessionId, snapshot: snap });
+			send(ws, { t: "snapshot", sessionId, snapshot: wireSnapshot(snap) });
 			live = true;
 		};
 		const unsub = handle.subscribe(event => {
@@ -110,11 +115,11 @@ export function startHttpServer(options: HttpServerOptions): HttpServer {
 				if (event.kind === "ui_pending" && event.pendingUi.length) publish();
 				else if (event.kind === "notice" || (event.kind === "omp" && event.frame.type === "extension_ui_request")) {
 					publish();
-					send(ws, { t: "event", sessionId, event });
+					send(ws, { t: "event", sessionId, event: wireEvent(event) });
 				}
 				return; // stateful events preceding capture are already in the snapshot
 			}
-			send(ws, { t: "event", sessionId, event });
+			send(ws, { t: "event", sessionId, event: wireEvent(event) });
 		});
 		ws.data.subs.set(sessionId, unsub);
 		const summary = handle.summary();
@@ -166,7 +171,11 @@ export function startHttpServer(options: HttpServerOptions): HttpServer {
 				}
 				handle
 					.command(cmd, { kind: "web" })
-					.then(data => send(ws, { t: "cmd_result", reqId, ok: true, ...(data === undefined ? {} : { data }) }))
+					.then(data => {
+						// Older pages are transcript rows like the snapshot's: same projection.
+						if (cmd.type === "older_messages" && isRecord(data) && Array.isArray(data.messages)) data = { ...data, messages: wireRows(data.messages as DisplayMessage[]) };
+						send(ws, { t: "cmd_result", reqId, ok: true, ...(data === undefined ? {} : { data }) });
+					})
 					.catch((err: unknown) => {
 						const message = err instanceof Error ? err.message : String(err);
 						const code = err instanceof WorkspaceError ? err.code : undefined;
@@ -347,6 +356,8 @@ export function startHttpServer(options: HttpServerOptions): HttpServer {
 		websocket: {
 			maxPayloadLength: MAX_WS_COMMAND_BYTES, // image pastes exceed Bun's 16 MiB default
 			closeOnBackpressureLimit: true, // a dropped delta requires reconnect + fresh snapshot
+			// Snapshots are mostly JSON text; behind a tunnel, compressing them is most of a session switch.
+			perMessageDeflate: true,
 			open(ws) {
 				sockets.add(ws);
 				send(ws, { t: "hello", version: options.version, user: { authenticated: true, passwordRequired: auth.passwordRequired }, serverNow: Date.now() });

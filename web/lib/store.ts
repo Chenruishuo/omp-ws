@@ -21,6 +21,7 @@ import type { AssistantDeltaEvent } from "../../src/shared/protocol.ts";
 import { api } from "./api.ts";
 import { EditOutcomeUnknown, MessageEdit } from "./message-edit.ts";
 import { clearPromptHistory } from "./prompt-history.ts";
+import { clearRenderedMarkdown } from "./markdown.ts";
 import { DisplayedHistory } from "./displayed-history.ts";
 
 export type ConnState = "boot" | "login" | "connecting" | "open" | "closed";
@@ -65,6 +66,10 @@ export interface Toast {
 const SEEN_KEY = "ompws.seen";
 const SIDEBAR_KEY = "ompws.sidebar";
 const SPLIT_KEY = "ompws.split";
+/** Sessions whose last transcript is kept as a preview for an instant return. */
+const RECENT_SNAPSHOTS = 8;
+/** Rows kept per preview: the snapshot tail size, not pages loaded with "load older". */
+const PREVIEW_ROWS = 200;
 
 function loadSeen(): Record<string, number> {
 	try {
@@ -118,6 +123,13 @@ export class App {
 	private drafts = new Map<string, ComposerDraft>();
 	readonly messageEdits = new Map<string, MessageEdit>();
 	private returnAfterEphemeral = new Map<string, string>();
+	/** Last snapshots of recently left sessions (bounded tails), for `preview`. */
+	private readonly recentSnapshots = new Map<string, SessionSnapshot>();
+	/**
+	 * Read-only transcript of the current session from its last visit, shown until the subscription's
+	 * snapshot lands. Never a `snapshot`: it carries no history authority, dialogs, or run controls.
+	 */
+	preview: SessionSnapshot | null = null;
 
 	sidebarCollapsed = localStorage.getItem(SIDEBAR_KEY) === "1";
 	mobilePane: "chat" | "board" = "chat";
@@ -261,7 +273,9 @@ export class App {
 						this.authenticated = false;
 						this.passwordRequired = true;
 						this.conn = "login";
-						this.snapshot = null;
+						this.snapshot = this.preview = null;
+						this.recentSnapshots.clear();
+						clearRenderedMarkdown();
 						this.modal = null;
 						this.drafts.clear();
 						this.messageEdits.clear();
@@ -365,6 +379,7 @@ export class App {
 				this.sessions = frame.sessions;
 				for (const id of this.drafts.keys()) if (!frame.sessions.some(s => s.id === id)) this.drafts.delete(id);
 				for (const id of this.messageEdits.keys()) if (!frame.sessions.some(s => s.id === id)) this.messageEdits.delete(id);
+				for (const id of this.recentSnapshots.keys()) if (!frame.sessions.some(s => s.id === id)) this.recentSnapshots.delete(id);
 				let preferredReturn: string | undefined;
 				const current = frame.sessions.find(s => s.id === this.currentId);
 				if (current && this.snapshot) this.snapshot.summary = this.mergeSummary(this.snapshot.summary, current);
@@ -372,7 +387,7 @@ export class App {
 					preferredReturn = this.returnAfterEphemeral.get(this.currentId);
 					this.returnAfterEphemeral.delete(this.currentId);
 					this.send({ t: "unsubscribe", sessionId: this.currentId });
-					this.currentId = this.snapshot = this.transcript = null;
+					this.currentId = this.snapshot = this.transcript = this.preview = null;
 					if (this.modal?.kind !== "new-session") this.modal = null;
 				}
 				for (const id of this.returnAfterEphemeral.keys()) {
@@ -392,6 +407,8 @@ export class App {
 			case "snapshot":
 				if (frame.sessionId === this.currentId) {
 					this.snapshot = frame.snapshot;
+					this.preview = null;
+					this.recentSnapshots.delete(frame.sessionId); // superseded; never preview an older state again
 					this.transcript = new DisplayedHistory(frame.snapshot);
 					this.markSeen(frame.sessionId);
 				}
@@ -640,9 +657,22 @@ export class App {
 
 	selectSession(id: string): void {
 		if (this.currentId === id) return;
-		if (this.currentId) this.send({ t: "unsubscribe", sessionId: this.currentId });
+		if (this.currentId) {
+			this.send({ t: "unsubscribe", sessionId: this.currentId });
+			const left = this.snapshot;
+			if (left && this.historyOf(left)) {
+				const messages = left.messages.slice(-PREVIEW_ROWS);
+				this.recentSnapshots.delete(this.currentId);
+				// Only what a read-only transcript draws; live state is stale once unsubscribed, so no run banner either.
+				const summary = left.summary.status === "running" ? { ...left.summary, status: "idle" as const } : left.summary;
+				this.recentSnapshots.set(this.currentId, { ...left, summary, messages, hasMore: left.hasMore || messages.length < left.messages.length, streaming: null, runningTools: [], pendingUi: [] });
+				if (this.recentSnapshots.size > RECENT_SNAPSHOTS) this.recentSnapshots.delete(this.recentSnapshots.keys().next().value!);
+			}
+		}
 		this.currentId = id;
 		this.snapshot = null;
+		// Like a terminal tab: show where the session was at once, read-only, until its fresh snapshot lands.
+		this.preview = this.recentSnapshots.get(id) ?? null;
 		this.historyNotice = null;
 		if (this.modal?.kind !== "new-session") this.modal = null;
 		this.mobilePane = "chat";

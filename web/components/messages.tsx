@@ -1,8 +1,9 @@
 // Transcript item renderers: user, assistant markdown, thinking, tool groups, dividers.
-import { useState } from "preact/hooks";
-import type { ContentBlock, UserMessage } from "../../src/shared/protocol.ts";
-import { isRecord } from "../../src/shared/messages.ts";
+import { useEffect, useState } from "preact/hooks";
+import type { ContentBlock, ToolResultMessage, UserMessage } from "../../src/shared/protocol.ts";
+import { isRecord, messageText } from "../../src/shared/messages.ts";
 import { useClock } from "../lib/hooks.ts";
+import { app } from "../lib/store.ts";
 import { fmtDuration } from "../lib/time.ts";
 import { toolResultText, type ToolRow, type TranscriptItem } from "../lib/transcript.ts";
 import { Md } from "./markdown.tsx";
@@ -44,12 +45,38 @@ function ToolElapsed({ startedAt }: { startedAt: number }) {
 	return <span class="tool-elapsed">{fmtDuration(now - startedAt)}</span>;
 }
 
+type ToolDetail = { loading: boolean; error?: string; args?: unknown; result?: ToolResultMessage };
+
 function ToolRowView({ row }: { row: ToolRow }) {
 	const [open, setOpen] = useState(false);
-	const resultText = open ? toolResultText(row) : "";
+	const [detail, setDetail] = useState<ToolDetail>({ loading: false });
+	// The transcript wire cuts long arguments and output. Fetch what is still cut while the row is open,
+	// including a cut result that lands after the row was opened on a running call.
+	const missing = (!!row.argsElided && detail.args === undefined) || (!!row.result?.elided && !detail.result);
+	useEffect(() => {
+		// A preview is the last visit's transcript, not the server's current one: show only what it holds.
+		if (!open || !missing || detail.loading || detail.error !== undefined || !app.snapshot) return;
+		setDetail(d => ({ ...d, loading: true }));
+		const wantArgs = !!row.argsElided, wantResult = !!row.result?.elided;
+		app.cmd({ type: "tool_detail", toolCallId: row.toolCallId }).then(
+			data => setDetail(d => {
+				const args = isRecord(data) && data.args !== undefined ? data.args : d.args;
+				const result = isRecord(data) && isRecord(data.result) ? data.result as ToolResultMessage : d.result;
+				// An answer without the cut part would otherwise be requested again on every render.
+				const short = (wantArgs && args === undefined) || (wantResult && !result);
+				return { loading: false, args, result, ...(short ? { error: "the server no longer has this call" } : {}) };
+			}),
+			(err: unknown) => setDetail(d => ({ ...d, loading: false, error: err instanceof Error ? err.message : String(err) })),
+		);
+	}, [open, missing, detail.loading, detail.error]);
+	const toggle = () => {
+		if (!open && detail.error !== undefined) setDetail(d => ({ ...d, error: undefined })); // reopening retries
+		setOpen(v => !v);
+	};
+	const resultText = !open ? "" : detail.result ? messageText(detail.result) : toolResultText(row);
 	return (
 		<div class={`tool-row tr-${row.status}`}>
-			<button class="tool-head" onClick={() => setOpen(v => !v)} title={row.name}>
+			<button class="tool-head" onClick={toggle} title={row.name}>
 				<span class="tool-ind">
 					{row.status === "running" ? <span class="spinner" /> : row.status === "ok" ? "✓" : row.status === "error" ? "✗" : row.status === "soft" ? "!" : "·"}
 				</span>
@@ -60,8 +87,10 @@ function ToolRowView({ row }: { row: ToolRow }) {
 			</button>
 			{open && (
 				<div class="tool-detail">
+					{detail.loading && <div class="tool-section">loading full call…</div>}
+					{detail.error !== undefined && <div class="tool-section">full call unavailable: {detail.error}</div>}
 					<div class="tool-section">args</div>
-					<pre class="tool-pre">{argsPreview(row.args)}</pre>
+					<pre class="tool-pre">{argsPreview(detail.args ?? row.args)}</pre>
 					{(row.result || row.partial !== undefined) && (
 						<>
 							<div class="tool-section">{row.result ? "result" : "partial"}</div>
@@ -86,7 +115,7 @@ function ToolGroup({ rows }: { rows: ToolRow[] }) {
 				</button>
 			)}
 			{shown.map(row => (
-				<ToolRowView key={row.key} row={row} />
+				<ToolRowView key={`${row.key}:${row.toolCallId}`} row={row} />
 			))}
 		</div>
 	);
@@ -130,7 +159,7 @@ export function TranscriptItemView({ item, cwd }: { item: TranscriptItem; cwd: s
 		case "text":
 			return (
 				<div class={`msg-assistant ${item.streaming ? "streaming" : ""}`}>
-					<Md text={item.text} cwd={cwd} />
+					<Md text={item.text} cwd={cwd} streaming={item.streaming} />
 				</div>
 			);
 		case "thinking":

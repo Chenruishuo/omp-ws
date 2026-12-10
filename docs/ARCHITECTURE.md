@@ -70,7 +70,14 @@ in-flight assistant message (`snapshot.streaming`) and forwarded as omp frames, 
 browser that subscribes mid-stream gets the partial message in its snapshot and then
 applies the following deltas itself. Snapshots carry the last 200 messages;
 `older_messages` pages backwards. All forwarded messages/frames go through
-`slimMessage` / `slimFrame`.
+`slimMessage` / `slimFrame`. On the browser WebSocket, rows are further cut to what a
+collapsed transcript draws (`src/server/wire.ts`): tool output keeps a head and the
+tail that carries the exit status, tool-result images/details and compaction blocks
+are dropped, long tool-call string arguments are cut; cut rows say so (`elided`,
+`argsElided`), and expanding one fetches the session's full row with `tool_detail`.
+Frames of 1 KiB or more are sent with permessage-deflate. The browser keeps the last
+transcripts of recently left sessions and shows one read-only while its fresh
+snapshot loads.
 
 ### Status derivation
 

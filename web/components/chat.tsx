@@ -225,6 +225,20 @@ export function Chat() {
 	const editPanel = edit && !inlineEdit ? <div class="detached-edit"><MessageEditor edit={edit} atSource={false} pending={!!snapshot?.pendingUi.length}
 		onClose={() => edit.close()}>{recovery}</MessageEditor></div> : recovery;
 	if (!snapshot) {
+		const preview = state.preview;
+		if (preview && !editPanel) {
+			return (
+				<div class="chat chat-preview" aria-busy="true">
+					<header class="chat-header">
+						<div class="chat-titles">
+							<span class="chat-title">{preview.summary.title || "untitled"}</span>
+							<span class="spinner" title="Loading the current state…" />
+						</div>
+					</header>
+					<Transcript key={`preview:${preview.summary.id}`} snapshot={preview} atSource={false} />
+				</div>
+			);
+		}
 		return (
 			<div class="chat-empty">
 				{editPanel ?? <><span class="spinner" /><p>{summary?.status === "dormant" ? "Waking session…" : "Loading session…"}</p></>}
@@ -330,7 +344,7 @@ export function Chat() {
 					)}
 				</div>
 			</header>
-			<Transcript snapshot={snapshot} edit={edit} atSource={inlineEdit} />
+			<Transcript key={`${snapshot.summary.id}:${history?.token ?? ""}`} snapshot={snapshot} edit={edit} atSource={inlineEdit} />
 			{editPanel}
 			{status === "suspended" && (
 				<div class="suspended-banner">

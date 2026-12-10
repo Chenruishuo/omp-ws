@@ -25,6 +25,8 @@ export interface ToolRow {
 	label: string;
 	status: ToolStatus;
 	note?: string;
+	/** The wire cut long arguments or output; expanding fetches them with `tool_detail`. */
+	argsElided?: boolean;
 	result?: ToolResultMessage;
 	partial?: unknown;
 	startedAt?: number;
@@ -32,7 +34,8 @@ export interface ToolRow {
 
 function resultStatus(result: ToolResultMessage): Pick<ToolRow, "status" | "note"> {
 	if (!result.isError) return { status: "ok" };
-	const note = expectedFailureNote(result.toolName, messageText(result));
+	// A cut result carries the note of its full output.
+	const note = typeof result.failureNote === "string" ? result.failureNote || undefined : expectedFailureNote(result.toolName, messageText(result));
 	return note ? { status: "soft", note } : { status: "error" };
 }
 
@@ -108,6 +111,7 @@ export function prepareTranscript(messages: DisplayMessage[]) {
 					args: block.arguments,
 					label: toolCallLabel(block.name, block.arguments),
 					...status,
+					...(block.argsElided ? { argsElided: true } : {}),
 					...(result ? { result } : {}),
 					...(tool ? { partial: tool.partial } : {}),
 					...(tool ? { startedAt: tool.startedAt } : {}),
