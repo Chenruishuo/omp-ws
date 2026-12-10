@@ -223,6 +223,9 @@ export function BtwDrawer({ snapshot, selectedId }: { snapshot: SessionSnapshot;
 				<div ref={bodyRef} class="drawer-body btw-body">
 					{active ? (
 						<>
+							{turns.map((turn, i) => (
+								<TurnView key={`${active.id}-${i}`} turn={turn} cwd={snapshot.summary.cwd} recordId={active.id} />
+							))}
 							<div class="btw-topic-actions">
 								<button
 									type="button"
@@ -234,9 +237,6 @@ export function BtwDrawer({ snapshot, selectedId }: { snapshot: SessionSnapshot;
 									{listing ? "unhide" : "hide"}
 								</button>
 							</div>
-							{turns.map((turn, i) => (
-								<TurnView key={`${active.id}-${i}`} turn={turn} cwd={snapshot.summary.cwd} recordId={active.id} />
-							))}
 						</>
 					) : listing ? (
 						<div class="btw-empty">

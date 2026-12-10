@@ -2617,7 +2617,7 @@ button.file-row {
 .btw-topic-actions {
 	display: flex;
 	justify-content: flex-end;
-	margin-bottom: -10px;
+	margin-top: auto;
 }
 .btw-topic-actions .btn-ghost {
 	font-size: 11px;
