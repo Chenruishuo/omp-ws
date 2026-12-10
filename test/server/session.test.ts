@@ -347,7 +347,10 @@ describe("WorkspaceSession", () => {
 		expect(request.method).toBe("confirm");
 		expect(h.session.summary().status).toBe("waiting");
 		const { entryId } = await openEdit(h, h.session.currentSnapshot().messages[0]!);
-		await expect(h.session.command({ type: "resend_message", ...editGuard(h.session.summary()), entryId, text: "late" })).rejects.toMatchObject({ code: "session_busy" });
+		await expect(h.session.command({ type: "resend_message", ...editGuard(h.session.summary()), entryId, text: "late" })).rejects.toMatchObject({
+			code: "session_busy",
+			message: expect.stringContaining("a dialog is waiting for an answer"),
+		});
 
 		await h.session.command({ type: "ui_response", response: { id: request.id, confirmed: true } });
 		await expect(h.session.command({ type: "ui_response", response: { id: request.id, confirmed: false } })).rejects.toMatchObject({

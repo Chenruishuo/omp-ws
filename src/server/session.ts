@@ -1083,10 +1083,20 @@ export class WorkspaceSession implements SessionHandle {
 
 	private assertIdle(message: string, state?: SlimState | null): void {
 		const q = state?.queuedMessages;
-		if (this.extensionCommandId || this.inFlightCommands || this.admittedPrompts.size || this.agentActive || this.compacting || this.runningTools.size || this.pendingUi.size ||
-			state?.isStreaming || state?.isCompacting || state?.isSettled === false || state?.hasPendingAsyncWork || q?.steering.length || q?.followUp.length) {
-			throw new WorkspaceError(message, "session_busy");
-		}
+		const reasons: string[] = [];
+		if (this.extensionCommandId) reasons.push("a native extension command is still running");
+		if (this.inFlightCommands) reasons.push("another command is still in progress");
+		if (this.admittedPrompts.size) reasons.push("a submitted prompt has not finished");
+		if (this.agentActive || state?.isStreaming) reasons.push("the agent is running");
+		if (this.compacting || state?.isCompacting) reasons.push("context compaction is running");
+		if (this.runningTools.size) reasons.push(`tool ${[...new Set([...this.runningTools.values()].map(tool => tool.toolName || "call"))].join(", ")} is running`);
+		if (this.pendingUi.size) reasons.push("a dialog is waiting for an answer");
+		if (q?.steering.length || q?.followUp.length) reasons.push("queued messages are waiting");
+		if (state?.hasPendingAsyncWork) reasons.push("background jobs, subagents or peer messages can still wake the session");
+		if (state?.isSettled === false && !reasons.length) reasons.push("omp has not settled the session yet");
+		if (!reasons.length) return;
+		const detail = `(${reasons.join("; ")})`;
+		throw new WorkspaceError(message.endsWith(".") ? `${message.slice(0, -1)} ${detail}.` : `${message} ${detail}`, "session_busy");
 	}
 
 	private assertResendIdle(state?: SlimState | null): void {

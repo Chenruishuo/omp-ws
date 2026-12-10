@@ -350,4 +350,45 @@ describe("feishu bridge messages", () => {
 		expect(s.session.commands.map(c => c.cmd)).toContainEqual({ type: "wake" });
 		expect(s.transport.lastText()).toContain("Session woken");
 	});
+
+	test("/model lists picker rows, switches by number or exact spec, and reports errors", async () => {
+		const s = await setup();
+		s.session.summaryData = { ...s.session.summaryData, model: { provider: "neo", id: "gemini" } };
+		await linkChat(s, "oc_1");
+		s.session.commandResult = {
+			rows: [
+				{ provider: "anthropic", id: "claude-opus-5-5", name: "Claude Opus 5.5", thinkingLevel: "high", role: "default" },
+				{ provider: "neo", id: "gemini", current: true },
+			],
+			recent: 1,
+			total: 9,
+		};
+		await s.transport.text("oc_1", "/model opus");
+		expect(s.session.commands.at(-1)!.cmd).toEqual({ type: "model_picker", query: "opus", limit: 15 });
+		const listing = s.transport.lastText();
+		expect(listing).toContain("Current: neo/gemini");
+		expect(listing).toContain("1. anthropic/claude-opus-5-5 — Claude Opus 5.5");
+		expect(listing).toContain("2. neo/gemini ← current");
+		expect(listing).toContain("7 more");
+
+		s.session.commandResult = { provider: "anthropic", id: "claude-opus-5-5" };
+		await s.transport.text("oc_1", "/model 1");
+		expect(s.session.commands.at(-1)!.cmd).toEqual({ type: "set_model", provider: "anthropic", modelId: "claude-opus-5-5", thinkingLevel: "high", role: "default" });
+		expect(s.transport.lastText()).toBe("Model switched to anthropic/claude-opus-5-5 (thinking high) for this session.");
+
+		await s.transport.text("oc_1", "/model 3");
+		expect(s.session.commands.at(-1)!.cmd.type).toBe("set_model");
+		expect(s.transport.lastText()).toContain("No model #3");
+
+		s.session.commandResult = { provider: "openrouter", id: "qwen/qwen3:free" };
+		await s.transport.text("oc_1", "/switch openrouter/qwen/qwen3:free");
+		expect(s.session.commands.at(-1)!.cmd).toEqual({ type: "set_model", provider: "openrouter", modelId: "qwen/qwen3:free" });
+		await s.transport.text("oc_1", "/model anthropic/claude-opus-5-5:XHIGH");
+		expect(s.session.commands.at(-1)!.cmd).toEqual({ type: "set_model", provider: "anthropic", modelId: "claude-opus-5-5", thinkingLevel: "xhigh" });
+
+		s.session.commandError = new Error("Session is closed. Wake it first.");
+		await s.transport.text("oc_1", "/models");
+		expect(s.transport.lastText()).toBe("⚠ Session is closed. Wake it first.");
+		expect(s.session.commands.filter(c => c.cmd.type === "prompt")).toHaveLength(0);
+	});
 });

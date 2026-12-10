@@ -75,7 +75,7 @@ The password authenticates access; plain HTTP does not encrypt the password, coo
    chmod 600 ~/.omp-ws/secrets/feishu.env
    ```
 
-3. Restart omp-ws, type `/link` in a web session, and send the shown `/link ABC123` to your bot in Feishu. `/unlink` (either side) unbinds; `/status`, `/sessions`, `/abort`, `/restart`, `/sleep` work in the chat; any other text is a prompt (steers the agent when it is already running).
+3. Restart omp-ws, type `/link` in a web session, and send the shown `/link ABC123` to your bot in Feishu. `/unlink` (either side) unbinds; `/status`, `/model`, `/sessions`, `/abort`, `/restart`, `/sleep` work in the chat; any other text is a prompt (steers the agent when it is already running).
 
 Full setup details: [docs/FEISHU.md](docs/FEISHU.md).
 

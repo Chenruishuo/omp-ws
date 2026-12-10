@@ -39,7 +39,16 @@ const HELP_TEXT = [
 	"/link ABC123",
 ].join("\n");
 
-const LINKED_HELP = "Commands: /link <code>, /unlink, /status, /abort, /restart, /sleep, /wake, /sessions. Anything else is sent to the session as a prompt.";
+const LINKED_HELP = "Commands: /link <code>, /unlink, /status, /model [search | number | provider/id[:thinking]], /abort, /restart, /sleep, /wake, /sessions. Anything else is sent to the session as a prompt.";
+const MODEL_LIST_LIMIT = 15;
+const THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"]);
+
+interface ModelChoice {
+	provider: string;
+	id: string;
+	thinkingLevel?: string;
+	role?: string;
+}
 
 /** One linked chat: session subscription, turn tracking, throttled card updates. */
 class ChatStream {
@@ -186,6 +195,8 @@ export class FeishuBridge {
 	private readonly codes: LinkCodes;
 	private readonly streams = new Map<string, ChatStream>();
 	private readonly seenMessages = new Map<string, true>();
+	/** Last /model listing per chat, so "/model 3" picks its third row. */
+	private readonly modelChoices = new Map<string, { sessionId: string; rows: ModelChoice[] }>();
 	private offSessions?: () => void;
 
 	constructor(
@@ -390,6 +401,12 @@ export class FeishuBridge {
 			}
 			return;
 		}
+		const modelMatch = /^\/(?:models?|switch)(?:\s+([\s\S]*))?$/i.exec(trimmed);
+		if (modelMatch) {
+			if (imageKeys.length > 0) await this.sendTextSafe(msg.chatId, "Use /model without attachments.");
+			else await this.handleModel(msg.chatId, session, origin, (modelMatch[1] ?? "").trim());
+			return;
+		}
 		if (/^\/btw(?:\s|$)/i.test(trimmed)) {
 			await this.sendTextSafe(msg.chatId, "Side questions (/btw) are only available in the web workspace.");
 			return;
@@ -457,6 +474,64 @@ export class FeishuBridge {
 		await this.sendTextSafe(chatId, `Linked to "${session.summary().title}". ${LINKED_HELP}`);
 	}
 
+	/** Lists models matching `arg`, or switches this session's model (session-only, nothing persisted). */
+	private async handleModel(chatId: string, session: SessionHandle, origin: CommandOrigin, arg: string): Promise<void> {
+		try {
+			let choice: ModelChoice | undefined;
+			if (/^\d+$/.test(arg)) {
+				const saved = this.modelChoices.get(chatId);
+				choice = saved?.sessionId === session.id ? saved.rows[Number(arg) - 1] : undefined;
+				if (!choice) {
+					await this.sendTextSafe(chatId, `No model #${arg} in the last list. Send /model to list models.`);
+					return;
+				}
+			} else {
+				choice = parseModelSpec(arg);
+			}
+			if (choice) {
+				const res = await session.command({
+					type: "set_model",
+					provider: choice.provider,
+					modelId: choice.id,
+					...(choice.thinkingLevel ? { thinkingLevel: choice.thinkingLevel } : {}),
+					...(choice.role ? { role: choice.role } : {}),
+				}, origin);
+				const provider = isRecord(res) && typeof res.provider === "string" ? res.provider : choice.provider;
+				const id = isRecord(res) && typeof res.id === "string" ? res.id : choice.id;
+				await this.sendTextSafe(chatId, `Model switched to ${provider}/${id}${choice.thinkingLevel ? ` (thinking ${choice.thinkingLevel})` : ""} for this session.`);
+				return;
+			}
+			const data = await session.command({ type: "model_picker", ...(arg ? { query: arg } : {}), limit: MODEL_LIST_LIMIT }, origin);
+			const rows = isRecord(data) && Array.isArray(data.rows) ? data.rows.filter(isRecord) : [];
+			const choices: ModelChoice[] = [];
+			const lines: string[] = [];
+			for (const row of rows) {
+				if (typeof row.provider !== "string" || typeof row.id !== "string") continue;
+				choices.push({
+					provider: row.provider,
+					id: row.id,
+					...(typeof row.thinkingLevel === "string" ? { thinkingLevel: row.thinkingLevel } : {}),
+					...(typeof row.role === "string" ? { role: row.role } : {}),
+				});
+				const name = typeof row.name === "string" && row.name !== row.id ? ` — ${row.name}` : "";
+				lines.push(`${choices.length}. ${row.provider}/${row.id}${name}${row.current === true ? " ← current" : ""}`);
+			}
+			const model = session.summary().model;
+			const current = model ? `Current: ${model.provider}/${model.id}` : "Current model unknown.";
+			if (choices.length === 0) {
+				this.modelChoices.delete(chatId);
+				await this.sendTextSafe(chatId, `${current}\nNo models match "${arg}".`);
+				return;
+			}
+			this.modelChoices.set(chatId, { sessionId: session.id, rows: choices });
+			const total = isRecord(data) && typeof data.total === "number" ? data.total : choices.length;
+			const more = total > choices.length ? `\n(${total - choices.length} more; narrow with /model <search>)` : "";
+			await this.sendTextSafe(chatId, `${current}\n${lines.join("\n")}${more}\nSwitch: /model <number> or /model provider/id[:thinking]`);
+		} catch (err) {
+			await this.sendTextSafe(chatId, `⚠ ${errorMessage(err)}`);
+		}
+	}
+
 	// ----------------------------------------------------------------------
 	// Card actions
 	// ----------------------------------------------------------------------
@@ -504,6 +579,22 @@ export class FeishuBridge {
 
 function errorMessage(err: unknown): string {
 	return err instanceof Error ? err.message : String(err);
+}
+
+/** Parses an exact `provider/id[:thinking]` model reference; anything else is a search. */
+export function parseModelSpec(spec: string): ModelChoice | undefined {
+	if (/\s/.test(spec)) return undefined;
+	const slash = spec.indexOf("/");
+	if (slash <= 0 || slash === spec.length - 1) return undefined;
+	const provider = spec.slice(0, slash);
+	let id = spec.slice(slash + 1);
+	let thinkingLevel: string | undefined;
+	const colon = id.lastIndexOf(":");
+	if (colon > 0 && THINKING_LEVELS.has(id.slice(colon + 1).toLowerCase())) {
+		thinkingLevel = id.slice(colon + 1).toLowerCase();
+		id = id.slice(0, colon);
+	}
+	return { provider, id, ...(thinkingLevel ? { thinkingLevel } : {}) };
 }
 
 /** Builds the omp UiResponse for a card action on a pending request. */

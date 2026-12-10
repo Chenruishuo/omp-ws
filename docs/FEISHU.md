@@ -85,6 +85,8 @@ to disable the bridge. Restart omp-ws after changing it.
 | `/link <code>` | bind this chat to the session that minted the code |
 | `/unlink` | remove this chat's link |
 | `/status` | linked session title, status, model, context usage, cwd |
+| `/model [search]` | list matching models (aliases `/models`, `/switch`); the current one is marked |
+| `/model <number>` or `/model provider/id[:thinking]` | switch the linked session's model for this session only (nothing persisted) |
 | `/abort` | abort the running turn |
 | `/restart` | restart the linked session's omp process in place |
 | `/sleep` | stop the linked session's omp process while keeping it parked in the sidebar |
