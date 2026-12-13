@@ -88,7 +88,7 @@ function parseArgs(argv: string[]): CliOptions {
 				break;
 			}
 			case "--state-dir":
-				options.stateDir = expandHome(next());
+				options.stateDir = resolve(expandHome(next()));
 				break;
 			case "--allowed-host":
 				options.allowedHosts.push(next());
@@ -191,22 +191,16 @@ async function main(): Promise<void> {
 		else console.log(`${time} [${level}] ${msg}`);
 	};
 
+	const loopback = options.hostname === "0.0.0.0" ? "127.0.0.1" : options.hostname === "::" ? "::1" : options.hostname;
+	const childEnv = { OMP_WS_URL: "", OMP_WS_STATE_DIR: options.stateDir };
 	const hub = await Hub.load({
 		stateDir: options.stateDir,
 		ompPath: options.ompPath,
 		...(options.publicUrl !== undefined ? { publicUrl: options.publicUrl } : {}),
+		childEnv,
 		log,
 	});
 
-	let feishu: { stop(): Promise<void> } | null = null;
-	if (options.feishu) {
-		try {
-			feishu = await startFeishuBridge(hub, { stateDir: options.stateDir, log });
-			if (feishu) log("info", "Feishu bridge started");
-		} catch (err) {
-			log("error", `Feishu bridge failed to start: ${err instanceof Error ? err.message : String(err)}`);
-		}
-	}
 
 	const auth = new Auth({
 		...(options.password !== undefined && options.password !== "" ? { password: options.password } : {}),
@@ -221,7 +215,17 @@ async function main(): Promise<void> {
 		version: VERSION,
 		log,
 	});
+	childEnv.OMP_WS_URL = `http://${loopback.includes(":") ? `[${loopback}]` : loopback}:${http.port}`;
 	log("info", `omp-ws listening on ${http.url}${auth.passwordRequired ? " (password required)" : ""}`);
+	let feishu: { stop(): Promise<void> } | null = null;
+	if (options.feishu) {
+		try {
+			feishu = await startFeishuBridge(hub, { stateDir: options.stateDir, log });
+			if (feishu) log("info", "Feishu bridge started");
+		} catch (err) {
+			log("error", `Feishu bridge failed to start: ${err instanceof Error ? err.message : String(err)}`);
+		}
+	}
 
 	let shuttingDown = false;
 	const shutdown = (signal: string): void => {

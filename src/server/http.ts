@@ -297,6 +297,20 @@ export function startHttpServer(options: HttpServerOptions): HttpServer {
 			await hub.close(decodeURIComponent(sessionMatch[1]));
 			return json({ ok: true });
 		}
+		// Read-only view for tools (e.g. `omp-ws-ctl`): never spawns omp, so dormant sessions stay dormant.
+		const snapshotMatch = method === "GET" ? /^\/api\/sessions\/([^/]+)\/snapshot$/.exec(pathname) : null;
+		if (snapshotMatch?.[1] !== undefined) {
+			const sessionId = decodeURIComponent(snapshotMatch[1]);
+			const handle = hub.get(sessionId);
+			if (!handle) return errorJson(`Unknown session: ${sessionId}`, 404, "not_found");
+			const snapshot = handle.currentSnapshot();
+			const limit = Number(url.searchParams.get("messages") ?? Number.NaN);
+			if (Number.isInteger(limit) && limit >= 0 && limit < snapshot.messages.length) {
+				snapshot.messages = snapshot.messages.slice(snapshot.messages.length - limit);
+				snapshot.hasMore = true;
+			}
+			return json(wireSnapshot(snapshot));
+		}
 		if (method === "GET" && pathname === "/api/presets") return json(await hub.presets());
 		if (method === "GET" && pathname === "/api/omp-sessions") return json(await hub.resumableSessions());
 		if (method === "GET" && pathname === "/api/fs/list") return await handleFsList(url.searchParams.get("path"));

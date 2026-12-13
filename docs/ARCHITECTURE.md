@@ -90,7 +90,7 @@ snapshot loads.
 1. `/link`, `/unlink` (and any `hub.registerCommand` name) are intercepted.
 2. `/queue <text>` → follow-up of `<text>`.
 3. Supported text commands and regular messages use omp `prompt`. Running: `streamingBehavior` = `mode ?? "steer"`. Terminal-only selectors need explicit browser/RPC behavior; sending their spelling as a prompt is not a substitute.
-4. The command resolves on the omp `prompt` response (admission), not on turn end.
+4. The command resolves on the omp `prompt` response (admission), not on turn end. Native submissions include `promptId` in the command result; subscribers can match the forwarded `prompt_result.id` to distinguish queued/steered inputs. Local workspace actions do not have native tickets.
 
 ## Canvas (host tool)
 
@@ -140,6 +140,7 @@ REST request bodies are limited to 64 KiB. State-changing routes require
 | `POST /api/logout` | – | clears cookie |
 | `GET /api/me` | – | `{ authenticated, passwordRequired }` (no auth) |
 | `GET /api/sessions` | – | `SessionSummary[]` |
+| `GET /api/sessions/:id/snapshot?messages=N` | – | `SessionSnapshot`: the in-memory transcript without spawning `omp` (so a dormant session stays dormant); `N` keeps the last N rows and sets `hasMore`; 404 `{error, code:"not_found"}` for an unknown id |
 | `POST /api/sessions` | `CreateSessionRequest` | `SessionSummary` (409 if `resumeSessionId` already registered) |
 | `DELETE /api/sessions/:id` | – | `{ ok: true }` |
 | `GET /api/presets` | – | `PresetsResponse` (from `~/.omp/agent/config.yml`; `recentCwds` from the workspace and terminal session store) |
@@ -178,6 +179,16 @@ an agent with a shell on this machine.
     absent (non-browser clients) or equal to `http(s)://<Host>`. Otherwise 403.
 - Secrets (Feishu app secret) live in `<stateDir>/secrets/*.env` (mode 600), never
   logged or sent to the browser.
+
+## `omp-ws-ctl`
+
+`src/cli/` is a client of the REST/WS contract above (see [CTL.md](CTL.md)); the
+server needs nothing special for it beyond the snapshot route. Every omp child
+gets three extra environment variables so a tool inside a session can find the
+workspace it runs in: `OMP_WS_SESSION_ID` (the workspace session id, added
+per child in `session.ts`), `OMP_WS_URL` and `OMP_WS_STATE_DIR` (from
+`main.ts`). `OMP_WS_SESSION_ID` is what `omp-ws-ctl … self` and `watch`'s
+default self-exclusion use.
 
 ## Persistence
 

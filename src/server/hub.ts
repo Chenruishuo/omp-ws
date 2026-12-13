@@ -26,6 +26,8 @@ export interface HubOptions {
 	configPath?: string;
 	/** omp session store for recent-cwd suggestions; default `~/.omp/agent/sessions` (injectable for tests). */
 	sessionStoreRoot?: string;
+	/** Extra environment for every omp child, e.g. how tools reach this server (`OMP_WS_URL`). */
+	childEnv?: Record<string, string>;
 	log?: LogFn;
 }
 
@@ -87,6 +89,7 @@ export class Hub implements SessionHub {
 	private readonly configPath: string;
 	private readonly sessionStore: OmpSessionStore;
 	private readonly log: LogFn;
+	private readonly childEnv: Record<string, string> | undefined;
 
 	private readonly sessions = new Map<string, WorkspaceSession>();
 	private readonly commands = new Map<string, WorkspaceCommandHandler>();
@@ -105,6 +108,7 @@ export class Hub implements SessionHub {
 		this.configPath = options.configPath ?? join(homedir(), ".omp", "agent", "config.yml");
 		this.sessionStore = new OmpSessionStore(options.sessionStoreRoot, this.ompPath);
 		this.log = options.log ?? (() => {});
+		this.childEnv = options.childEnv;
 		this.canvas = new CanvasManager(this.stateDir);
 	}
 
@@ -336,6 +340,7 @@ export class Hub implements SessionHub {
 			notifyChanged: () => { this.dirtySummaries.add(record.id); this.notifyChanged(); },
 			flushPersist: () => this.flushPersist(),
 			log: this.log,
+			...(this.childEnv ? { env: this.childEnv } : {}),
 		});
 	}
 

@@ -5,7 +5,8 @@
   "type": "module",
   "description": "Browser workspace for omp (oh-my-pi) driven over omp --mode rpc-ui",
   "bin": {
-    "omp-ws": "./src/server/main.ts"
+    "omp-ws": "./src/server/main.ts",
+    "omp-ws-ctl": "./src/cli/ctl.ts"
   },
   "scripts": {
     "start": "bun run build:web && bun src/server/main.ts",

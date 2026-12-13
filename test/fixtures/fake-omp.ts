@@ -49,6 +49,7 @@ let msgSeq = 0;
 let streaming = false;
 let sessionName: string | undefined;
 let turnChain: Promise<void> = Promise.resolve();
+let releaseRunning: ((behavior: string) => void) | undefined;
 let failNextRead: unknown;
 let stateReads = 0;
 let treeReads = 0;
@@ -256,7 +257,11 @@ async function runTurn(cmd: Json, text: string): Promise<void> {
 	const content = [{ type: "text", text: skill ? "Expanded skill instructions" : text }, ...(Array.isArray(cmd.images) ? cmd.images : [])];
 	commitMessage({ ...(skill ? { role: "custom", customType: "skill-prompt", details: { prompt: text } } : { role: "user" }), content, attribution: "user", timestamp: Number(process.env.FAKE_PROMPT_TIMESTAMP ?? Date.now()) });
 
-	if (text.startsWith("TOOL")) {
+	if (text === "HOLD_FOR_NEXT_PROMPT") {
+		const gate = Promise.withResolvers<string>();
+		releaseRunning = gate.resolve;
+		await streamAssistantText(`first turn; second admitted as ${await gate.promise}`);
+	} else if (text.startsWith("TOOL")) {
 		const toolCallId = `tc${msgSeq + 1}`;
 		commitMessage({ role: "assistant", content: [{ type: "toolCall", id: toolCallId, name: "bash", arguments: { command: "echo hi" } }], stopReason: "toolUse" });
 		out({ type: "tool_execution_start", toolCallId, toolName: "bash", args: { command: "echo hi" } });
@@ -279,6 +284,19 @@ async function runTurn(cmd: Json, text: string): Promise<void> {
 		out({ type: "tool_execution_end", toolCallId, toolName: "canvas_show", result: hostResult.result ?? {}, isError: hostResult.isError === true });
 		commitMessage({ role: "toolResult", toolCallId, toolName: "canvas_show", content: (hostResult.result as Json | undefined)?.content ?? [], isError: hostResult.isError === true });
 		await streamAssistantText("host done");
+	} else if (text === "UI checkbox") {
+		const checked = new Set<string>();
+		const options = ["alpha", "beta", "Done"];
+		while (true) {
+			const id = `ui_${++uiSeq}`;
+			const answer = Promise.withResolvers<Json>();
+			pendingUiWaits.set(id, answer.resolve);
+			out({ type: "extension_ui_request", method: "select", selectionMarker: "checkbox", title: "Choose items", id, options, markableCount: 2, checkedIndices: [...checked].map(x => options.indexOf(x)) });
+			const { value } = await answer.promise;
+			if (typeof value !== "string" || value === "Done") break;
+			if (!checked.delete(value)) checked.add(value);
+		}
+		await streamAssistantText(`checked: ${[...checked].join(", ")}`);
 	} else if (text.startsWith("UI")) {
 		const method = text.includes("form") ? "form" : "confirm";
 		const uiId = `ui_${++uiSeq}`;
@@ -512,13 +530,14 @@ function handleCommand(cmd: Json): void {
 			return;
 		}
 		case "abort":
+		case "abort_and_restore_queue":
 			if (heldTicket) { out({ type: "prompt_result", id: heldTicket, agentInvoked: false, status: "aborted" }); heldTicket = undefined; }
 			releaseEntries?.();
 			releaseEntries = undefined;
 			releaseHistory?.();
 			releaseHistory = undefined;
 			if (ECHO_COMMANDS) out({ type: "fake_received", command: cmd });
-			respond(cmd, {});
+			respond(cmd, cmd.type === "abort_and_restore_queue" ? { steering: [], followUp: [] } : {});
 			return;
 		case "steer":
 		case "follow_up":
@@ -536,6 +555,7 @@ function handleCommand(cmd: Json): void {
 			if (text === "CRASH") process.exit(3);
 			if (text === "NEVER") return; // never answered: timeout tests
 			if (ECHO_COMMANDS) out({ type: "fake_received", sessionId, command: cmd });
+			if (releaseRunning) { releaseRunning(String(cmd.streamingBehavior)); releaseRunning = undefined; }
 			if (text === "LOSE_ADMISSION") {
 				commitMessage({ role: "user", content: text, timestamp: Date.now() });
 				process.exit(3);

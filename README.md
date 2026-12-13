@@ -49,6 +49,22 @@ omp-ws [options]
 
 Run it any way you like, e.g. `bun src/server/main.ts --listen 127.0.0.1:6007`, or link the `omp-ws` bin: `bun link` in the repo, then `omp-ws`.
 
+### `omp-ws-ctl`: drive the sessions from a shell
+
+`omp-ws-ctl` lists, inspects and drives the sessions of a running omp-ws server — built for an agent's bash tool, so its output is compact plain text (and `--json` for scripts):
+
+```bash
+ln -sf ~/omp-ws/src/cli/ctl.ts ~/.local/bin/omp-ws-ctl
+omp-ws-ctl list                                  # every session, running first
+omp-ws-ctl tail 'Loop导读' -n 20                  # last transcript rows (offline for dormant sessions)
+omp-ws-ctl status self                           # tools, subagents, queue, dialogs, context %
+omp-ws-ctl send 'Loop导读' 'do X' --wait           # relay to another session, print its reply
+omp-ws-ctl answer self --yes                      # resolve a pending dialog
+omp-ws-ctl watch --notify-session self            # events: done/waiting/error/exited/stalled
+```
+
+Full reference and design notes: [docs/CTL.md](docs/CTL.md).
+
 ### Remote access
 
 Listening on a non-loopback address **requires a password** (refused otherwise). Even on loopback, omp-ws enforces Host and Origin checks against DNS-rebinding and cross-site requests. The recommended remote setup is an SSH tunnel:

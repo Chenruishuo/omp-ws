@@ -26,9 +26,9 @@ interface Stack {
 	base: string;
 }
 
-async function makeStack(password?: string, distDir?: string): Promise<Stack> {
+async function makeStack(password?: string, distDir?: string, childEnv?: Record<string, string>): Promise<Stack> {
 	const stateDir = tempDir("omp-ws-http-");
-	const hub = await Hub.load({ stateDir, ompPath: FAKE_OMP, sessionStoreRoot: join(stateDir, "sessions"), log: () => {} });
+	const hub = await Hub.load({ stateDir, ompPath: FAKE_OMP, sessionStoreRoot: join(stateDir, "sessions"), log: () => {}, ...(childEnv ? { childEnv } : {}) });
 	const auth = new Auth({ ...(password !== undefined ? { password } : {}), listenHost: "127.0.0.1" });
 	const http = startHttpServer({ hub, auth, hostname: "127.0.0.1", port: 0, version: "test", distDir: distDir ?? join(stateDir, "no-dist"), log: () => {} });
 	cleanups.push(async () => {
@@ -647,5 +647,57 @@ describe("http server", () => {
 		});
 		expect(del.status).toBe(200);
 		expect(await Bun.file(scratchFile).exists()).toBe(false);
+	});
+
+	test("snapshot route serves a session's transcript without spawning omp and trims to the requested tail", async () => {
+		const spawnLog = join(tempDir("omp-ws-snapshot-"), "spawns.log");
+		const s = await makeStack(undefined, undefined, { FAKE_SPAWN_LOG: spawnLog, FAKE_DELAY_MS: "0" });
+		const cwd = tempDir("omp-ws-snapshot-cwd-");
+		const create = await fetch(`${s.base}/api/sessions`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ cwd, name: "Snapshot" }),
+		});
+		const created: unknown = await create.json();
+		if (!isRecord(created) || typeof created.id !== "string") throw new Error("bad summary");
+		const url = `${s.base}/api/sessions/${encodeURIComponent(created.id)}/snapshot`;
+
+		// A dormant session answers from memory: no omp process may start just to be looked at.
+		const dormant = await fetch(url);
+		expect(dormant.status).toBe(200);
+		const empty: unknown = await dormant.json();
+		if (!isRecord(empty)) throw new Error("bad snapshot");
+		expect(empty.messages).toEqual([]);
+		expect(empty.hasMore).toBe(false);
+		expect(isRecord(empty.summary) && empty.summary.status).toBe("dormant");
+		expect(await Bun.file(spawnLog).exists()).toBe(false);
+
+		const handle = s.hub.get(created.id);
+		if (!handle) throw new Error("missing handle");
+		await handle.command({ type: "prompt", text: "SAY snapshot body" });
+		const deadline = Date.now() + 5000;
+		while ((handle.currentSnapshot().messages.length < 2 || handle.summary().status !== "idle") && Date.now() < deadline) await Bun.sleep(20);
+		expect(handle.summary().status).toBe("idle");
+
+		const full: unknown = await (await fetch(url)).json();
+		if (!isRecord(full) || !Array.isArray(full.messages)) throw new Error("bad snapshot");
+		expect(full.messages).toHaveLength(2);
+		expect(full.hasMore).toBe(false);
+
+		// `messages=N` keeps the last N rows and reports that older ones exist.
+		const one: unknown = await (await fetch(`${url}?messages=1`)).json();
+		if (!isRecord(one) || !Array.isArray(one.messages)) throw new Error("bad snapshot");
+		expect(one.messages).toHaveLength(1);
+		expect(one.hasMore).toBe(true);
+		expect(one.messages[0]).toMatchObject({ index: 1, message: { role: "assistant", content: [{ type: "text", text: "snapshot body" }] } });
+
+		const zero: unknown = await (await fetch(`${url}?messages=0`)).json();
+		if (!isRecord(zero) || !Array.isArray(zero.messages)) throw new Error("bad snapshot");
+		expect(zero.messages).toEqual([]);
+		expect(zero.hasMore).toBe(true);
+
+		const unknownSession = await fetch(`${s.base}/api/sessions/nope/snapshot`);
+		expect(unknownSession.status).toBe(404);
+		expect(await unknownSession.json()).toMatchObject({ code: "not_found" });
 	});
 });

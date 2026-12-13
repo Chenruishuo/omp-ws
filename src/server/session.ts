@@ -463,7 +463,8 @@ export class WorkspaceSession implements SessionHandle {
 			args,
 			cwd: this.record.cwd,
 			log: this.hooks.log,
-			...(this.hooks.env ? { env: this.hooks.env } : {}),
+			// Lets tools inside the session (e.g. `omp-ws-ctl`) recognize the session they run in.
+			env: { ...this.hooks.env, OMP_WS_SESSION_ID: this.id },
 		});
 		client.registerHostTool(CANVAS_TOOL, async toolArgs => {
 			const text = await this.canvas.show(toolArgs);
@@ -1622,7 +1623,10 @@ export class WorkspaceSession implements SessionHandle {
 					if (cmd.mode !== undefined || busy) payload.streamingBehavior = cmd.mode ?? "steer";
 				}
 				if (cmd.images !== undefined && cmd.images.length > 0) payload.images = cmd.images;
-				return await this.dispatchPrompt(client, client.prepareRequest(payload), command?.source === "extension");
+				const prompt = client.prepareRequest(payload);
+				const admission = await this.dispatchPrompt(client, prompt, command?.source === "extension");
+				// Subscribers correlate the native prompt_result, not a possibly rewritten transcript row.
+				return { ...(isRecord(admission) ? admission : {}), promptId: prompt.id };
 			}
 			case "abort":
 				return await client.request({ type: "abort" });
