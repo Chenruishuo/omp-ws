@@ -1,8 +1,8 @@
 // Viewer tab: text (line numbers, jump/highlight), Markdown (rendered/source),
-// images, HTML render, unified diffs — all with "Insert into chat".
+// images, HTML render, PDFs and office documents (via pdf.js), unified diffs — all with "Insert into chat".
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { FileContent, GitDiff } from "../../src/shared/protocol.ts";
-import { api, rawUrl } from "../lib/api.ts";
+import { api, previewUrl, rawUrl } from "../lib/api.ts";
 import { cacheGeneration, fileContents, gitDiffs, VIEWER_CACHE_MAX_CHARS } from "../lib/listing-cache.ts";
 import { isHtmlPath, isImagePath, isMarkdownPath, languageForPath } from "../lib/lang.ts";
 import { highlightCode } from "../lib/markdown.ts";
@@ -11,6 +11,7 @@ import type { DiffFile } from "../lib/diff.ts";
 import type { ViewerTarget } from "../lib/store.ts";
 import { fencedBlock, InsertButton } from "./insert.tsx";
 import { Md } from "./markdown.tsx";
+import { PdfView } from "./pdf-view.tsx";
 
 /** Keep in sync with `--code-lh` in styles.css. */
 const LINE_H = 20;
@@ -140,6 +141,10 @@ function FileView({ path, line, endLine, cwd }: { path: string; line?: number; e
 				<div class="image-view"><img src={rawUrl(path, /\.svg$/i.test(path))} alt={path} /></div>
 			</div>
 		);
+	}
+	if (content.kind === "pdf") return <PdfView url={rawUrl(path)} downloadHref={rawUrl(path, false, true)} />;
+	if (content.kind === "document") {
+		return <PdfView url={previewUrl(path)} downloadHref={rawUrl(path, false, true)} note="converted with LibreOffice" />;
 	}
 	if (content.kind === "binary" || content.text === undefined) {
 		return (

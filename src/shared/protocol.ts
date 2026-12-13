@@ -458,8 +458,8 @@ export interface FileContent {
 	path: string;
 	size: number;
 	mtimeMs: number;
-	/** "text" content is in `text`; "image"/"binary" are fetched from /api/fs/raw. */
-	kind: "text" | "image" | "binary";
+	/** "text" content is in `text`; "image"/"binary"/"pdf" are fetched from /api/fs/raw, "document" (office formats) as PDF from /api/fs/preview. */
+	kind: "text" | "image" | "binary" | "pdf" | "document";
 	text?: string;
 	truncated?: boolean;
 	/** highlight.js language guess from the extension. */

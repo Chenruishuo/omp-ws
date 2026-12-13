@@ -18,7 +18,9 @@ async function main(): Promise<void> {
 		format: "esm",
 		minify: true,
 		sourcemap: "linked",
-		naming: "[name].[ext]",
+		// Chunks are what main.js loads on demand (pdf.js for the viewer).
+		splitting: true,
+		naming: { entry: "[name].[ext]", chunk: "chunk-[hash].[ext]" },
 	});
 	if (!result.success) {
 		for (const log of result.logs) console.error(log);
@@ -49,18 +51,27 @@ async function main(): Promise<void> {
 	].join("\n");
 	await Bun.write(join(outDir, "hljs.css"), themed);
 
-	const files = await readdir(outDir);
+	// pdf.js, loaded with the first PDF: its worker, viewer CSS (and the images it references), CJK character
+	// maps, standard fonts, and image decoders, all served from /pdfjs/.
+	const pdfjsDist = join(root, "node_modules", "pdfjs-dist");
+	const pdfOut = join(outDir, "pdfjs");
+	await mkdir(pdfOut, { recursive: true });
+	await cp(join(pdfjsDist, "build", "pdf.worker.min.mjs"), join(pdfOut, "pdf.worker.js"));
+	// The upstream sheet also styles generic .dialog elements used by the rest of this SPA.
+	const viewerCss = await Bun.file(join(pdfjsDist, "web", "pdf_viewer.css")).text();
+	await Bun.write(join(pdfOut, "pdf_viewer.css"), `.pdf-stage {\n${viewerCss.replaceAll(":root", "&")}\n& { --viewer-container-height: inherit; }\n}`);
+	await cp(join(pdfjsDist, "web", "images"), join(pdfOut, "images"), { recursive: true });
+	for (const dir of ["cmaps", "standard_fonts", "wasm", "iccs"]) await cp(join(pdfjsDist, dir), join(pdfOut, dir), { recursive: true });
+
+	const files = await readdir(outDir, { recursive: true });
 	// Built once, not on every request over a VPN/SSH tunnel. Fonts are already compressed.
 	await Promise.all(files.filter(f => f.endsWith(".js") || f.endsWith(".css")).map(async name => {
 		const path = join(outDir, name);
 		const bytes = await Bun.file(path).bytes();
 		await Bun.write(`${path}.gz`, Bun.gzipSync(bytes));
 	}));
-	const sizes = await Promise.all(
-		files
-			.filter(f => f.endsWith(".js") || f.endsWith(".css"))
-			.map(async f => `  ${f}: ${((await Bun.file(join(outDir, f)).arrayBuffer()).byteLength / 1024).toFixed(1)} KB`),
-	);
+	const sizes = files.filter(f => f.endsWith(".js") || f.endsWith(".css"))
+		.map(f => `  ${f}: ${(Bun.file(join(outDir, f)).size / 1024).toFixed(1)} KB`);
 	console.log(`built dist/web (${files.length} entries)\n${sizes.join("\n")}`);
 }
 

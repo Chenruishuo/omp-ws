@@ -279,6 +279,43 @@ describe("http server", () => {
 		expect(await download.text()).toBe("<b>hello</b>");
 	});
 
+	test("files are classified for preview; unsupported, damaged and missing documents are refused", async () => {
+		const s = await makeStack();
+		const dir = tempDir("omp-ws-docs-");
+		const kindOf = async (name: string, bytes: string | Uint8Array) => {
+			await Bun.write(join(dir, name), bytes);
+			const body: unknown = await (await fetch(`${s.base}/api/fs/read?path=${encodeURIComponent(join(dir, name))}`)).json();
+			return isRecord(body) ? body.kind : undefined;
+		};
+		const preview = (name: string) => fetch(`${s.base}/api/fs/preview?path=${encodeURIComponent(join(dir, name))}`);
+
+		expect(await kindOf("paper.PDF", "%PDF-1.4\n")).toBe("pdf");
+		expect(await kindOf("slides.pptx", "not a zip at all")).toBe("document");
+		expect(await kindOf("notes.txt", "plain")).toBe("text");
+
+		const forPdf = await preview("paper.PDF");
+		expect(forPdf.status).toBe(415);
+		const damaged = await preview("slides.pptx");
+		expect(damaged.status).toBe(422);
+		expect(await damaged.json()).toEqual({ error: "slides.pptx is damaged or is not really a .pptx file." });
+		expect((await preview("missing.docx")).status).toBe(404);
+	});
+
+	test.skipIf(!Bun.which("soffice"))("concurrent requests stream a real converted PDF with private headers", async () => {
+		const s = await makeStack();
+		const path = join(tempDir("omp-ws-preview-"), "report.rtf");
+		await Bun.write(path, "{\\rtf1\\ansi Preview integration test}");
+		const url = `${s.base}/api/fs/preview?path=${encodeURIComponent(path)}`;
+		const [a, b] = await Promise.all([fetch(url), fetch(url)]);
+		expect(a.status).toBe(200);
+		expect(a.headers.get("Content-Type")).toBe("application/pdf");
+		expect(a.headers.get("Cache-Control")).toContain("no-store");
+		const [first, second] = await Promise.all([a.bytes(), b.bytes()]);
+		expect(new TextDecoder().decode(first.subarray(0, 5))).toBe("%PDF-");
+		expect(new TextDecoder().decode(first.subarray(-32))).toContain("%%EOF");
+		expect(second).toEqual(first);
+	});
+
 	test("password mode: login flow, cookies, rate limit, WS auth", async () => {
 		const s = await makeStack("hunter2secret");
 		const me: unknown = await (await fetch(`${s.base}/api/me`)).json();

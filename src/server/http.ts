@@ -5,7 +5,8 @@ import { isRecord } from "../shared/messages.ts";
 import { MAX_UPLOAD_BYTES, MAX_WS_COMMAND_BYTES, WS_PATH, type ClientFrame, type CreateSessionRequest, type DisplayMessage, type ServerFrame } from "../shared/protocol.ts";
 import { WorkspaceError } from "./hub-types.ts";
 import type { Auth } from "./auth.ts";
-import { handleFsDirs, handleFsList, handleFsRaw, handleFsRead, handleFsSearch, handleGitDiff, handleGitStatus, handleSessionUpload } from "./fs-api.ts";
+import { handleFsDirs, handleFsList, handleFsPreview, handleFsRaw, handleFsRead, handleFsSearch, handleGitDiff, handleGitStatus, handleSessionUpload } from "./fs-api.ts";
+import { DocumentPreviews } from "./preview.ts";
 import type { Hub } from "./hub.ts";
 import { wireEvent, wireRows, wireSnapshot } from "./wire.ts";
 import type { LogFn } from "./rpc-client.ts";
@@ -79,6 +80,7 @@ export function startHttpServer(options: HttpServerOptions): HttpServer {
 	const log: LogFn = options.log ?? (() => {});
 	const distDir = options.distDir ?? join(import.meta.dir, "..", "..", "dist", "web");
 	const sockets = new Set<Bun.ServerWebSocket<WsData>>();
+	const previews = new DocumentPreviews(join(hub.stateDir, "previews"));
 
 	const unsubscribeHub = hub.onSessionsChanged(sessions => {
 		const frame: ServerFrame = { t: "sessions", sessions };
@@ -304,6 +306,10 @@ export function startHttpServer(options: HttpServerOptions): HttpServer {
 		if (method === "GET" && pathname === "/api/fs/raw") {
 			return await handleFsRaw(url.searchParams.get("path"), url.searchParams.get("render") === "1", url.searchParams.get("download") === "1");
 		}
+		if (method === "GET" && pathname === "/api/fs/preview") {
+			server.timeout(req, 0); // Queueing plus conversion can exceed Bun's 10-second idle timeout.
+			return await handleFsPreview(url.searchParams.get("path"), previews, req.signal);
+		}
 		if (method === "GET" && pathname === "/api/git/status") return await handleGitStatus(url.searchParams.get("cwd"));
 		if (method === "GET" && pathname === "/api/git/diff") {
 			return await handleGitDiff(url.searchParams.get("cwd"), url.searchParams.get("rev"), url.searchParams.get("path"));
@@ -337,17 +343,20 @@ export function startHttpServer(options: HttpServerOptions): HttpServer {
 				return new Response("WebSocket upgrade failed", { status: 400 });
 			}
 			if (url.pathname.startsWith("/api/")) {
+				let response: Response;
 				try {
-					const response = await handleApi(req, url, srv);
-					response.headers.set("Cache-Control", "private, no-store");
-					response.headers.set("Referrer-Policy", "no-referrer");
-					return response;
+					response = await handleApi(req, url, srv);
 				} catch (err) {
-					if (err instanceof WorkspaceError) return errorJson(err.message, statusForWorkspaceError(err), err.code);
-					const message = err instanceof Error ? err.message : String(err);
-					log("error", `API ${method} ${url.pathname} failed: ${message}`);
-					return errorJson(message, 500);
+					if (err instanceof WorkspaceError) response = errorJson(err.message, statusForWorkspaceError(err), err.code);
+					else {
+						const message = err instanceof Error ? err.message : String(err);
+						log("error", `API ${method} ${url.pathname} failed: ${message}`);
+						response = errorJson(message, 500);
+					}
 				}
+				response.headers.set("Cache-Control", "private, no-store");
+				response.headers.set("Referrer-Policy", "no-referrer");
+				return response;
 			}
 			if (method !== "GET" && method !== "HEAD") return errorJson("Method not allowed", 405);
 			// Static SPA assets stay reachable without auth: the shell renders the login screen.
@@ -382,7 +391,7 @@ export function startHttpServer(options: HttpServerOptions): HttpServer {
 		async stop() {
 			unsubscribeHub();
 			for (const ws of sockets) ws.close(1001, "Server shutting down");
-			await server.stop(true);
+			await Promise.all([previews.stop(), server.stop(true)]);
 		},
 	};
 }

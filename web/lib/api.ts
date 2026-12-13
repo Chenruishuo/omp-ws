@@ -89,3 +89,8 @@ export const api = {
 export function rawUrl(path: string, render = false, download = false): string {
 	return `/api/fs/raw?path=${encodeURIComponent(path)}${render ? "&render=1" : ""}${download ? "&download=1" : ""}`;
 }
+
+/** An office document converted to PDF by the server (FileContent.kind "document"). */
+export function previewUrl(path: string): string {
+	return `/api/fs/preview?path=${encodeURIComponent(path)}`;
+}

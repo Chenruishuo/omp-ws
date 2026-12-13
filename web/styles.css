@@ -2216,6 +2216,22 @@ button.file-row {
 	max-height: 100%;
 	box-shadow: var(--shadow);
 }
+/* PDF and converted documents. pdf.js's viewer requires an absolutely positioned scroll container. */
+.pdf-view .viewer-subbar { flex-wrap: wrap; gap: 6px 8px; }
+.pdf-pages { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; color: var(--ink-dim); }
+.pdf-page-input { width: 3.5em; text-align: right; }
+.pdf-zoom { font-size: 11px; color: var(--ink-dim); min-width: 3.2em; text-align: center; }
+.pdf-find { width: 10em; }
+.pdf-matches, .pdf-note { font-size: 11px; color: var(--ink-faint); }
+.pdf-stage { flex: 1; min-height: 0; position: relative; }
+.pdf-container {
+	position: absolute;
+	inset: 0;
+	overflow: auto;
+	background: var(--bg-raised);
+}
+.pdf-container .pdfViewer { padding: 10px 0; }
+.pdf-loading, .pdf-error { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; gap: 8px; }
 .md-preview {
 	flex: 1;
 	overflow-y: auto;

@@ -1,6 +1,7 @@
 // `/api/fs/*`, `/api/git/*`, and session upload handlers. No shell: git runs via Bun.spawn argv.
 import { randomBytes } from "node:crypto";
-import { chmod, mkdir, readdir, stat } from "node:fs/promises";
+import { constants, type Stats } from "node:fs";
+import { chmod, mkdir, open, readdir, stat } from "node:fs/promises";
 import { basename, dirname, extname, join } from "node:path";
 import {
 	MAX_UPLOAD_BYTES,
@@ -16,6 +17,7 @@ import {
 } from "../shared/protocol.ts";
 import { CANVAS_CSP } from "./canvas.ts";
 import { expandHome } from "./hub.ts";
+import { type DocumentPreviews, hasOfficeSignature, MAX_PREVIEW_INPUT_BYTES, OFFICE_EXTENSIONS, PreviewError } from "./preview.ts";
 const MAX_TEXT_BYTES = 2 * 1024 * 1024;
 const MAX_DIFF_BYTES = 4 * 1024 * 1024;
 
@@ -204,6 +206,8 @@ export async function handleFsRead(rawPath: string | null): Promise<Response> {
 	const ext = extname(path).toLowerCase();
 	const base: FileContent = { path, size: st.size, mtimeMs: st.mtimeMs, kind: "text" };
 	if (IMAGE_EXTENSIONS[ext]) return json({ ...base, kind: "image" });
+	if (ext === ".pdf") return json({ ...base, kind: "pdf" });
+	if (OFFICE_EXTENSIONS[ext]) return json({ ...base, kind: "document" });
 	const file = Bun.file(path);
 	const bytes = new Uint8Array(await file.slice(0, Math.min(st.size, MAX_TEXT_BYTES)).arrayBuffer());
 	const sniff = bytes.subarray(0, 8192);
@@ -237,6 +241,44 @@ export async function handleFsRaw(rawPath: string | null, render: boolean, downl
 		headers["Content-Type"] = guessed;
 	}
 	return new Response(file, { headers });
+}
+
+/** An office document rendered to PDF (`FileContent.kind === "document"`). */
+export async function handleFsPreview(rawPath: string | null, previews: DocumentPreviews, signal?: AbortSignal): Promise<Response> {
+	const path = resolveAbsolute(rawPath);
+	if (path instanceof Response) return path;
+	let st: Stats;
+	try {
+		// Type, version, size, and signature must describe the same inode. Don't block opening a FIFO.
+		await using input = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
+		st = await input.stat();
+		if (!st.isFile()) return errorResponse(`Not a file: ${path}`, 404);
+		const ext = extname(path).toLowerCase();
+		if (!OFFICE_EXTENSIONS[ext]) return errorResponse(`No document preview for ${basename(path)}`, 415);
+		if (st.size > MAX_PREVIEW_INPUT_BYTES) return errorResponse(`${basename(path)} is too large to preview (${Math.round(st.size / 1048576)} MB)`, 413);
+		const head = new Uint8Array(8);
+		const { bytesRead } = await input.read(head, 0, head.length, 0);
+		if (!hasOfficeSignature(ext, head.subarray(0, bytesRead))) return errorResponse(`${basename(path)} is damaged or is not really a ${ext} file.`, 422);
+	} catch (err) {
+		if (err instanceof Error && "code" in err) {
+			if (err.code === "ENOENT" || err.code === "ENOTDIR") return errorResponse(`Not a file: ${path}`, 404);
+			if (err.code === "EACCES" || err.code === "EPERM") return errorResponse(`Permission denied: ${path}`, 403);
+		}
+		throw err;
+	}
+	try {
+		const pdf = await previews.pdfFor(path, st.size, st.mtimeMs, signal);
+		if (signal?.aborted) { await pdf.close(); return new Response(null, { status: 204 }); }
+		// Bun returns a native web stream; @types/node and lib.dom disagree on its BYOB overloads.
+		const size = Bun.file(pdf.fd).size;
+		return new Response(pdf.readableWebStream({ autoClose: true }) as unknown as ReadableStream<Uint8Array>, {
+			headers: { "Content-Type": "application/pdf", "Content-Length": String(size), "X-Content-Type-Options": "nosniff", "Content-Security-Policy": CANVAS_CSP },
+		});
+	} catch (err) {
+		if (signal?.aborted) return new Response(null, { status: 204 });
+		if (err instanceof PreviewError) return errorResponse(err.message, err.status);
+		throw err;
+	}
 }
 
 // -- git ---------------------------------------------------------------------
