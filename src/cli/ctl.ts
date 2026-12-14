@@ -4,7 +4,7 @@
 import { Args } from "./args.ts";
 import { DEFAULT_URL, CtlClient, stateDirFrom } from "./client.ts";
 import { cmdList, cmdModel, cmdStatus, cmdSubagent, cmdSubagents, cmdTail, cmdUi } from "./cmd-read.ts";
-import { cmdAbort, cmdAnswer, cmdNew, cmdRename, cmdRestart, cmdSend, cmdSleep, cmdWake } from "./cmd-write.ts";
+import { cmdAbort, cmdAnswer, cmdFold, cmdNew, cmdRename, cmdRestart, cmdSend, cmdSleep, cmdWake } from "./cmd-write.ts";
 import type { CtlIo, Ctx } from "./ctx.ts";
 import { makeOut } from "./ctx.ts";
 import { CtlError, errorMessage, redact, registerSecret, withSecrets } from "./errors.ts";
@@ -35,6 +35,7 @@ act:
   sleep <session>                        stop the process, keep the session parked
   wake <session>                         spawn the process again
   rename <session> <name>                set the session title
+  fold <session> | unfold <session>      tuck into / take out of the sidebar's folded group
   new --cwd DIR [--name N] [--model M] [--thinking L] [--preset P] [--resume ID] [--ephemeral]
                                          create a session, print its id
 
@@ -56,7 +57,7 @@ exit codes: 0 ok, 1 error, 2 usage or ambiguity, 3 timeout, 4 waiting for a dial
 
 /** Commands that reach the server; `--help` and `--version` do not. */
 const COMMANDS: Record<string, readonly string[]> = {
-	list: [], status: [], ui: [], subagents: [], restart: [], sleep: [], wake: [], rename: [],
+	list: [], status: [], ui: [], subagents: [], restart: [], sleep: [], wake: [], rename: [], fold: [], unfold: [],
 	tail: ["n", "full", "wake"], model: ["limit"], subagent: ["from-byte"], abort: ["restore-queue"],
 	send: ["mode", "allow-self", "wait", "timeout", "wait-through-dialogs"],
 	answer: ["id", "yes", "no", "choose", "text", "answer", "custom", "field", "cancel", "raw"],
@@ -149,6 +150,8 @@ async function run(ctx: Ctx, name: string, args: Args): Promise<number> {
 		case "sleep": return await cmdSleep(ctx, args);
 		case "wake": return await cmdWake(ctx, args);
 		case "rename": return await cmdRename(ctx, args);
+		case "fold": return await cmdFold(ctx, args, true);
+		case "unfold": return await cmdFold(ctx, args, false);
 		case "new": return await cmdNew(ctx, args);
 		case "watch": return await cmdWatch(ctx, args);
 		default: throw new CtlError(`unknown command "${name}"`, 2);

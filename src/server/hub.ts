@@ -63,6 +63,7 @@ function parseSessionRecord(value: unknown): SessionRecord | null {
 	if (typeof value.name === "string") record.name = value.name;
 	if (value.launchPending === true) record.launchPending = true;
 	if (value.suspended === true) record.suspended = true;
+	if (value.folded === true) record.folded = true;
 	if (value.identityUnconfirmed === true) record.identityUnconfirmed = true;
 	if (value.historyPending === true || value.branchHistoryPending === true) record.historyPending = true;
 	if (typeof value.lastAssistantAt === "number") record.lastAssistantAt = value.lastAssistantAt;

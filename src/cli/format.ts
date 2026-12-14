@@ -86,6 +86,7 @@ export function summaryLine(summary: SessionSummary, selfId: string | undefined,
 	}
 	parts.push(ages.join(", "));
 	if (summary.ephemeral === true) parts.push("ephemeral");
+	if (summary.folded === true) parts.push("folded");
 	return parts.join(" · ");
 }
 

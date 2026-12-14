@@ -231,6 +231,8 @@ export interface SessionSummary {
 	feishuLinked?: boolean;
 	/** Ephemeral scratch session: runs with `--no-session`, not persisted, deleted when closed. */
 	ephemeral?: boolean;
+	/** Tucked into the sidebar's folded group; the process and transcript are untouched. */
+	folded?: boolean;
 }
 
 /** A message in the display transcript. `index` is its position in the full transcript. */
@@ -324,6 +326,8 @@ export type ClientCommand =
 	/** Wake a suspended/dormant/exited session by spawning its omp process. */
 	| { type: "wake" }
 	| { type: "rename"; name: string }
+	/** Fold (or unfold) the session in the sidebar. Workspace display state only: never starts omp. */
+	| { type: "fold"; folded: boolean }
 	/** Result: `{ messages: DisplayMessage[], hasMore: boolean }` — messages with index < `before`, newest last. */
 	| { type: "older_messages"; before: number; limit?: number }
 	/** Result: `{ args?, result? }` — a transcript tool call's full arguments and result (images dropped). */

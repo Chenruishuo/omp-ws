@@ -208,6 +208,13 @@ export async function cmdRename(ctx: Ctx, args: Args): Promise<number> {
 	return done(ctx, session, `renamed to "${oneLine(name, 80)}"`, { renamed: true, name });
 }
 
+export async function cmdFold(ctx: Ctx, args: Args, folded: boolean): Promise<number> {
+	const verb = folded ? "fold" : "unfold";
+	const session = await target(ctx, args, `${verb} <session>`);
+	await tryCommand(ctx, session, { type: "fold", folded });
+	return done(ctx, session, folded ? "folded in the sidebar" : "unfolded", { folded });
+}
+
 export async function cmdNew(ctx: Ctx, args: Args): Promise<number> {
 	if (args.rest.length > 1) throw usageError(`unexpected argument: ${args.rest[1]}`);
 	const cwd = args.value("cwd");

@@ -59,6 +59,8 @@ export interface SessionRecord {
 	launchPending?: true;
 	/** Explicitly closed by the user; stays parked without spawning omp until woken or messaged. */
 	suspended?: true;
+	/** Folded away in the sidebar; display only. */
+	folded?: true;
 	/** Ephemeral scratch session: spawned with `--no-session`, never written to state.json, cleaned up on close. */
 	ephemeral?: true;
 	createdAt: number;
@@ -121,7 +123,7 @@ type EditCommand = Extract<ClientCommand, { type: "edit_message" | "resend_messa
 const COMMANDS = {
 	prompt: true, abort: true, abort_and_restore_queue: true, remove_queued: true, promote_queued: true,
 	ui_response: true, set_model: true, set_thinking: true, model_picker: true, compact: true,
-	edit_message: true, resend_message: true, reload_history: true, restart: true, suspend: true, wake: true, rename: true, older_messages: true, tool_detail: true,
+	edit_message: true, resend_message: true, reload_history: true, restart: true, suspend: true, wake: true, rename: true, fold: true, older_messages: true, tool_detail: true,
 	steer_subagent: true, cancel_subagent: true, subagent_messages: true, btw: true, btw_cancel: true, btw_hide: true,
 } satisfies Record<ClientCommand["type"], true>;
 
@@ -227,6 +229,7 @@ export class WorkspaceSession implements SessionHandle {
 		if (typeof percent === "number") summary.contextPercent = percent;
 		if (this.feishuLinked) summary.feishuLinked = true;
 		if (this.record.ephemeral) summary.ephemeral = true;
+		if (this.record.folded) summary.folded = true;
 		return summary;
 	}
 
@@ -265,6 +268,7 @@ export class WorkspaceSession implements SessionHandle {
 			if (!Object.hasOwn(COMMANDS, cmd.type)) throw new WorkspaceError(`Unknown command: ${cmd.type}`, "unknown_command");
 			// Workspace-only display state: needs no process and never touches the conversation.
 			if (cmd.type === "btw_hide") return this.hideBtw(cmd.recordId, cmd.hidden);
+			if (cmd.type === "fold") return this.setFolded(cmd.folded);
 			if (this.changingHistory && cmd.type !== "ui_response") throw new WorkspaceError("Conversation history is changing", "session_busy");
 			if (this.extensionCommandId && (cmd.type === "resend_message" || cmd.type === "reload_history" || cmd.type === "restart" || cmd.type === "suspend" || cmd.type === "wake" || cmd.type === "btw")) {
 				throw new WorkspaceError("A native extension command is still changing or checking the conversation", "session_busy");
@@ -1158,6 +1162,14 @@ export class WorkspaceSession implements SessionHandle {
 		return { hidden: list };
 	}
 
+	private setFolded(folded: unknown): { folded: boolean } {
+		if (typeof folded !== "boolean") throw new WorkspaceError("Invalid fold state", "invalid_command");
+		if (folded) this.record.folded = true;
+		else delete this.record.folded;
+		this.hooks.notifyChanged();
+		return { folded };
+	}
+
 	private assertRestartIdle(state?: SlimState | null): void {
 		this.assertIdle("Wait for the session to finish or stop it before restarting.", state);
 		if (this.hasRunningBtw()) throw new WorkspaceError("Stop the active /btw side question before restarting.", "session_busy");
@@ -1713,6 +1725,9 @@ export class WorkspaceSession implements SessionHandle {
 			case "btw_hide":
 				// handled before spawn in command(); kept for exhaustiveness
 				return this.hideBtw(cmd.recordId, cmd.hidden);
+			case "fold":
+				// handled before spawn in command(); kept for exhaustiveness
+				return this.setFolded(cmd.folded);
 			default: {
 				const unreachable: never = cmd;
 				throw new WorkspaceError(`Unknown command: ${JSON.stringify(unreachable)}`, "unknown_command");

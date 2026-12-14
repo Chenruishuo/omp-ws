@@ -1,4 +1,4 @@
-// Session list sidebar: status dots, unread, rename, close, new-session.
+// Session list sidebar: status dots, unread, rename, fold, close, new-session.
 import { useState } from "preact/hooks";
 import type { SessionStatus, SessionSummary } from "../../src/shared/protocol.ts";
 import { api } from "../lib/api.ts";
@@ -94,6 +94,19 @@ function SessionRow({ summary, active }: { summary: SessionSummary; active: bool
 				</span>
 			) : (
 				<span class="session-actions" onClick={e => e.stopPropagation()}>
+					<button
+						type="button"
+						class="session-fold"
+						title={summary.folded ? "Unfold: move back to the main list" : "Fold: tuck into the folded group (keeps running)"}
+						aria-label={summary.folded ? "Unfold session" : "Fold session"}
+						onClick={() => app.run({ type: "fold", folded: !summary.folded }, summary.id)}
+					>
+						<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+							{summary.folded
+								? <><path d="M4 6.5l4-4 4 4" /><path d="M4 9.5l4 4 4-4" /></>
+								: <><path d="M4 2.5l4 4 4-4" /><path d="M4 13.5l4-4 4 4" /></>}
+						</svg>
+					</button>
 					{canSleep && (
 						<button
 							type="button"
@@ -132,6 +145,12 @@ function SessionRow({ summary, active }: { summary: SessionSummary; active: bool
 export function Sidebar({ mobile = false }: { mobile?: boolean }) {
 	const state = useApp();
 	const [creatingTemp, setCreatingTemp] = useState(false);
+	const open = state.sessions.filter(s => !s.folded);
+	const folded = state.sessions.filter(s => s.folded);
+	// A closed group still shows the selected session, so the open chat never loses its row.
+	const foldedShown = state.foldedOpen ? folded : folded.filter(s => s.id === state.currentId);
+	const foldedAttention = folded.filter(s => s.pendingUi > 0 || s.status === "waiting").length;
+	const foldedUnread = folded.some(s => app.isUnread(s));
 	const closeOrCollapse = () => {
 		if (mobile) {
 			app.phoneSidebar = false;
@@ -173,7 +192,18 @@ export function Sidebar({ mobile = false }: { mobile?: boolean }) {
 				</div>
 			</div>
 			<div class="session-list">
-				{state.sessions.map(s => (
+				{open.map(s => (
+					<SessionRow key={s.id} summary={s} active={s.id === state.currentId} />
+				))}
+				{folded.length > 0 && (
+					<button type="button" class="folded-head" aria-expanded={state.foldedOpen} onClick={() => app.toggleFoldedGroup()}>
+						<span class="folded-caret">{state.foldedOpen ? "▾" : "▸"}</span>
+						folded · {folded.length}
+						{foldedUnread && <span class="unread-dot" />}
+						{foldedAttention > 0 && <span class="pending-tag" title="Folded sessions waiting for input">?{foldedAttention}</span>}
+					</button>
+				)}
+				{foldedShown.map(s => (
 					<SessionRow key={s.id} summary={s} active={s.id === state.currentId} />
 				))}
 				{state.sessions.length === 0 && <div class="empty-note">No sessions yet.</div>}

@@ -88,6 +88,7 @@ omp-ws-ctl answer <s> --choose 2 --choose 5    # select/checkbox, repeatable
 omp-ws-ctl abort <s> [--restore-queue]
 omp-ws-ctl restart <s> | sleep <s> | wake <s>
 omp-ws-ctl rename <s> new-title
+omp-ws-ctl fold <s> | unfold <s>           # sidebar only; never starts or stops omp
 omp-ws-ctl new --cwd ~/proj --name try --model provider/id --thinking high
 ```
 

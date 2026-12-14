@@ -290,6 +290,7 @@ a {
 	opacity: 1;
 	pointer-events: auto;
 }
+.session-fold,
 .session-sleep,
 .session-x {
 	color: var(--ink-faint);
@@ -304,6 +305,7 @@ a {
 .session-x {
 	font-size: 14px;
 }
+.session-fold:hover,
 .session-sleep:hover:not(:disabled) {
 	color: var(--accent);
 	background: var(--bg-raised);
@@ -319,6 +321,29 @@ a {
 .confirm-close {
 	display: flex;
 	gap: 4px;
+}
+.folded-head {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	width: 100%;
+	margin-top: 6px;
+	padding: 6px 10px;
+	border-top: 1px solid var(--line);
+	border-radius: 0;
+	color: var(--ink-faint);
+	font-size: 10.5px;
+	letter-spacing: 0.04em;
+	text-align: left;
+}
+.folded-head:hover {
+	color: var(--ink-dim);
+}
+.folded-head .unread-dot {
+	margin-right: 0;
+}
+.folded-caret {
+	width: 1em;
 }
 .rename-input {
 	width: 100%;

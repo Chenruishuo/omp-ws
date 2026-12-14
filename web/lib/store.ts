@@ -70,6 +70,7 @@ export interface Toast {
 
 const SEEN_KEY = "ompws.seen";
 const SIDEBAR_KEY = "ompws.sidebar";
+const FOLDED_KEY = "ompws.foldedOpen";
 const SPLIT_KEY = "ompws.split";
 /** Sessions whose last transcript is kept as a preview for an instant return. */
 const RECENT_SNAPSHOTS = 8;
@@ -154,6 +155,8 @@ export class App {
 	awaitingSnapshot = false;
 
 	sidebarCollapsed = localStorage.getItem(SIDEBAR_KEY) === "1";
+	/** The sidebar's folded group is expanded. Closed by default: folding exists to keep those rows out of reach. */
+	foldedOpen = localStorage.getItem(FOLDED_KEY) === "1";
 	mobilePane: "chat" | "board" = "chat";
 	splitPx = Number(localStorage.getItem(SPLIT_KEY)) || 0;
 
@@ -425,7 +428,7 @@ export class App {
 					const fromHash = location.hash.replace(/^#\/?/, "");
 					const target = (preferredReturn ? frame.sessions.find(s => s.id === preferredReturn) : undefined)
 						?? frame.sessions.find(s => s.id === fromHash)
-						?? frame.sessions[0];
+						?? frame.sessions.find(s => !s.folded) ?? frame.sessions[0];
 					if (target) this.selectSession(target.id);
 				}
 				this.updateTitle();
@@ -838,7 +841,7 @@ export class App {
 			this.send({ t: "unsubscribe", sessionId: id });
 			this.currentId = this.snapshot = this.transcript = this.anchorFetch = null;
 			if (this.modal?.kind !== "new-session") this.modal = null;
-			const target = (returnTo ? this.sessions.find(s => s.id === returnTo) : undefined) ?? this.sessions[0];
+			const target = (returnTo ? this.sessions.find(s => s.id === returnTo) : undefined) ?? this.sessions.find(s => !s.folded) ?? this.sessions[0];
 			if (target) this.selectSession(target.id);
 			else location.hash = "";
 		}
@@ -994,6 +997,12 @@ export class App {
 	toggleSidebar(): void {
 		this.sidebarCollapsed = !this.sidebarCollapsed;
 		localStorage.setItem(SIDEBAR_KEY, this.sidebarCollapsed ? "1" : "0");
+		this.touch();
+	}
+
+	toggleFoldedGroup(): void {
+		this.foldedOpen = !this.foldedOpen;
+		localStorage.setItem(FOLDED_KEY, this.foldedOpen ? "1" : "0");
 		this.touch();
 	}
 

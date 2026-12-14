@@ -50,6 +50,23 @@ describe("Hub", () => {
 		expect(hub.publicUrl()).toBe("https://ws.example.test");
 	});
 
+	test("folding is sidebar state only: it never starts omp and survives a reload", async () => {
+		const stateDir = tempDir("omp-ws-fold-");
+		const cwd = tempDir("omp-ws-cwd-");
+		const hub = await makeHub(stateDir);
+		const handle = await hub.create({ cwd, name: "Tucked" });
+		expect(await handle.command({ type: "fold", folded: true })).toEqual({ folded: true });
+		expect(handle.summary()).toMatchObject({ status: "dormant", folded: true });
+		await hub.stop();
+
+		const reloaded = await makeHub(stateDir);
+		const again = reloaded.get(handle.id)!;
+		expect(again.summary()).toMatchObject({ status: "dormant", folded: true });
+		await again.command({ type: "fold", folded: false });
+		expect(again.summary().folded).toBeUndefined();
+		expect(again.summary().status).toBe("dormant");
+	});
+
 	test("a pasted session id adopts its recorded project instead of the dialog's default directory", async () => {
 		const dir = tempDir("omp-ws-adopt-");
 		const cwd = tempDir("omp-ws-project-");
