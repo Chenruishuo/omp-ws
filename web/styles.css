@@ -140,6 +140,14 @@ a {
 	flex: 0 0 44%;
 	min-width: 0;
 	display: flex;
+	container-type: inline-size;
+}
+.app:not(.narrow) .board-pane {
+	max-width: max(260px, 100% - 320px);
+}
+.board-pane[hidden],
+.app.narrow .board-toggle-btn {
+	display: none;
 }
 .splitter {
 	width: 7px;
@@ -586,6 +594,9 @@ a {
 	border-right: 1px solid var(--line-soft);
 	color: var(--ink-dim);
 	font-size: 16px;
+}
+.board-expand-rail {
+	border-right: none;
 }
 .sidebar-expand-rail:hover {
 	color: var(--accent);
@@ -1948,6 +1959,20 @@ a {
 	border: 1px solid transparent;
 	border-bottom: none;
 	border-radius: 8px 8px 0 0;
+}
+.board-toggle-btn {
+	align-self: center;
+	margin: 0 4px 8px 0;
+}
+@container (max-width: 360px) {
+	.board-tabs {
+		padding-inline: 5px;
+	}
+	.board-tab {
+		flex: 1;
+		padding-inline: 2px;
+		letter-spacing: normal;
+	}
 }
 .board-tab:hover {
 	color: var(--ink-dim);
