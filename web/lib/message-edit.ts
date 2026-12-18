@@ -17,7 +17,7 @@ export function historyRecoveryFor(requested: Recovery, edit?: MessageEdit): Rec
 /** An edited send was dispatched, but neither success nor failure was confirmed. */
 export class EditOutcomeUnknown extends Error {
 	constructor(detail: string) {
-		super(`The edit was not fully confirmed: ${detail}. Do not resend. Reload history to inspect this conversation.`);
+		super(`Delivery is unknown: ${detail}. The edit may already have been sent. Do not resend. Reload history to inspect this conversation.`);
 	}
 }
 
@@ -101,7 +101,7 @@ export class MessageEdit {
 				this.message = "Navigation was cancelled. The active history is unchanged; nothing was sent.";
 			} else if (isRecord(result) && result.status === "not_sent" && typeof result.reason === "string") {
 				this.phase = "not_sent";
-				this.message = `Your edit was not sent: ${result.reason}. Copy your edit before closing.`;
+				this.message = `Tree navigation completed, but your edit was not sent: ${result.reason}`;
 			} else {
 				throw new EditOutcomeUnknown("the server did not confirm whether the edit was sent");
 			}

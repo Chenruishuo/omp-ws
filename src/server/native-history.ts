@@ -3,6 +3,7 @@ import { isRecord, skillPromptText, slimMessage, type JsonRecord } from "../shar
 import type { AgentMessage, DisplayMessage, ImageContent, MessageEditSource } from "../shared/protocol.ts";
 import { WorkspaceError } from "./hub-types.ts";
 import { RpcError } from "./rpc-client.ts";
+import { projectShake } from "./shake-history.ts";
 
 type Entry = JsonRecord & { id: string };
 
@@ -72,15 +73,23 @@ function represents(row: DisplayMessage | undefined, e: Entry): boolean {
 	if (e.type === "branch_summary") return row.message.role === "branchSummary" && row.message.summary === e.summary;
 	const message = e.type === "message" ? e.message : e.type === "custom_message"
 		? { ...e, role: "custom", timestamp: typeof e.timestamp === "string" ? Date.parse(e.timestamp) : e.timestamp } : undefined;
-	return isRecord(message) && typeof message.role === "string" && sameContextItem(row, { index: row.index, message: slimMessage(message as AgentMessage) });
+	if (!isRecord(message) || message.role !== row.message.role) return false;
+	if (message.role === "toolResult" && (message.toolName !== row.message.toolName || message.isError !== row.message.isError)) return false;
+	if (message.role === "assistant" && message.stopReason !== row.message.stopReason) return false;
+	return sameContextItem(row, { index: row.index, message: slimMessage(message as AgentMessage) });
 }
+
+// omp userTurnForRewind may land before a hidden attachment or prompt prelude, never before
+// another request. Unknown hidden notices alone do not authorize moving the cut.
+const COMPANIONS = new Set(["image-attachment", "image-attachment-description", "video-attachment", "audio-attachment",
+	"ultrathink-notice", "chillax-notice", "orchestrate-notice", "workflow-notice", "jevify-notice"]);
 
 function requiredAfterCompaction(e: Entry): boolean {
 	if (e.type === "custom_message") return editable(e, true);
 	if (e.type !== "message" || !isRecord(e.message)) return false;
 	const m = e.message;
 	return editable(m) || (m.role === "assistant" && (m.stopReason === "stop" || m.stopReason === "length") &&
-		Array.isArray(m.content) && m.content.length > 0 && m.content.every(b => isRecord(b) && b.type === "text"));
+		Array.isArray(m.content) && m.content.some(b => isRecord(b) && b.type === "text" && b.text));
 }
 
 /** Native append-history includes abandoned siblings, bookkeeping, and ancestors before /clear. */
@@ -152,8 +161,9 @@ export class NativeHistory {
 	 */
 	verifyNavigationFrom(before: NativeHistory, selected: string, source: DisplayMessage[], cut: number, rows: DisplayMessage[],
 		abandoned = source.slice(cut)): boolean {
-		const parent = before.entry(selected)?.parentId;
-		if (parent !== null && typeof parent !== "string") throw staleSelection();
+		const originalParent = before.entry(selected)?.parentId;
+		if (originalParent !== null && typeof originalParent !== "string") throw staleSelection();
+		let parent = originalParent;
 		// Only entries appended AFTER the pre-navigation read can be hook additions. An old sibling is
 		// never a valid destination, even when its contents look exactly like an independent hook notice.
 		const cursor = before.cursor;
@@ -163,7 +173,13 @@ export class NativeHistory {
 		let prefix = rows.length, id: unknown = this.leafId;
 		for (let n = 0; id !== parent; n++) {
 			const pos = typeof id === "string" ? this.positions.get(id) : undefined;
-			if (pos === undefined || pos <= boundary || n >= this.entries.length) throw staleSelection();
+			if (pos === undefined || pos <= boundary) {
+				if (this.since !== undefined) return false;
+				if (this.entry(selected)?.parentId !== parent || !this.isPreludeCut(parent, id)) throw staleSelection();
+				parent = id;
+				break;
+			}
+			if (n >= this.entries.length) throw staleSelection();
 			const e = this.entries[pos]!;
 			if (e.type === "reset_boundary") throw staleSelection();
 			if (represents(rows[prefix - 1], e)) prefix--;
@@ -171,9 +187,9 @@ export class NativeHistory {
 		}
 		// A compaction appended AFTER this target used to project a summary in place of its earlier ancestors.
 		const crossedCompaction = before.compactedAfter(selected);
-		if (crossedCompaction || prefix !== cut || !isTranscriptPrefix(source, rows, cut)) {
+		if (crossedCompaction || parent !== originalParent || prefix !== cut || !isTranscriptPrefix(source, rows, cut)) {
 			if (this.since !== undefined) return false;
-			this.assertAncestorContext(parent, rows, prefix, crossedCompaction);
+			const originals = this.assertAncestorContext(parent, rows, prefix, crossedCompaction);
 			if (!crossedCompaction) {
 				// Rebuild can sanitize failed/incomplete work even without compaction. It must still retain the live
 				// summary, the user's earlier requests and completed text replies; a truncated hook context is not a restore.
@@ -182,7 +198,14 @@ export class NativeHistory {
 					const old = source[i]!, m = old.message;
 					if (!old.editKey && m.role !== "compactionSummary" && !(m.role === "assistant" && (m.stopReason === "stop" || m.stopReason === "length") &&
 						Array.isArray(m.content) && m.content.some(block => block.type === "text" && block.text))) continue;
-					while (next < prefix && !(m.role === "compactionSummary" ? sameSummary(old, rows[next]!) : sameContextItem(old, rows[next]!))) next++;
+					while (next < prefix) {
+						const restored = rows[next]!;
+						if (m.role === "compactionSummary" ? sameSummary(old, restored) : sameContextItem(old, restored)) break;
+						// The screen may predate Shake. Accept the original only for this exact, proven row.
+						const original = originals.get(next);
+						if (original && represents(old, original)) break;
+						next++;
+					}
 					if (next === prefix) throw staleSelection();
 					next++;
 				}
@@ -195,25 +218,46 @@ export class NativeHistory {
 		return true;
 	}
 
-	private assertAncestorContext(parent: string | null, rows: DisplayMessage[], count: number, crossedCompaction: boolean): void {
+	private isPreludeCut(from: string | null, target: unknown): target is string | null {
+		for (const e of this.path(from)) {
+			if (e.id === target || e.type === "message" || e.type === "reset_boundary" || e.type === "compaction" || e.type === "branch_summary") break;
+			if (e.type !== "custom_message" || e.excludeFromContext) continue;
+			if (e.display || e.promptPrelude === false || (e.attribution === "user" && (e.customType === "skill-prompt" || e.customType === "collab-prompt"))) break;
+			const companion = e.display === false && (e.customType === "session-agent-notice" ||
+				(e.attribution === "user" && typeof e.customType === "string" && COMPANIONS.has(e.customType)));
+			if (e.parentId === target && (target === null || typeof target === "string") && (e.promptPrelude === true || companion)) return true;
+		}
+		return false;
+	}
+
+	private assertAncestorContext(parent: string | null, rows: DisplayMessage[], count: number, crossedCompaction: boolean): Map<number, Entry> {
+		// Only replay the retained window, never the append log (which also includes siblings).
+		const path: Entry[] = [];
 		let compaction: Entry | undefined;
-		let missingKeptTurn = false;
 		for (const e of this.path(parent)) {
 			if (e.type === "reset_boundary") break;
-			// The native context projection can omit raw entries (e.g. a failed assistant or incomplete tool batch).
-			// Prove every returned live row belongs to the retained path, in order; do not reimplement those filters.
-			if (represents(rows[count - 1], e)) count--;
-			else if (e.type === "compaction" && !compaction) compaction = e;
-			else if (crossedCompaction && requiredAfterCompaction(e)) {
-				if (!compaction) throw staleSelection(); // after the retained summary, or no summary at all
-				missingKeptTurn = true;
+			if (e.type === "compaction" && !compaction) {
+				compaction = e;
+				if (e.firstKeptEntryId === "" && !e.providerReplayThroughEntryId) break;
 			}
-			if (e.id === compaction?.firstKeptEntryId) {
-				// A provider replacement can stand in for the original kept turns. A regular summary
-				// cannot: everything down to its actual first-kept ancestor is still in the live window.
-				const preserve = compaction.preserveData;
-				if (missingKeptTurn && !(isRecord(preserve) && isRecord(preserve.openaiRemoteCompaction))) throw staleSelection();
-				break;
+			if (compaction?.firstKeptEntryId === "" && e.id === compaction.providerReplayThroughEntryId) break;
+			path.push(e);
+			if (e.id === compaction?.firstKeptEntryId) break;
+		}
+		const projected = projectShake(path);
+		const originals = new Map<number, Entry>();
+		let inKeptWindow = false;
+		for (const e of path) {
+			if (e === compaction) { inKeptWindow = true; continue; }
+			// Native filtering can remove aborted work. Every remaining row still has to match a
+			// retained ancestor in order, including the exact compressed text and paired call IDs.
+			const changed = projected.get(e.id);
+			if (represents(rows[count - 1], changed ?? e)) {
+				count--;
+				if (changed) originals.set(count, e);
+			} else if (crossedCompaction && requiredAfterCompaction(e)) {
+				const preserve = compaction?.preserveData;
+				if (!inKeptWindow || !(isRecord(preserve) && isRecord(preserve.openaiRemoteCompaction))) throw staleSelection();
 			}
 		}
 		if (compaction) {
@@ -222,6 +266,7 @@ export class NativeHistory {
 			else if (crossedCompaction) throw staleSelection();
 		}
 		if (count !== 0) throw staleSelection();
+		return originals;
 	}
 
 	/** Resolve only on an explicit edit. Without an ID, require one exact match even across abandoned siblings. */

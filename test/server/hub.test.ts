@@ -242,7 +242,8 @@ describe("Hub", () => {
 		await Bun.write(join(dir, "state.json"), JSON.stringify({ version: 1, sessions: [{ id, ompSessionId, cwd: dir, branchHistoryPending: true }] }));
 		const hub = await makeHub(dir);
 		expect(hub.list()).toMatchObject([{ id, ompSessionId, status: "dormant", historyRecovery: "reload" }]);
-		expect(await hub.get(id)!.command({ type: "reload_history" })).toEqual({ sessionId: ompSessionId });
+		const result = await hub.get(id)!.command({ type: "reload_history" });
+		expect(result).toEqual({ sessionId: ompSessionId, historyToken: hub.get(id)!.currentSnapshot().summary.historyToken });
 		expect(hub.get(id)!.summary().historyRecovery).toBeUndefined();
 	});
 

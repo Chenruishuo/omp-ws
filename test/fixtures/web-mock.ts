@@ -575,9 +575,10 @@ const server = Bun.serve<SocketData, never>({
 						ws.data.reload?.delete(frame.sessionId);
 						fixture.messages = reload;
 						delete fixture.summary.historyRecovery;
+						fixture.summary.historyToken = crypto.randomUUID();
 						sendFrame(ws, { t: "event", sessionId: frame.sessionId, event: { kind: "summary", summary: fixture.summary } });
 						sendFrame(ws, { t: "event", sessionId: frame.sessionId, event: { kind: "history" } });
-						return ok();
+						return ok({ sessionId: fixture.summary.ompSessionId, historyToken: fixture.summary.historyToken });
 					}
 					case "restart": {
 						if (fixture) {

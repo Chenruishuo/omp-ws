@@ -18,7 +18,7 @@
 // Env knobs: FAKE_HISTORY_COUNT (seed N user/assistant pairs), FAKE_DELAY_MS
 // (per-delta delay, default 2), FAKE_MAX_FRAME, FAKE_PAGE_FAIL=busy (fail
 // get_messages_page with session_busy), FAKE_ECHO_COMMANDS=1 (emit a
-// fake_received frame for prompt/steer/follow_up/abort commands).
+// fake_received frame for navigate_tree/prompt/steer/follow_up/abort commands).
 
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -86,6 +86,7 @@ let btwSeq = 0;
 let activeBtw: { id: string; cancel: () => void } | null = null;
 
 let messages: Json[] = process.env.FAKE_HISTORY_JSON ? JSON.parse(process.env.FAKE_HISTORY_JSON) : [];
+const shake = process.env.FAKE_SHAKE ? JSON.parse(process.env.FAKE_SHAKE) as { at: number; ops: [Json] } : undefined;
 const entries = new Map<string, Entry>();
 let leafId: string | null = null;
 const treeFile = store ? savedFile(store, process.cwd(), sessionId) : process.env.FAKE_PERSIST_TREE ? join(process.cwd(), `${sessionId}.fake-tree.json`) : undefined;
@@ -125,7 +126,8 @@ function branchMessages(): Json[] {
 		}
 		if (entry.type === "message") {
 			const message = entry.message as Json;
-			if (!(message.role === "assistant" && message.stopReason === "error" && Array.isArray(message.content) && !message.content.length)) result.push(message);
+			const interrupted = message.stopReason === "error" || message.stopReason === "aborted";
+			if (!(message.role === "assistant" && interrupted && Array.isArray(message.content) && !message.content.length)) result.push(message);
 		}
 		if (entry.type === "custom_message") {
 			const { type: _, id: _id, parentId: _parentId, ...custom } = entry;
@@ -157,6 +159,20 @@ if (treeFile && existsSync(treeFile)) {
 	if (process.env.FAKE_FIRST_KEPT) {
 		appendEntry({ type: "compaction", firstKeptEntryId: process.env.FAKE_FIRST_KEPT, summary: "Earlier conversation" });
 		messages = branchMessages();
+	}
+	if (shake) {
+		// A background shake records the delta without replacing the rows already on screen.
+		const parent = leafId;
+		appendEntry({ type: "custom", customType: "shake-delta-v1", data: shake });
+		if (process.env.FAKE_TREE_CONTEXT === "sibling_delta") leafId = parent;
+		for (const message of [
+			{ role: "assistant", stopReason: "aborted", content: [], timestamp: shake.at + 1 },
+			{ role: "user", content: "edit me", timestamp: shake.at + 2 },
+			{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "old reply" }], timestamp: shake.at + 3 },
+		]) {
+			saveMessage(message);
+			messages.push(message);
+		}
 	}
 	if (process.env.FAKE_TREE_CONTEXT === "old_notice") {
 		const active = leafId;
@@ -438,6 +454,7 @@ function handleCommand(cmd: Json): void {
 			return;
 		}
 		case "navigate_tree": {
+			if (ECHO_COMMANDS) out({ type: "fake_received", command: cmd });
 			if (cmd.summarize !== false) { respondError(cmd, "Edit must select No summary"); return; }
 			const target = entries.get(String(cmd.entryId));
 			if (!target) { respondError(cmd, "Entry not found", "entry_not_found"); return; }
@@ -452,7 +469,22 @@ function handleCommand(cmd: Json): void {
 				const old = messages;
 				leafId = target.parentId;
 				messages = branchMessages();
+				if (shake) {
+					// Report the same projection even for a sibling delta: the server must prove its provenance.
+					const { toolCallId, replacement } = shake.ops[0];
+					const i = messages.findIndex(m => m.role === "toolResult" && m.toolCallId === toolCallId);
+					messages[i] = { ...messages[i], content: [{ type: "text", text: replacement }], prunedAt: shake.at };
+				}
 				switch (process.env.FAKE_TREE_CONTEXT) {
+					case "tampered_user":
+					case "tampered_assistant":
+					case "tampered_toolResult": {
+						const role = process.env.FAKE_TREE_CONTEXT.slice("tampered_".length);
+						const i = messages.findIndex(m => m.role === role && (role !== "assistant" || m.stopReason === "stop"));
+						const text = role === "toolResult" ? "[shaken forged]" : "changed text";
+						messages[i] = { ...messages[i], content: typeof messages[i]!.content === "string" ? text : [{ type: "text", text }] };
+						break;
+					}
 					case "abandoned_summary": messages = old.slice(0, 1); break;
 					case "unchanged": messages = old; break;
 					case "retained_suffix": messages.push(...old.slice(messages.length + 1)); break;

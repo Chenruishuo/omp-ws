@@ -40,11 +40,20 @@ type Modal =
 	| { kind: "new-session"; resumeOnly?: boolean }
 	| { kind: "move-session"; summary: SessionSummary };
 
+export interface ReloadedHistory {
+	sessionId: string;
+	historyToken: string;
+}
+
 interface ComposerDraft {
 	text: string;
 	images: ImageContent[];
 	files: UploadedFileInfo[];
 	focusRequested: boolean;
+	/** An unsent edit may only be submitted as a prompt on the path the user reviewed. */
+	recoveredEdit?: ReloadedHistory;
+	/** A missing admission ACK is not a rejection. Keep a copy outside the sendable draft. */
+	uncertainEdit?: { text: string; images: ImageContent[] };
 	/** Attachments still being read or uploaded; they land in this draft, so sending waits for them. */
 	pendingImages: number;
 	pendingUploads: number;
@@ -346,7 +355,7 @@ export class App {
 		// Native session_before_tree and session_start hooks can legitimately wait for a human indefinitely.
 		const timer = cmd.type === "resend_message" || cmd.type === "restart" || cmd.type === "move" || cmd.type === "suspend" || cmd.type === "wake" ? undefined : window.setTimeout(() => {
 			delete this.pending[reqId];
-			reject(new Error(`command ${cmd.type} timed out`));
+			reject(new CmdError(`command ${cmd.type} timed out`, "timeout"));
 		}, 600_000);
 		this.pending[reqId] = { resolve, reject, timer, type: cmd.type };
 		return promise;
@@ -367,12 +376,16 @@ export class App {
 		return !!history && workspaceId === history.workspaceId && nativeId === history.sessionId && token === history.token;
 	}
 
-	async reloadHistory(sessionId: string): Promise<void> {
+	async reloadHistory(sessionId: string): Promise<ReloadedHistory> {
 		const previous = this.historyNotice;
-		await this.cmd({ type: "reload_history" }, sessionId);
+		const result = await this.cmd({ type: "reload_history" }, sessionId);
 		// A subscribed client already requested a fresh snapshot on the history notice, which
 		// precedes the command result. If this tab had no active subscription, request one explicitly.
 		if (this.currentId === sessionId && (!this.historyNotice || this.historyNotice === previous)) this.subscribeTranscript(sessionId);
+		if (!isRecord(result) || typeof result.sessionId !== "string" || !result.sessionId || typeof result.historyToken !== "string" || !result.historyToken) {
+			throw new Error("The server did not confirm which history was reloaded.");
+		}
+		return { sessionId: result.sessionId, historyToken: result.historyToken };
 	}
 
 	async restartSession(sessionId: string, guard?: { expectedSessionId?: string; expectedHistoryToken?: string }): Promise<void> {
@@ -463,7 +476,7 @@ export class App {
 					clearTimeout(pending.timer);
 					delete this.pending[frame.reqId];
 					if (frame.ok) pending.resolve(frame.data);
-					else if (pending.type === "resend_message" && frame.code === "rewind_unknown") pending.reject(new EditOutcomeUnknown(frame.error));
+					else if (pending.type === "resend_message" && frame.code === "rewind_unknown") pending.reject(new EditOutcomeUnknown("the server could not confirm the outcome"));
 					else pending.reject(new CmdError(frame.error, frame.code));
 				}
 				break;

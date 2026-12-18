@@ -716,6 +716,68 @@ describe("WorkspaceSession", () => {
 			[{ type: "text", text: "second answer" }], [{ type: "text", text: "SAY revised" }], [{ type: "text", text: "revised" }]]);
 	});
 
+	test.each([
+		"intact", "tampered_toolResult", "tampered_user", "tampered_assistant", "wrong_digest", "missing_kept_root", "missing_reply", "sibling_delta",
+	])("rewinding a long compacted branch requires a proven shake and intact retained turns (%s)", async variant => {
+		const output = "build output\n".repeat(100);
+		const toolCallId = "build";
+		const tool = { role: "toolResult", toolCallId, toolName: "bash", isError: false, timestamp: 5, content: [{ type: "text", text: output }] };
+		const seed = [
+			{ role: "user", content: "summarized", timestamp: 1 },
+			{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "earlier" }], timestamp: 2 },
+			{ role: "user", content: "build it", timestamp: 3 },
+			{ role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: toolCallId, name: "bash", arguments: { command: "make" } }], timestamp: 4 },
+			tool,
+			{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "build complete" }], timestamp: 6 },
+		];
+		const replacement = "[shaken build output]";
+		const digest = Bun.hash.wyhash(variant === "wrong_digest" ? "other output" : output, 0n).toString(16);
+		const shake = { at: 2000, ops: [{ kind: "toolResult", entryId: "e5", toolCallId, digest, replacement, replacementTokens: 10, level: "elide" }] };
+		const h = makeHarness({ env: {
+			FAKE_HISTORY_JSON: JSON.stringify(seed), FAKE_HISTORY_COUNT: "260", FAKE_FIRST_KEPT: "e3", FAKE_SHAKE: JSON.stringify(shake),
+			FAKE_TREE_CONTEXT: variant, FAKE_ECHO_COMMANDS: "1", FAKE_PERSIST_TREE: "1",
+		} });
+		const before = await h.session.snapshot();
+		const history = async () => {
+			const end = h.session.currentSnapshot().messages.at(-1)!.index + 1;
+			const page = await h.session.command({ type: "older_messages", before: end, limit: end }) as { messages: DisplayMessage[] };
+			return page.messages.map(r => r.message);
+		};
+		const shown = await history();
+		expect(shown.slice(0, 5)).toEqual([{ role: "compactionSummary", summary: "Earlier conversation" }, ...seed.slice(2)]);
+		expect(shown.at(-3)?.stopReason).toBe("aborted");
+		const treePath = before.state!.sessionFile!;
+		const original = await Bun.file(treePath).json();
+		const edit = await openEdit(h, before.messages.at(-2)!);
+		expect(edit).toEqual({ entryId: original.entries.at(-2).id, text: "edit me", images: [] });
+		const text = "SAY revised request";
+		const send = { type: "resend_message" as const, ...editGuard(before.summary), entryId: edit.entryId, text };
+		const result = await h.session.command(send);
+		const sent = variant === "intact";
+		expect(result).toMatchObject({ status: sent ? "sent" : "not_sent" });
+		if (sent) {
+			await h.waitForEvent(e => e.kind === "omp" && e.frame.type === "session_settled");
+			await expect(h.session.command(send)).rejects.toMatchObject({ code: "stale_rewind" });
+		}
+		const received = h.events.flatMap(e => e.kind === "omp" && e.frame.type === "fake_received" ? [e.frame.command] : []);
+		const navigation = expect.objectContaining({ type: "navigate_tree", entryId: edit.entryId, summarize: false });
+		expect(received).toEqual(sent ? [navigation, expect.objectContaining({ type: "prompt", message: text })] : [navigation]);
+		if (!sent) return;
+		const restored = await history();
+		expect(restored.slice(0, -2)).toEqual([
+			...shown.slice(0, 3), { ...tool, content: [{ type: "text", text: replacement }], prunedAt: shake.at }, ...shown.slice(4, -3),
+		]);
+		expect(restored.slice(-2)).toMatchObject([
+			{ role: "user", content: [{ type: "text", text }] }, { role: "assistant", content: [{ type: "text", text: "revised request" }] },
+		]);
+		const branched = await Bun.file(treePath).json();
+		expect(branched.entries.slice(0, original.entries.length)).toEqual(original.entries);
+		expect(branched.entries.slice(original.entries.length)).toMatchObject([
+			{ parentId: original.entries.at(-2).parentId, message: restored.at(-2) },
+			{ parentId: branched.entries.at(-2).id, id: branched.leafId, message: restored.at(-1) },
+		]);
+	});
+
 	test("a hook cannot re-inject a reply that only the screen still shows after a compaction", async () => {
 		const failed = { role: "assistant", stopReason: "error", content: [], timestamp: 4 };
 		const seed = [{ role: "user", content: "first request", timestamp: 1 }, { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "first answer" }], timestamp: 2 },
@@ -753,6 +815,15 @@ describe("WorkspaceSession", () => {
 			expect(recovered.summary.error).toBeUndefined();
 			expect(h.events.some(e => e.kind === "history")).toBe(true);
 		}
+	});
+
+	test("a prompt recorded just before process exit has an unknown admission outcome, not permission to retry", async () => {
+		const h = makeHarness({ env: { FAKE_PERSIST_TREE: "1" } });
+		const { summary } = await h.session.snapshot();
+		await expect(h.session.command({ type: "prompt", expectedSessionId: summary.ompSessionId, expectedHistoryToken: summary.historyToken,
+			text: "LOSE_ADMISSION" })).rejects.toMatchObject({ code: "prompt_unknown" });
+		await h.session.command({ type: "reload_history" });
+		expect(h.session.currentSnapshot().messages.map(row => row.message.content)).toEqual(["LOSE_ADMISSION"]);
 	});
 
 	test.each(["navigate_tree", "prompt"])("ambiguous %s acknowledgement never enables a duplicate retry", async phase => {

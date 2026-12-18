@@ -101,7 +101,13 @@ export function Composer({ snapshot, loading = false }: { snapshot: SessionSnaps
 	const state = useApp();
 	const draft = state.draftFor(snapshot.summary.id);
 	const history = state.historyOf(snapshot);
-	const { text, images, files } = draft;
+	const { text, images, files, recoveredEdit } = draft;
+	const editBlock = !recoveredEdit ? ""
+		: !history || history.sessionId !== recoveredEdit.sessionId || history.token !== recoveredEdit.historyToken
+			? "The reviewed conversation is not displayed. Keep a copy of the edit and clear the input to start a new draft."
+			: snapshot.summary.status !== "idle" || snapshot.summary.queued || snapshot.pendingUi.length
+				? "Wait for the conversation to be idle before sending this edit."
+				: /^\s*\//.test(text) ? "A leading slash could run a command. Rephrase the edit before sending." : "";
 	const [, redraw] = useState(0);
 	const [queueMode, setQueueMode] = useState(false);
 	const [slashIndex, setSlashIndex] = useState(0);
@@ -134,6 +140,7 @@ export function Composer({ snapshot, loading = false }: { snapshot: SessionSnaps
 	// Keystrokes only re-render this composer; delayed reads/uploads still belong to the originating draft.
 	const editDraft = (changes: { text?: string; images?: ImageContent[]; files?: UploadedFileInfo[] }) => {
 		Object.assign(draft, changes);
+		if (draft.recoveredEdit && !draft.text && !draft.images.length && !draft.files.length) delete draft.recoveredEdit;
 		if (taRef.current) redraw(n => n + 1);
 		else app.touch();
 	};
@@ -153,7 +160,7 @@ export function Composer({ snapshot, loading = false }: { snapshot: SessionSnaps
 		el.style.height = `${Math.min(el.scrollHeight, window.innerHeight * 0.4)}px`;
 	}, [text]);
 
-	const slashActive = text.startsWith("/") && !text.includes("\n");
+	const slashActive = !recoveredEdit && text.startsWith("/") && !text.includes("\n");
 	const slashWord = slashActive ? (text.split(/\s/, 1)[0] ?? "").slice(1).toLowerCase() : "";
 	const completions: SlashCommandInfo[] = [];
 	if (!state.modal && !browsingHistory && slashActive && !/\s/.test(text)) {
@@ -276,7 +283,7 @@ export function Composer({ snapshot, loading = false }: { snapshot: SessionSnaps
 	};
 
 	const send = (modeOverride?: "steer" | "followUp") => {
-		if (loading || snapshot.summary.id !== app.currentId || text !== draft.text || images !== draft.images || files !== draft.files) return;
+		if (loading || editBlock || snapshot.summary.id !== app.currentId || text !== draft.text || images !== draft.images || files !== draft.files || recoveredEdit !== draft.recoveredEdit) return;
 		const body = text.trim();
 		if (!body && images.length === 0 && files.length === 0) return;
 		if (draft.pendingUploads > 0) {
@@ -421,11 +428,18 @@ export function Composer({ snapshot, loading = false }: { snapshot: SessionSnaps
 		setMentionDismissedAt(null);
 		const mode = running ? (modeOverride ?? (queueMode ? "followUp" : "steer")) : undefined;
 		const attachmentBlock = files.length > 0 ? formatAttachedFiles(files) : "";
-		const finalText = body && attachmentBlock ? `${body}\n\n${attachmentBlock}` : (body || attachmentBlock);
+		const prompt = recoveredEdit ? text : body;
+		const finalText = prompt && attachmentBlock ? `${prompt}\n\n${attachmentBlock}` : (prompt || attachmentBlock);
 		editDraft({ text: "", images: [], files: [] });
 		app.cmd({ type: "prompt", expectedSessionId, expectedHistoryToken, text: finalText, ...(images.length ? { images } : {}), ...(mode ? { mode } : {}) }, history.workspaceId).then(
 			() => { if (body) setGlobalHistory(recordPromptHistory(body)); },
 			err => {
+				if (recoveredEdit && err instanceof CmdError && (err.code === "connection_lost" || err.code === "timeout" || err.code === "prompt_unknown")) {
+					draft.uncertainEdit = { text: finalText, images };
+					app.touch();
+					return;
+				}
+				if (recoveredEdit) draft.recoveredEdit = recoveredEdit;
 				app.toast("error", err instanceof Error ? err.message : String(err));
 				editDraft({
 					text: [text, draft.text].filter(Boolean).join("\n"),
@@ -512,7 +526,7 @@ export function Composer({ snapshot, loading = false }: { snapshot: SessionSnaps
 				return;
 			}
 		}
-		if (!loading && (event.key === "ArrowUp" || event.key === "ArrowDown") && !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey) {
+		if (!loading && !recoveredEdit && (event.key === "ArrowUp" || event.key === "ArrowDown") && !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey) {
 			const el = taRef.current;
 			const dir = event.key === "ArrowUp" ? "up" : "down";
 			if (el && canStepHistory(dir, text, el.selectionStart, el.selectionEnd, navRef.current)) {
@@ -600,6 +614,13 @@ export function Composer({ snapshot, loading = false }: { snapshot: SessionSnaps
 
 	return (
 		<div class="composer">
+			{draft.uncertainEdit && <div class="history-recovery">
+				<span role="alert">Delivery is unknown. Check the conversation; do not resend. Copy this message before dismissing.</span>
+				<textarea class="ui-editor" aria-label="Unconfirmed message" readOnly value={draft.uncertainEdit.text} />
+				{draft.uncertainEdit.images.map((img, i) => <img key={i} class="user-thumb" alt={`Attachment ${i + 1}`} src={`data:${img.mimeType};base64,${img.data}`} />)}
+				<button class="btn-ghost" type="button" onClick={() => { delete draft.uncertainEdit; app.touch(); }}>Dismiss</button>
+			</div>}
+			{recoveredEdit && <div class="edit-hint" role="status">{editBlock || "Review the edit and the active path. Send adds a new message here without rewinding again."}</div>}
 			{queue && (queue.steering.length > 0 || queue.followUp.length > 0) && (
 				<div class="queue-chips">
 					{queue.steering.map((entry, i) => (
@@ -759,7 +780,7 @@ export function Composer({ snapshot, loading = false }: { snapshot: SessionSnaps
 							wake
 						</button>
 					) : (
-						<button class="btn-primary btn-send" title={loading ? "Loading the session…" : "Send (Enter)"} disabled={loading || draft.pendingUploads > 0 || draft.pendingImages > 0} onClick={() => send()}>
+						<button class="btn-primary btn-send" title={loading ? "Loading the session…" : editBlock || "Send (Enter)"} disabled={loading || !!editBlock || draft.pendingUploads > 0 || draft.pendingImages > 0} onClick={() => send()}>
 							send ↵
 						</button>
 					)}

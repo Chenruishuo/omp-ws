@@ -317,7 +317,7 @@ export type ClientCommand =
 	| { type: "edit_message"; sourceSessionId: string; sourceHistoryToken: string; index: number; editKey: string }
 	/** Navigate the same file's tree before the open entry, then submit once with its original images. */
 	| { type: "resend_message"; sourceSessionId: string; sourceHistoryToken: string; entryId: string; text: string }
-	/** Re-read the current native identity and transcript; does not perform a session transition. */
+	/** Read the active transcript without navigating. Returns { sessionId, historyToken } for the installed snapshot. */
 	| { type: "reload_history" }
 	/** Gracefully stop the session's omp process (if running) and respawn it in place. */
 	| { type: "restart"; expectedSessionId?: string; expectedHistoryToken?: string }

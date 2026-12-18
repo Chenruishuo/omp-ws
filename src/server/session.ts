@@ -1577,10 +1577,10 @@ export class WorkspaceSession implements SessionHandle {
 				if (err instanceof RpcError && err.command === "navigate_tree" &&
 					(err.code === "session_busy" || err.code === "entry_not_found" || err.code === "ask_reanswer_unsupported")) throw err;
 				if (this.historyToken === cmd.sourceHistoryToken) this.invalidateHistory();
-				throw new WorkspaceError(`Could not confirm the tree navigation: ${errorMessage(err)}. Reload this conversation; no edited prompt was sent.`, "rewind_unknown");
+				throw new WorkspaceError(`Could not confirm tree navigation: ${errorMessage(err)}. Inspect the active path before continuing.`, "rewind_unknown");
 			}
 			if (!isRecord(data) || typeof data.cancelled !== "boolean") {
-				throw new WorkspaceError("Unreadable tree navigation result. Reload this conversation; no edited prompt was sent.", "rewind_unknown");
+				throw new WorkspaceError("Unreadable tree navigation result. Inspect the active path before continuing.", "rewind_unknown");
 			}
 			if (data.cancelled) return { status: "cancelled" };
 			try {
@@ -1616,12 +1616,15 @@ export class WorkspaceSession implements SessionHandle {
 				this.rpcPromptCommand(cmd.text, true);
 				void this.refreshSubagents();
 			} catch (err) {
-				const historyError = `Tree navigation completed, but the edit was not sent: ${errorMessage(err)}`;
+				const reason = err instanceof WorkspaceError && err.code === "stale_rewind"
+					? "The restored branch or its messages could not be verified."
+					: errorMessage(err);
+				const historyError = `Tree navigation completed, but the edit was not sent: ${reason}`;
 				this.lastError = historyError;
 				this.invalidateHistory();
 				this.emitEvent({ kind: "notice", level: "warning", message: historyError });
 				this.hooks.notifyChanged();
-				return { status: "not_sent", reason: historyError };
+				return { status: "not_sent", reason };
 			}
 			try {
 				await this.dispatchPrompt(client, prompt);
@@ -1671,7 +1674,7 @@ export class WorkspaceSession implements SessionHandle {
 				this.emitEvent({ kind: "history" });
 				void this.refreshSubagents();
 				if (!recovering) void this.refreshBtwHistory();
-				return { sessionId: state.sessionId };
+				return { sessionId: state.sessionId, historyToken: this.historyToken };
 			}
 			case "prompt": {
 				if (this.extensionCommandId) throw new WorkspaceError("A native extension command is in progress", "session_busy");
@@ -1713,7 +1716,13 @@ export class WorkspaceSession implements SessionHandle {
 				}
 				if (cmd.images !== undefined && cmd.images.length > 0) payload.images = cmd.images;
 				const prompt = client.prepareRequest(payload);
-				const admission = await this.dispatchPrompt(client, prompt, command?.source === "extension");
+				let admission: unknown;
+				try {
+					admission = await this.dispatchPrompt(client, prompt, command?.source === "extension");
+				} catch (err) {
+					if (err instanceof WorkspaceError || (err instanceof RpcError && err.command === "prompt")) throw err;
+					throw new WorkspaceError(`Prompt delivery is unknown: ${errorMessage(err)}. Check the conversation before resending.`, "prompt_unknown");
+				}
 				// Subscribers correlate the native prompt_result, not a possibly rewritten transcript row.
 				return { ...(isRecord(admission) ? admission : {}), promptId: prompt.id };
 			}
