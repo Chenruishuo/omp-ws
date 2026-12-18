@@ -60,7 +60,7 @@ interface ComposerDraft {
 }
 
 export type ViewerTarget =
-	| { type: "file"; path: string; line?: number; endLine?: number }
+	| { type: "file"; path: string; fallbackPath?: string; line?: number; endLine?: number }
 	| { type: "diff"; rev: string; path?: string };
 
 export interface BoardState {
@@ -914,6 +914,22 @@ export class App {
 		this.mobilePane = "board";
 		if (this.desktopBoardHidden()) this.setBoardCollapsed(false);
 		else this.touch();
+	}
+
+	/** A late directory lookup must not take over another session, tab or newer link. */
+	resolveViewerPath(target: Extract<ViewerTarget, { type: "file" }>, directory: boolean): boolean {
+		const board = this.currentId && this.boards[this.currentId];
+		if (!board || board.tab !== "viewer" || board.viewer !== target) return false;
+		if (directory) {
+			board.filesPath = target.path;
+			board.viewer = null;
+			board.tab = "files";
+		} else if (target.fallbackPath) {
+			const { fallbackPath, ...file } = target;
+			board.viewer = { ...file, path: fallbackPath };
+		} else return false;
+		this.touch();
+		return true;
 	}
 
 	openMessageEdit(history: DisplayedHistory, row: DisplayMessage): void {

@@ -7,18 +7,14 @@ import { app } from "../lib/store.ts";
 
 /** Routes a click on a rendered link; returns true when handled internally. */
 export function openLink(href: string, cwd: string): boolean {
-	const target = parseLink(href, cwd);
+	const target = parseLink(href, cwd, app.snapshot?.summary.cwd ?? (app.currentId ? app.boards[app.currentId]?.cwd : undefined));
 	if (!target) return true; // ignore unknown schemes / bare anchors
 	if (target.kind === "external") return false; // let the browser open it (target=_blank)
 	if (target.kind === "diff") {
 		app.openViewer({ type: "diff", rev: target.rev, ...(target.path !== undefined ? { path: target.path } : {}) });
 	} else {
-		app.openViewer({
-			type: "file",
-			path: target.path,
-			...(target.line !== undefined ? { line: target.line } : {}),
-			...(target.endLine !== undefined ? { endLine: target.endLine } : {}),
-		});
+		const { kind, ...file } = target;
+		app.openViewer({ type: kind, ...file });
 	}
 	return true;
 }

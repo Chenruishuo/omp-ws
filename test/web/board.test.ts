@@ -53,6 +53,38 @@ test("the first file link after moving a session opens in the new directory even
 		expect(app.board("moving", "/new")).toMatchObject({ tab: "viewer", viewer: target, filesPath: null });
 	}));
 
+test("directory results enter Files, and late results cannot replace another link, tab or session", () =>
+	withBrowser((_, App) => {
+		const app = new App();
+		app.currentId = "one";
+		const folder = { type: "file" as const, path: "/docs/docs/笔记", fallbackPath: "/docs/笔记" };
+		app.openViewer(folder);
+		app.currentId = "two";
+		expect(app.resolveViewerPath(folder, true)).toBe(false);
+		app.currentId = "one";
+		app.setBoardTab("git");
+		expect(app.resolveViewerPath(folder, true)).toBe(false);
+		expect(app.board("one").tab).toBe("git");
+		const again = { ...folder };
+		app.openViewer(again);
+		expect(app.resolveViewerPath(folder, false)).toBe(false);
+		app.resolveViewerPath(again, true);
+		expect(app.board("one")).toMatchObject({ tab: "files", filesPath: folder.path });
+	}));
+
+test("a missing project-prefixed path retries once without losing the line range", () =>
+	withBrowser((_, App) => {
+		const app = new App();
+		app.currentId = "one";
+		const target = { type: "file" as const, path: "/docs/docs/笔记.md", fallbackPath: "/docs/笔记.md", line: 4, endLine: 6 };
+		app.openViewer(target);
+		app.resolveViewerPath(target, false);
+		const retry = app.board("one").viewer;
+		expect(retry).toEqual({ type: "file", path: target.fallbackPath, line: 4, endLine: 6 });
+		if (retry?.type !== "file") throw Error("missing retry");
+		expect(app.resolveViewerPath(retry, false)).toBe(false);
+	}));
+
 test("phone links preserve the saved desktop collapse; desktop links reopen Viewer at the saved width", () =>
 	withBrowser((browser, App) => {
 		const original = new App();

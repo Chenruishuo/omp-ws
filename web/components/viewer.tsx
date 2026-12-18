@@ -2,13 +2,13 @@
 // images, HTML render, PDFs and office documents (via pdf.js), unified diffs — all with "Insert into chat".
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { FileContent, GitDiff } from "../../src/shared/protocol.ts";
-import { api, previewUrl, rawUrl } from "../lib/api.ts";
+import { api, ApiError, previewUrl, rawUrl } from "../lib/api.ts";
 import { cacheGeneration, fileContents, gitDiffs, VIEWER_CACHE_MAX_CHARS } from "../lib/listing-cache.ts";
 import { isHtmlPath, isImagePath, isMarkdownPath, languageForPath } from "../lib/lang.ts";
 import { highlightCode } from "../lib/markdown.ts";
 import { parseUnifiedDiff } from "../lib/diff.ts";
 import type { DiffFile } from "../lib/diff.ts";
-import type { ViewerTarget } from "../lib/store.ts";
+import { app, type ViewerTarget } from "../lib/store.ts";
 import { fencedBlock, InsertButton } from "./insert.tsx";
 import { Md } from "./markdown.tsx";
 import { PdfView } from "./pdf-view.tsx";
@@ -99,15 +99,21 @@ function FileView({ target, cwd }: { target: FileTarget; cwd: string }) {
 	const { path } = target;
 	const [content, setContent] = useState<FileContent | null>(() => fileContents.get(path) ?? null);
 	const [error, setError] = useState("");
-	const [mdMode, setMdMode] = useState<"rendered" | "source">("rendered");
+	const [mdMode, setMdMode] = useState<"rendered" | "source">(target.line === undefined ? "rendered" : "source");
 	const [htmlMode, setHtmlMode] = useState<"source" | "render">("source");
 
 	// The text's identity, not the fetch's: TextView remounts (dropping selection and scroll) only when the shown text changes.
 	const textVersion = useMemo(() => ++nextVersion, [content?.text]);
 
-	// FileView is keyed by path, so this runs once per opened file; the cache already seeded `content`.
+	useEffect(() => {
+		if (target.line !== undefined) setMdMode("source");
+	}, [target]);
+
+	// Open the requested file first. Only a 404 needs classification: fs/read also
+	// returns 404 for directories, including those linked without a trailing slash.
 	useEffect(() => {
 		let cancelled = false;
+		setError("");
 		const since = cacheGeneration();
 		api.fsRead(path).then(
 			data => {
@@ -116,16 +122,29 @@ function FileView({ target, cwd }: { target: FileTarget; cwd: string }) {
 				else fileContents.delete(path);
 				setContent(data);
 			},
-			err => {
+			async err => {
 				if (cancelled) return;
 				fileContents.delete(path);
+				if (err instanceof ApiError && err.status === 404) {
+					let directory = false;
+					try {
+						directory = (await api.fsDirs(path, 1)).isDir;
+					} catch (lookup) {
+						// The parent may itself be the duplicated, non-existent component.
+						if (!(lookup instanceof ApiError && lookup.status === 404 && /\bENOENT\b/.test(lookup.message))) {
+							if (!cancelled) setError(lookup instanceof Error ? lookup.message : String(lookup));
+							return;
+						}
+					}
+					if (cancelled || app.resolveViewerPath(target, directory)) return;
+				}
 				setError(err instanceof Error ? err.message : String(err));
 			},
 		);
 		return () => {
 			cancelled = true;
 		};
-	}, [path]);
+	}, [target]);
 
 	if (error) return <div class="empty-note">⚠ {error}</div>;
 	if (!content || content.path !== path) {

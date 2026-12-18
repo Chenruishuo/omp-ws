@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { imageSrc, parseLink, resolvePath, splitLineSpec } from "../../web/lib/links.ts";
+import { markdownToUnsafeHtml } from "../../web/lib/markdown.ts";
 
 const CWD = "/home/user/project";
 
@@ -46,6 +47,36 @@ describe("parseLink", () => {
 		expect(parseLink("../other/x.ts", CWD)).toEqual({ kind: "file", path: "/home/user/other/x.ts" });
 	});
 
+	for (const mode of ["chat", "viewer"] as const) {
+		test(`${mode} turns Markdown URLs back into local Unicode filenames before interpreting the project prefix`, () => {
+			const html = markdownToUnsafeHtml("[notes](<项目/思考/信任 与协作.md#L40-L51>)", mode);
+			const href = html.match(/href="([^"]+)"/)![1]!;
+			const base = mode === "chat" ? "/data/项目" : "/data/项目/notes";
+			expect(parseLink(href, base, "/data/项目")).toEqual({ kind: "file", path: `${base}/项目/思考/信任 与协作.md`,
+				fallbackPath: "/data/项目/思考/信任 与协作.md", line: 40, endLine: 51 });
+		});
+	}
+
+	test("decode local paths once and keep literal delimiter characters, percent signs and external URLs", () => {
+		for (const lead of ["", "file://"]) {
+			expect(parseLink(`${lead}/a/%E4%B8%AD%20%23L12%3A42`, CWD)).toEqual({ kind: "file", path: "/a/中 #L12:42" });
+		}
+		expect(parseLink("bad%ZZ/%E6%96%87%2520%20a+b.md:7", CWD)).toEqual({ kind: "file", path: `${CWD}/bad%ZZ/文%20 a+b.md`, line: 7 });
+		expect(parseLink("%FF%FE.md", CWD)).toEqual({ kind: "file", path: `${CWD}/%FF%FE.md` });
+		expect(parseLink("x%00y", CWD)).toBeNull();
+		expect(parseLink("diff:HEAD:%E6%96%87%20x.md", CWD)).toEqual({ kind: "diff", path: "文 x.md", rev: "HEAD" });
+		const url = "https://example.com/%E6%96%87%20a#L3";
+		expect(parseLink(url, CWD)).toEqual({ kind: "external", href: url });
+	});
+
+	test("a redundant relative prefix has one fallback; explicit, parent, and unrelated paths do not", () => {
+		expect(parseLink("./project/Thinking/", CWD)).toEqual({ kind: "file", path: `${CWD}/project/Thinking`, fallbackPath: `${CWD}/Thinking` });
+		for (const href of [`${CWD}/project/doc`, `file://${CWD}/project/doc`, "project1/doc", "project/../doc", "project/%2e%2e/doc", "../project/doc"]) {
+			expect(parseLink(href, CWD)).not.toHaveProperty("fallbackPath");
+		}
+		expect(parseLink("project/README.md", "/tmp/other", CWD)).toEqual({ kind: "file", path: "/tmp/other/project/README.md" });
+	});
+
 	test("in-page anchors and unknown schemes are ignored", () => {
 		expect(parseLink("#section", CWD)).toBeNull();
 		expect(parseLink("vscode://file/x", CWD)).toBeNull();
@@ -83,6 +114,12 @@ describe("imageSrc", () => {
 	});
 	test("relative path resolves against cwd", () => {
 		expect(imageSrc("img/a.png", CWD)).toBe(`/api/fs/raw?path=${encodeURIComponent(`${CWD}/img/a.png`)}`);
+	});
+	test("an encoded local image name is decoded once before building the API URL", () => {
+		const name = "图 解+%20.svg";
+		const url = new URL(imageSrc(`images/${encodeURIComponent(name)}`, CWD), "http://localhost");
+		expect(url.searchParams.get("path")).toBe(`${CWD}/images/${name}`);
+		expect(url.searchParams.get("render")).toBe("1");
 	});
 	test("http and data pass through", () => {
 		expect(imageSrc("https://x/y.png", CWD)).toBe("https://x/y.png");

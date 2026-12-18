@@ -5,7 +5,7 @@
 export type LinkTarget =
 	| { kind: "external"; href: string }
 	| { kind: "diff"; rev: string; path?: string }
-	| { kind: "file"; path: string; line?: number; endLine?: number };
+	| { kind: "file"; path: string; fallbackPath?: string; line?: number; endLine?: number };
 
 /** Joins and normalizes a possibly relative POSIX path against `base`. */
 export function resolvePath(base: string, path: string): string {
@@ -38,19 +38,24 @@ export function splitLineSpec(input: string): LineSpec {
 	return { rest: input };
 }
 
+// Marked URL-encodes local href/src attributes. Decode the path exactly once, after
+// splitting link syntax: a literal %23L42 or %3A42 belongs to the filename.
+function decodePath(path: string): string {
+	if (!path.includes("%")) return path;
+	return path.replace(/(?:%[\da-f]{2})+/gi, octets => {
+		try { return decodeURIComponent(octets); }
+		catch { return octets; } // A malformed escape must not break a click.
+	});
+}
+
 function parseDiff(spec: string): LinkTarget | null {
 	if (!spec) return null;
-	if (spec.startsWith("HEAD:")) {
-		const path = spec.slice(5);
-		return { kind: "diff", rev: "HEAD", ...(path ? { path } : {}) };
-	}
-	if (spec === "HEAD") return { kind: "diff", rev: "HEAD" };
-	// `a..b[:path]` or `<sha>[:path]`
+	// HEAD, a..b or a commit, optionally followed by :path.
 	const colon = spec.indexOf(":");
 	const rev = colon < 0 ? spec : spec.slice(0, colon);
 	const path = colon < 0 ? "" : spec.slice(colon + 1);
 	if (!rev) return null;
-	return { kind: "diff", rev, ...(path ? { path } : {}) };
+	return { kind: "diff", rev, ...(path ? { path: decodePath(path) } : {}) };
 }
 
 /**
@@ -58,28 +63,29 @@ function parseDiff(spec: string): LinkTarget | null {
  * (the session cwd in chat; the Markdown file's directory in previews).
  * Returns null for links the app should ignore (in-page anchors, unknown schemes).
  */
-export function parseLink(href: string, cwd: string): LinkTarget | null {
+export function parseLink(href: string, cwd: string, project = cwd): LinkTarget | null {
 	if (!href) return null;
 	if (/^https?:\/\//i.test(href)) return { kind: "external", href };
 	if (/^(mailto|tel):/i.test(href)) return { kind: "external", href };
 	if (href.startsWith("#")) return null;
 	if (href.startsWith("diff:")) return parseDiff(href.slice(5));
-	if (/^file:\/\//i.test(href)) {
-		let rest = href.replace(/^file:\/\/[^/]*/i, "");
-		try {
-			rest = decodeURI(rest);
-		} catch {
-			/* keep raw */
-		}
-		const spec = splitLineSpec(rest);
-		if (!spec.rest.startsWith("/")) return null;
-		return { kind: "file", path: spec.rest, ...lineProps(spec) };
+	const local = href.replace(/^file:\/\/[^/]*/i, "");
+	const spec = splitLineSpec(local);
+	if (!spec.rest || /^[a-z][a-z0-9+.-]*:/i.test(spec.rest)) return null;
+	const decoded = decodePath(spec.rest);
+	if (decoded.includes("\0")) return null;
+	const path = resolvePath(cwd, decoded);
+	const target: LinkTarget = { kind: "file", path, ...lineProps(spec) };
+	// Some replies include the project basename in a relative reference. Only offer
+	// a second candidate inside this project, never retarget absolute or parent paths.
+	const root = project.replace(/\/+$/, "");
+	const prefix = root.slice(root.lastIndexOf("/") + 1) + "/";
+	const relative = decoded.replace(/^(?:\.\/)+/, "");
+	if (root && (cwd === root || cwd.startsWith(root + "/")) && relative.startsWith(prefix) && !relative.split("/").includes("..")) {
+		const candidate = resolvePath(root, relative.slice(prefix.length).replace(/^\/+/, ""));
+		if (candidate !== path) target.fallbackPath = candidate;
 	}
-	const spec = splitLineSpec(href);
-	if (/^[a-z][a-z0-9+.-]*:/i.test(spec.rest)) return null; // not a filename's trailing :line
-	const path = spec.rest.startsWith("/") ? spec.rest : resolvePath(cwd, spec.rest);
-	if (!spec.rest) return null;
-	return { kind: "file", path, ...lineProps(spec) };
+	return target;
 }
 
 function lineProps(spec: LineSpec): { line?: number; endLine?: number } {
@@ -96,8 +102,6 @@ function lineProps(spec: LineSpec): { line?: number; endLine?: number } {
 export function imageSrc(src: string, cwd: string): string {
 	if (/^(https?:|data:|blob:)/i.test(src)) return src;
 	if (src.startsWith("/api/") || src.startsWith("/canvas/")) return src;
-	let path = src;
-	if (/^file:\/\//i.test(src)) path = src.replace(/^file:\/\/[^/]*/i, "");
-	if (!path.startsWith("/")) path = resolvePath(cwd, path);
+	const path = resolvePath(cwd, decodePath(src.replace(/^file:\/\/[^/]*/i, "")));
 	return `/api/fs/raw?path=${encodeURIComponent(path)}${/\.svg$/i.test(path) ? "&render=1" : ""}`;
 }
