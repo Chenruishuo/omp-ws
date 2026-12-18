@@ -57,6 +57,9 @@ export function Board({ sessionId, cwd, canvas }: { sessionId: string; cwd: stri
 	return (
 		<div class="board">
 			<div class="board-tabs">
+				<button type="button" class="btn-ghost sidebar-toggle-btn board-toggle-btn" title="Collapse board" aria-label="Collapse board" onClick={() => app.setBoardCollapsed(true)}>
+					›
+				</button>
 				{TABS.map(tab => (
 					<button key={tab.id} class={`board-tab ${board.tab === tab.id ? "active" : ""}`} onClick={() => app.setBoardTab(tab.id)}>
 						{tab.label}

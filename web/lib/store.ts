@@ -72,6 +72,8 @@ export interface Toast {
 
 const SEEN_KEY = "ompws.seen";
 const SIDEBAR_KEY = "ompws.sidebar";
+const BOARD_KEY = "ompws.boardCollapsed";
+export const NARROW_QUERY = "(max-width: 799px)";
 const FOLDED_KEY = "ompws.foldedOpen";
 const SPLIT_KEY = "ompws.split";
 /** Sessions whose last transcript is kept as a preview for an instant return. */
@@ -157,6 +159,7 @@ export class App {
 	awaitingSnapshot = false;
 
 	sidebarCollapsed = localStorage.getItem(SIDEBAR_KEY) === "1";
+	boardCollapsed = localStorage.getItem(BOARD_KEY) === "1";
 	/** The sidebar's folded group is expanded. Closed by default: folding exists to keep those rows out of reach. */
 	foldedOpen = localStorage.getItem(FOLDED_KEY) === "1";
 	mobilePane: "chat" | "board" = "chat";
@@ -868,6 +871,12 @@ export class App {
 		return board;
 	}
 
+	setBoardCollapsed(collapsed: boolean): void {
+		this.boardCollapsed = collapsed;
+		localStorage.setItem(BOARD_KEY, collapsed ? "1" : "0");
+		this.touch();
+	}
+
 	setBoardTab(tab: BoardTab): void {
 		if (!this.currentId) return;
 		const board = this.board(this.currentId);
@@ -882,6 +891,7 @@ export class App {
 		board.viewer = target;
 		board.tab = "viewer";
 		this.mobilePane = "board";
+		if (this.boardCollapsed && !window.matchMedia(NARROW_QUERY).matches) this.setBoardCollapsed(false);
 		this.touch();
 	}
 

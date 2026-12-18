@@ -92,7 +92,8 @@ function Toasts() {
 
 export function App() {
 	const state = useApp();
-	const narrow = useNarrow(800);
+	const narrow = useNarrow();
+	const boardHidden = !narrow && state.boardCollapsed;
 	const mainRef = useRef<HTMLDivElement>(null);
 
 	if (state.conn === "login") return <Login />;
@@ -145,9 +146,14 @@ export function App() {
 					</section>
 				)}
 				{/* The board needs only the session's cwd: render it at once on a switch, keyed so no pane shows another session's state. */}
-				{!narrow && current && <Splitter containerRef={mainRef} />}
+				{!narrow && current && !boardHidden && <Splitter containerRef={mainRef} />}
+				{current && boardHidden && (
+					<button type="button" class="sidebar-expand-rail board-expand-rail" title="Show board" aria-label="Show board" onClick={() => app.setBoardCollapsed(false)}>
+						‹
+					</button>
+				)}
 				{current && (!narrow || state.mobilePane === "board") && (
-					<section class="board-pane" style={!narrow && state.splitPx > 0 ? { width: `${state.splitPx}px`, flex: "none" } : undefined}>
+					<section class="board-pane" hidden={boardHidden} style={!narrow && state.splitPx > 0 ? { width: `${state.splitPx}px`, flex: "none" } : undefined}>
 						{/* No canvas until the snapshot: its document is always the current one, so a preview's title/version would mislabel it. */}
 						<Board key={current.id} sessionId={current.id} cwd={current.cwd} canvas={snapshot ? snapshot.canvas : undefined} />
 					</section>

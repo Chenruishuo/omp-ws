@@ -1,5 +1,5 @@
 import { useEffect, useState } from "preact/hooks";
-import { app } from "./store.ts";
+import { app, NARROW_QUERY } from "./store.ts";
 import type { App } from "./store.ts";
 
 /** Subscribes the component to store changes (rAF-coalesced). */
@@ -19,14 +19,13 @@ export function useClock(ms: number): number {
 	return now;
 }
 
-/** True when the viewport is narrower than `px`. */
-export function useNarrow(px = 800): boolean {
-	const [narrow, setNarrow] = useState(() => window.matchMedia(`(max-width: ${px - 1}px)`).matches);
+export function useNarrow(): boolean {
+	const [narrow, setNarrow] = useState(() => window.matchMedia(NARROW_QUERY).matches);
 	useEffect(() => {
-		const mq = window.matchMedia(`(max-width: ${px - 1}px)`);
+		const mq = window.matchMedia(NARROW_QUERY);
 		const onChange = () => setNarrow(mq.matches);
 		mq.addEventListener("change", onChange);
 		return () => mq.removeEventListener("change", onChange);
-	}, [px]);
+	}, []);
 	return narrow;
 }
