@@ -100,7 +100,20 @@ function PdfDocument({ url, downloadHref, note }: PdfViewProps) {
 					imageResourcesPath: `${ASSETS}images/`, annotationEditorMode: pdfjs.AnnotationEditorType.DISABLE };
 				const active = viewer = new lib.PDFViewer(options);
 				linkService.setViewer(active);
-				eventBus.on("pagesinit", () => { active.currentScaleValue = "page-width"; setReady(true); }, { signal });
+				eventBus.on("pagesinit", () => {
+					// pdf.js subtracts scrollbar padding from clientWidth, even for display:none.
+					// A document may also finish loading while collapsed. Fit on first reveal.
+					const resize = () => {
+						if (!container.clientWidth) return;
+						if (!active.currentScaleValue || active.currentScaleValue === "page-width") active.currentScaleValue = "page-width";
+						active.update();
+					};
+					const observer = new ResizeObserver(resize);
+					signal.addEventListener("abort", () => observer.disconnect(), { once: true });
+					observer.observe(container);
+					resize();
+					setReady(true);
+				}, { signal });
 				eventBus.on("pagechanging", (e: { pageNumber: number }) => setPage(e.pageNumber), { signal });
 				eventBus.on("scalechanging", (e: { scale: number; presetValue?: string }) => {
 					setScale(e.scale);
@@ -135,18 +148,6 @@ function PdfDocument({ url, downloadHref, note }: PdfViewProps) {
 		})();
 		return dispose;
 	}, [url]);
-
-	// "Fit width" follows the panel as it is resized.
-	useEffect(() => {
-		const container = containerRef.current;
-		if (!container) return;
-		const observer = new ResizeObserver(() => {
-			const viewer = viewerRef.current;
-			if (viewer?.currentScaleValue === "page-width" && viewer.pagesCount) viewer.currentScaleValue = "page-width";
-		});
-		observer.observe(container);
-		return () => observer.disconnect();
-	}, []);
 
 	const goTo = () => {
 		const n = Number(pageInput);

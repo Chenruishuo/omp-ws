@@ -53,9 +53,12 @@ function Splitter({ containerRef }: { containerRef: { current: HTMLElement | nul
 		};
 		window.addEventListener("pointermove", onMove);
 		window.addEventListener("pointerup", onUp);
+		window.addEventListener("pointercancel", onUp);
 		return () => {
+			onUp();
 			window.removeEventListener("pointermove", onMove);
 			window.removeEventListener("pointerup", onUp);
+			window.removeEventListener("pointercancel", onUp);
 		};
 	}, []);
 	return (
@@ -107,6 +110,8 @@ export function App() {
 
 	const snapshot = state.snapshot;
 	const current = snapshot?.summary ?? state.sessions.find(s => s.id === state.currentId);
+	const canvasUnread = current && state.boards[current.id]?.canvasBadge;
+	const showBoardLabel = canvasUnread ? "Show board (Canvas updated)" : "Show board";
 
 	return (
 		<div class={`app ${narrow ? "narrow" : ""}`}>
@@ -148,14 +153,15 @@ export function App() {
 				{/* The board needs only the session's cwd: render it at once on a switch, keyed so no pane shows another session's state. */}
 				{!narrow && current && !boardHidden && <Splitter containerRef={mainRef} />}
 				{current && boardHidden && (
-					<button type="button" class="sidebar-expand-rail board-expand-rail" title="Show board" aria-label="Show board" onClick={() => app.setBoardCollapsed(false)}>
+					<button type="button" class="sidebar-expand-rail board-expand-rail" title={showBoardLabel} aria-label={showBoardLabel} onClick={() => app.setBoardCollapsed(false)}>
 						‹
+						{canvasUnread && <span class="tab-badge" aria-hidden="true" />}
 					</button>
 				)}
 				{current && (!narrow || state.mobilePane === "board") && (
 					<section class="board-pane" hidden={boardHidden} style={!narrow && state.splitPx > 0 ? { width: `${state.splitPx}px`, flex: "none" } : undefined}>
 						{/* No canvas until the snapshot: its document is always the current one, so a preview's title/version would mislabel it. */}
-						<Board key={current.id} sessionId={current.id} cwd={current.cwd} canvas={snapshot ? snapshot.canvas : undefined} />
+						<Board key={current.id} sessionId={current.id} cwd={current.cwd} canvas={snapshot ? snapshot.canvas : undefined} hidden={boardHidden} />
 					</section>
 				)}
 			</div>

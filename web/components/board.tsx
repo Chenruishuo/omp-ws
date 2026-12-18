@@ -1,4 +1,5 @@
 // Right board: Canvas | Files | Git | Viewer tabs.
+import { useEffect, useRef } from "preact/hooks";
 import type { CanvasInfo } from "../../src/shared/protocol.ts";
 import { useApp } from "../lib/hooks.ts";
 import type { BoardTab } from "../lib/store.ts";
@@ -51,9 +52,19 @@ function CanvasPane({ canvas }: { canvas: CanvasInfo | null | undefined }) {
 }
 
 /** Needs only the session's identity and cwd, so it renders before the session's snapshot arrives. */
-export function Board({ sessionId, cwd, canvas }: { sessionId: string; cwd: string; canvas: CanvasInfo | null | undefined }) {
+export function Board({ sessionId, cwd, canvas, hidden }: { sessionId: string; cwd: string; canvas: CanvasInfo | null | undefined; hidden: boolean }) {
 	useApp();
 	const board = app.board(sessionId, cwd);
+	const shown = useRef(false);
+	useEffect(() => {
+		if (!hidden && board.tab === "canvas" && board.canvasBadge) {
+			board.canvasBadge = false;
+			app.touch();
+		}
+	}, [hidden, board, board.tab, board.canvasBadge]);
+	// Keep an existing preview mounted, but don't start a hidden session's first fetch or conversion.
+	if (hidden && !shown.current) return null;
+	shown.current = true;
 	return (
 		<div class="board">
 			<div class="board-tabs">

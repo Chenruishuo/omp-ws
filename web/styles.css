@@ -599,7 +599,12 @@ a {
 	font-size: 16px;
 }
 .board-expand-rail {
+	position: relative;
 	border-right: none;
+}
+.board-expand-rail .tab-badge {
+	top: calc(50% - 22px);
+	right: 9px;
 }
 .sidebar-expand-rail:hover {
 	color: var(--accent);

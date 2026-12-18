@@ -16,7 +16,10 @@ import { PdfView } from "./pdf-view.tsx";
 /** Keep in sync with `--code-lh` in styles.css. */
 const LINE_H = 20;
 
-function TextView({ text, language, path, line, endLine }: { text: string; language: string; path: string; line?: number; endLine?: number }) {
+type FileTarget = Extract<ViewerTarget, { type: "file" }>;
+
+function TextView({ text, language, target }: { text: string; language: string; target: FileTarget }) {
+	const { path, line, endLine } = target;
 	const scrollRef = useRef<HTMLDivElement>(null);
 	const [jump, setJump] = useState("");
 	const [mark, setMark] = useState<{ from: number; to: number } | null>(line !== undefined ? { from: line, to: endLine ?? line } : null);
@@ -30,7 +33,8 @@ function TextView({ text, language, path, line, endLine }: { text: string; langu
 				scrollRef.current?.scrollTo({ top: Math.max(0, (line - 1) * LINE_H - 120) });
 			});
 		}
-	}, [path, line, endLine]);
+		// A second click on the same link is a new jump, unlike merely revealing the panel.
+	}, [target]);
 
 	const doJump = () => {
 		const m = jump.match(/^L?(\d+)(?:-L?(\d+))?$/);
@@ -91,7 +95,8 @@ function versionOf(value: object): number {
 	return v;
 }
 
-function FileView({ path, line, endLine, cwd }: { path: string; line?: number; endLine?: number; cwd: string }) {
+function FileView({ target, cwd }: { target: FileTarget; cwd: string }) {
+	const { path } = target;
 	const [content, setContent] = useState<FileContent | null>(() => fileContents.get(path) ?? null);
 	const [error, setError] = useState("");
 	const [mdMode, setMdMode] = useState<"rendered" | "source">("rendered");
@@ -198,9 +203,7 @@ function FileView({ path, line, endLine, cwd }: { path: string; line?: number; e
 					key={textVersion}
 					text={content.text}
 					language={content.language ?? languageForPath(path)}
-					path={path}
-					{...(line !== undefined ? { line } : {})}
-					{...(endLine !== undefined ? { endLine } : {})}
+					target={target}
 				/>
 			)}
 		</div>
@@ -310,13 +313,5 @@ export function Viewer({ target, cwd }: { target: ViewerTarget | null; cwd: stri
 	if (target.type === "diff") {
 		return <DiffView key={`${cwd}\0${target.rev}\0${target.path ?? ""}`} rev={target.rev} {...(target.path !== undefined ? { path: target.path } : {})} cwd={cwd} />;
 	}
-	return (
-		<FileView
-			key={target.path}
-			path={target.path}
-			{...(target.line !== undefined ? { line: target.line } : {})}
-			{...(target.endLine !== undefined ? { endLine: target.endLine } : {})}
-			cwd={cwd}
-		/>
-	);
+	return <FileView key={target.path} target={target} cwd={cwd} />;
 }

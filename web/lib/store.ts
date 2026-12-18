@@ -513,12 +513,11 @@ export class App {
 			case "canvas": {
 				if (snap) snap.canvas = event.canvas;
 				const board = this.board(sessionId);
-				if (!board.sawCanvas) {
-					board.sawCanvas = true;
-					board.tab = "canvas";
-				} else if (board.tab !== "canvas") {
-					board.canvasBadge = true;
-				}
+				// Switching tabs unmounts the preview. Don't do it behind a collapsed board.
+				const hidden = this.desktopBoardHidden();
+				if (!board.sawCanvas && !hidden) board.tab = "canvas";
+				board.sawCanvas = true;
+				board.canvasBadge = hidden || board.tab !== "canvas";
 				break;
 			}
 			case "ui_pending":
@@ -871,9 +870,17 @@ export class App {
 		return board;
 	}
 
+	private desktopBoardHidden(): boolean {
+		return this.boardCollapsed && !window.matchMedia(NARROW_QUERY).matches;
+	}
+
 	setBoardCollapsed(collapsed: boolean): void {
 		this.boardCollapsed = collapsed;
-		localStorage.setItem(BOARD_KEY, collapsed ? "1" : "0");
+		try {
+			localStorage.setItem(BOARD_KEY, collapsed ? "1" : "0");
+		} catch {
+			// Storage quota must not prevent a link opening its viewer.
+		}
 		this.touch();
 	}
 
@@ -887,12 +894,13 @@ export class App {
 
 	openViewer(target: ViewerTarget): void {
 		if (!this.currentId) return;
-		const board = this.board(this.currentId);
+		// Apply any move before assigning the new target, even when the board isn't mounted.
+		const board = this.board(this.currentId, this.snapshot?.summary.cwd ?? this.sessions.find(s => s.id === this.currentId)?.cwd);
 		board.viewer = target;
 		board.tab = "viewer";
 		this.mobilePane = "board";
-		if (this.boardCollapsed && !window.matchMedia(NARROW_QUERY).matches) this.setBoardCollapsed(false);
-		this.touch();
+		if (this.desktopBoardHidden()) this.setBoardCollapsed(false);
+		else this.touch();
 	}
 
 	openMessageEdit(history: DisplayedHistory, row: DisplayMessage): void {
