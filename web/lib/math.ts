@@ -47,7 +47,7 @@ function texLooksLikeMath(tex: string): boolean {
 }
 
 /** Matches inline math `\(…\)` or `$…$` (the latter per the currency/shell rules) at the start of `src`. */
-export function matchInlineMath(src: string): MathMatch | null {
+export function matchInlineMath(src: string, mode: "chat" | "viewer" = "chat"): MathMatch | null {
 	if (src.startsWith("\\(")) {
 		// Explicit delimiters: always math; just keep it within one paragraph.
 		const end = closingDelimiter(src, "\\)");
@@ -59,8 +59,17 @@ export function matchInlineMath(src: string): MathMatch | null {
 	if (src.charCodeAt(0) !== 36 /* $ */) return null;
 	if (src.startsWith("$$")) return null;
 	const after = src[1];
-	// No space (or line break) right after the opening `$`, and not another `$`.
-	if (after === undefined || /\s/.test(after) || after === "$") return null;
+	if (after === undefined || after === "$") return null;
+	// GitHub's $`…`$ form protects punctuation such as underscores from Markdown.
+	if (mode === "viewer" && after === "`") {
+		const end = src.indexOf("`$", 2);
+		if (end < 0) return null;
+		const tex = src.slice(2, end);
+		if (!tex.trim() || /[\n`]/.test(tex)) return null;
+		return { raw: src.slice(0, end + 2), tex, display: false };
+	}
+	const padded = mode === "viewer" && (after === " " || after === "\t");
+	if (!padded && /\s/.test(after)) return null;
 	// An unescaped dollar cannot be both part of this TeX and a later opener.
 	for (let i = 1; i < src.length; i++) {
 		const ch = src[i];
@@ -69,10 +78,11 @@ export function matchInlineMath(src: string): MathMatch | null {
 		if (ch !== "$") continue;
 		const before = src[i - 1];
 		const following = src[i + 1];
-		if (before !== undefined && /\s/.test(before)) return null;
+		// Accept balanced padding in files, not a price/shell variable followed by another opener.
+		if (padded !== (before === " " || before === "\t")) return null;
 		if (following !== undefined && /\d/.test(following)) return null;
 		const tex = src.slice(1, i);
-		if (!tex.trim()) return null;
+		if (!tex.trim() || (padded && (tex.includes("`") || following === "$"))) return null;
 		if (!texLooksLikeMath(tex)) return null;
 		return { raw: src.slice(0, i + 1), tex, display: false };
 	}

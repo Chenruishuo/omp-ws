@@ -23,9 +23,9 @@ export function openLink(href: string, cwd: string): boolean {
 	return true;
 }
 
-export function Md({ text, cwd, className, streaming = false }: { text: string; cwd: string; className?: string; streaming?: boolean }) {
+export function Md({ text, cwd, className, streaming = false, mode = "chat" }: { text: string; cwd: string; className?: string; streaming?: boolean; mode?: "chat" | "viewer" }) {
 	const hostRef = useRef<HTMLDivElement>(null);
-	const html = useMemo(() => renderMarkdown(text, cwd, !streaming), [text, cwd, streaming]);
+	const html = useMemo(() => renderMarkdown(text, cwd, !streaming, mode), [text, cwd, streaming, mode]);
 
 	useEffect(() => {
 		const root = hostRef.current;

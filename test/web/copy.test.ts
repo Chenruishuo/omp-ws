@@ -5,10 +5,10 @@ import { markdownToUnsafeHtml } from "../../web/lib/markdown.ts";
 
 const doc = new Window().document as unknown as Document;
 
-function mount(md: string): HTMLElement {
+function mount(md: string, mode: "chat" | "viewer" = "chat"): HTMLElement {
 	const host = doc.createElement("div");
 	host.className = "md";
-	host.innerHTML = markdownToUnsafeHtml(md);
+	host.innerHTML = markdownToUnsafeHtml(md, mode);
 	// What the Md component adds to every code block.
 	for (const pre of host.querySelectorAll("pre")) {
 		const btn = doc.createElement("button");
@@ -57,6 +57,13 @@ test("selecting part of a formula copies the whole formula's LaTeX", () => {
 	const inside = host.querySelector(".math-src .mord")!.firstChild!;
 	expect(selectionClipboard(select(textIn(host, "Energy"), 2, inside, 1))?.text).toBe("ergy $E = mc^2$");
 	expect(selectionClipboard(select(inside, 0, inside, 1))?.text).toBe("$E = mc^2$");
+});
+
+test("copying rendered Viewer math preserves its original delimiters and fences", () => {
+	const md = ["中文 $ a_i $ and $`x^2`$", "```math\n\\frac{1}{2}\n```", "\\begin{align*}\nx &= y\n\\end{align*}"].join("\n\n");
+	const host = mount(md, "viewer");
+	expect(host.querySelectorAll(".katex")).toHaveLength(4);
+	expect(toMarkdown(host)).toBe(md);
 });
 
 test("a selection inside a code block copies its characters only", () => {

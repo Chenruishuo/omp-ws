@@ -194,7 +194,7 @@ function FileView({ target, cwd }: { target: FileTarget; cwd: string }) {
 			</div>
 			{markdown && mdMode === "rendered" ? (
 				<div class="md-preview">
-					<Md text={content.text} cwd={dir} />
+					<Md text={content.text} cwd={dir} mode="viewer" />
 				</div>
 			) : html && htmlMode === "render" ? (
 				<iframe class="html-frame" src={rawUrl(path, true)} sandbox="allow-scripts allow-forms allow-popups allow-modals allow-downloads" title={path} />

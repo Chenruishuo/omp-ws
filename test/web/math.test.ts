@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { matchDisplayMath, matchInlineMath } from "../../web/lib/math.ts";
 import { Marked } from "marked";
-import { mathExtensions } from "../../web/lib/markdown.ts";
+import { markdownToUnsafeHtml, mathExtensions } from "../../web/lib/markdown.ts";
 
 describe("matchInlineMath", () => {
 	test("accepts plain math", () => {
@@ -66,6 +66,44 @@ describe("matchInlineMath", () => {
 
 	test("single-character math works", () => {
 		expect(matchInlineMath("$x$ is small")?.tex).toBe("x");
+	});
+});
+
+describe("Viewer Markdown", () => {
+	const preview = (md: string) => markdownToUnsafeHtml(md, "viewer");
+
+	test("typesets padded and GitHub inline formulas, without changing chat or interpreting prices and literal code", () => {
+		const md = "中文 $ x_i^2 $、$`a_b + c`$，`$ c $`，$10 and $20，$HOME or $PATH，\\$5";
+		const html = preview(md);
+		expect(html.match(/class="katex"/g)).toHaveLength(2);
+		expect(html).toContain("<code>$ c $</code>");
+		expect(html).toContain("$10 and $20，$HOME or $PATH，$5");
+		expect(markdownToUnsafeHtml("$ x_i^2 $")).not.toContain('class="katex"');
+	});
+
+	test("keeps alignment rows and blank lines inside standalone display environments", () => {
+		const md = String.raw`Proof:
+\begin{align*}
+x &= a+b \\
+
+  &= 2c
+\end{align*}
+\begin{equation}E=mc^2\end{equation}
+
+After.`;
+		const html = preview(md);
+		expect(html.match(/class="katex-display"/g)).toHaveLength(2);
+		expect(html).toContain("<p>After.</p>");
+		expect(preview("\\begin{align}\nno end\n\n# Next")).toContain("<h1>Next</h1>");
+	});
+
+	test("only explicit math fences render as formulas; syntax errors leave the original visible", () => {
+		const md = ["```math\n\\sum_i x_i\n```", "~~~latex\n$$x^2$$\n~~~", "```tex\n\\[a+b\\]\n```", "```python\n'$x$'\n```"].join("\n\n");
+		const html = preview(md);
+		expect(html.match(/class="katex-display"/g)).toHaveLength(3);
+		expect(html).toContain('class="hljs language-python"');
+		expect(markdownToUnsafeHtml(md)).not.toContain('class="katex"');
+		expect(preview("```math\n\\badcommand{x}\n```\n\nNext $x$")).toContain("```math\n\\badcommand{x}\n```");
 	});
 });
 

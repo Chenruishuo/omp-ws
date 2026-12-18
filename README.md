@@ -17,6 +17,7 @@ Inspired by [pycodex](https://github.com/Randomizez/pycodex)'s browser workspace
 - **Live HTML Canvas** — the agent gets a `canvas_show` tool: dashboards, charts and reports render in a sandboxed pane next to the chat; `path` mode live-reloads the canvas whenever the file changes.
 - **Collapsible desktop board** — use the arrow next to Canvas to hide the right panel and the right edge to bring it back. File and diff links reopen Viewer; background Canvas updates leave a hidden preview alone. The desktop layout is remembered in this browser, independently of the phone switch.
 - **File / Git viewers** — browse the session's directory, view files with syntax highlighting and line anchors, rendered Markdown, images, git status and diffs. Links like `[app.py:42](/abs/path/app.py:42)` or `[changes](diff:HEAD:src/app.py)` in agent replies open the viewer at the right place. Select text in a viewer → **Insert into chat**.
+- **Markdown math** — Viewer’s **rendered** tab typesets KaTeX formulas (`$x$`, `$ x $`, `\(x\)`, `$$…$$`, `\[…\]`), standalone `equation`/`align`/`gather` environments, and `math`, `latex` or `tex` fences. Switch to **source** for the original Markdown. Unsupported formulas stay readable as text.
 - **Subagents** — watch omp subagents (progress, transcript), steer or cancel them from the browser.
 - **Feishu bridge** — link any chat to a session with `/link`; turns stream into interactive cards (reply Markdown, tool activity, Abort button), simple forms are answerable from the card, images you send become image input.
 
