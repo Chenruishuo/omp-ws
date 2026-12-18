@@ -20,13 +20,37 @@
 // get_messages_page with session_busy), FAKE_ECHO_COMMANDS=1 (emit a
 // fake_received frame for prompt/steer/follow_up/abort commands).
 
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 
 type Json = Record<string, unknown>;
 type Entry = Json & { id: string; parentId: string | null };
 
 const argv = process.argv.slice(2);
+// Optional project-scoped store: starting in the wrong cwd cannot see the old tree.
+const store = process.env.FAKE_SESSION_STORE;
+function savedFile(root: string, cwd: string, id: string): string {
+	return join(root, encodeURIComponent(cwd), `fixture_${id}.jsonl`);
+}
+if (argv[0] === "session" && argv[1] === "lease") {
+	console.log(JSON.stringify({ held: process.env.FAKE_LEASE_HELD ? argv.slice(4) : [], unknown: [] }));
+	process.exit(0);
+}
+if (store && argv[0] === "session") {
+	const [, action, source, dest, cwd] = argv;
+	if (action === "pack" && source && dest) {
+		copyFileSync(source, dest);
+	} else if (action === "unpack" && source && dest === "--cwd" && cwd) {
+		const tree = JSON.parse(readFileSync(source, "utf8"));
+		const path = savedFile(store, cwd, tree.id);
+		mkdirSync(dirname(path), { recursive: true });
+		writeFileSync(path, JSON.stringify({ ...tree, cwd }));
+		unlinkSync(savedFile(store, tree.cwd, tree.id));
+		console.log(path);
+	} else process.exit(1);
+	process.exit(0);
+}
+if (process.env.FAKE_BAD_PROJECT === process.cwd()) process.exit(3);
 let sessionId = "fake-session";
 let noSession = false;
 for (let i = 0; i < argv.length; i++) {
@@ -64,7 +88,8 @@ let activeBtw: { id: string; cancel: () => void } | null = null;
 let messages: Json[] = process.env.FAKE_HISTORY_JSON ? JSON.parse(process.env.FAKE_HISTORY_JSON) : [];
 const entries = new Map<string, Entry>();
 let leafId: string | null = null;
-const treeFile = process.env.FAKE_PERSIST_TREE ? join(process.cwd(), `${sessionId}.fake-tree.json`) : undefined;
+const treeFile = store ? savedFile(store, process.cwd(), sessionId) : process.env.FAKE_PERSIST_TREE ? join(process.cwd(), `${sessionId}.fake-tree.json`) : undefined;
+if (store && treeFile) mkdirSync(dirname(treeFile), { recursive: true });
 const historyCount = Number(process.env.FAKE_HISTORY_COUNT ?? 0);
 for (let i = 0; i < historyCount; i++) {
 	const even = i % 2 === 0;
@@ -114,7 +139,7 @@ function branchMessages(): Json[] {
 }
 
 function persistTree(): void {
-	if (treeFile) writeFileSync(treeFile, JSON.stringify({ sessionId, entries: [...entries.values()], leafId }));
+	if (treeFile) writeFileSync(treeFile, JSON.stringify({ type: "session", id: sessionId, cwd: process.cwd(), sessionId, entries: [...entries.values()], leafId }));
 }
 
 if (treeFile && existsSync(treeFile)) {

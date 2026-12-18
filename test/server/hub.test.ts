@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hub } from "../../src/server/hub.ts";
 import { isRecord } from "../../src/shared/messages.ts";
-import type { MessageEditSource } from "../../src/shared/protocol.ts";
+import type { MessageEditSource, SessionSummary } from "../../src/shared/protocol.ts";
 
 const FAKE_OMP = new URL("../fixtures/fake-omp.ts", import.meta.url).pathname;
 
@@ -34,6 +34,10 @@ afterEach(async () => {
 	await Promise.allSettled(hubs.splice(0).map(hub => hub.stop()));
 	for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
+
+function move(summary: SessionSummary, cwd: string) {
+	return { type: "move" as const, cwd, expectedCwd: summary.cwd, expectedSessionId: summary.ompSessionId, expectedHistoryToken: summary.historyToken };
+}
 
 describe("Hub", () => {
 	test("create validates cwd and rejects duplicate resume ids", async () => {
@@ -65,6 +69,125 @@ describe("Hub", () => {
 		await again.command({ type: "fold", folded: false });
 		expect(again.summary().folded).toBeUndefined();
 		expect(again.summary().status).toBe("dormant");
+	});
+
+	test("move preserves a live conversation, follows its new project on wake and reload, and never moves project files", async () => {
+		const stateDir = tempDir("omp-ws-move-");
+		const cwd = tempDir("omp-ws-src-");
+		const target = tempDir("omp-ws-新 项目-");
+		await Bun.write(join(cwd, "project.txt"), "original");
+		const store = join(stateDir, "native");
+		const options = { stateDir, sessionStoreRoot: store, ompPath: FAKE_OMP, childEnv: { FAKE_SESSION_STORE: store } };
+		const hub = await Hub.load(options);
+		hubs.push(hub);
+		const session = await hub.create({ cwd, name: "My conversation" });
+		hub.setFeishuLinked(session.id, true);
+		const { promise: settled, resolve } = Promise.withResolvers<void>();
+		const off = session.subscribe(e => { if (e.kind === "omp" && e.frame.type === "session_settled") resolve(); });
+		await session.command({ type: "prompt", text: "SAY keep me" });
+		await settled;
+		off();
+		const before = await session.snapshot();
+		const cmd = move(before.summary, target);
+		await session.command(cmd);
+		const after = await session.snapshot();
+		expect(after.summary).toMatchObject({ id: session.id, ompSessionId: before.summary.ompSessionId, title: "My conversation", cwd: target, status: "idle", feishuLinked: true });
+		expect(after.messages.map(row => row.message)).toEqual(before.messages.map(row => row.message));
+		expect(after.messages[1]?.message.content).toEqual([{ type: "text", text: "keep me" }]);
+		expect(after.state?.sessionFile).not.toBe(before.state?.sessionFile);
+		expect(after.summary.historyToken).not.toBe(before.summary.historyToken);
+		await expect(session.command(cmd)).rejects.toMatchObject({ code: "stale_session" });
+		expect(await Bun.file(join(cwd, "project.txt")).text()).toBe("original");
+		expect(await Bun.file(join(target, "project.txt")).exists()).toBe(false);
+		await session.command({ type: "suspend" });
+		await session.command(move(session.summary(), cwd));
+		expect(session.summary()).toMatchObject({ cwd, status: "suspended" });
+		await hub.stop();
+		const restored = await Hub.load(options);
+		hubs.push(restored);
+		const parked = restored.get(session.id)!;
+		expect(parked.summary()).toMatchObject({ cwd, status: "suspended" });
+		await parked.command({ type: "wake" });
+		expect(parked.currentSnapshot().messages.map(row => row.message)).toEqual(before.messages.map(row => row.message));
+	});
+
+	test("move validates the destination and guard without waking a dormant session or disturbing a busy one", async () => {
+		const stateDir = tempDir("omp-ws-move-");
+		const cwd = tempDir("omp-ws-src-");
+		const sessionHub = await makeHub(stateDir);
+		const session = await sessionHub.create({ cwd });
+		const cmd = move(session.summary(), stateDir);
+		for (const path of ["relative", cwd, join(cwd, "missing")]) {
+			await expect(session.command({ ...cmd, cwd: path })).rejects.toMatchObject({ code: "bad_request" });
+		}
+		await expect(session.command({ ...cmd, expectedHistoryToken: "stale" })).rejects.toMatchObject({ code: "stale_session" });
+		expect(session.summary()).toMatchObject({ cwd, status: "dormant" });
+		await session.command(cmd);
+		expect(session.summary()).toMatchObject({ cwd: stateDir, status: "dormant" });
+		const scratch = await sessionHub.create({ ephemeral: true });
+		await expect(scratch.command(move(scratch.summary(), cwd))).rejects.toMatchObject({ code: "unsupported_command" });
+		const { promise: waiting, resolve } = Promise.withResolvers<void>();
+		const off = session.subscribe(e => { if (e.kind === "ui_pending" && e.pendingUi.length) resolve(); });
+		await session.command({ type: "prompt", text: "UI confirm" });
+		await waiting;
+		off();
+		await expect(session.command(move(session.summary(), cwd))).rejects.toMatchObject({ code: "session_busy" });
+		expect(session.summary()).toMatchObject({ cwd: stateDir, status: "waiting", pendingUi: 1 });
+		await session.command({ type: "ui_response", response: { id: session.currentSnapshot().pendingUi[0]!.id, confirmed: false } });
+	});
+
+	test("move fails closed for missing saved history and unsupported session artifacts", async () => {
+		const dir = tempDir("omp-ws-lost-");
+		const target = tempDir("omp-ws-target-");
+		const hub = await makeHub(dir);
+		const handle = await hub.create({ cwd: dir, resumeSessionId: crypto.randomUUID() });
+		const cmd = move(handle.summary(), target);
+		await expect(handle.command(cmd)).rejects.toMatchObject({ code: "move_failed" });
+		const base = join(dir, "no-omp-store", "project", `saved_${handle.id}`);
+		mkdirSync(base, { recursive: true });
+		await Bun.write(`${base}.jsonl`, JSON.stringify({ type: "session", id: handle.id, cwd: dir }));
+		symlinkSync(dir, join(base, "link"));
+		await expect(handle.command(cmd)).rejects.toThrow(/link or special file/);
+		expect(handle.summary()).toMatchObject({ status: "dormant", cwd: dir });
+	});
+
+	test("a failed target startup can be moved back without starting the broken project", async () => {
+		const dir = tempDir("omp-ws-move-");
+		const bad = tempDir("omp-ws-bad-");
+		const store = join(dir, "native");
+		const hub = await Hub.load({ stateDir: dir, sessionStoreRoot: store, ompPath: FAKE_OMP, childEnv: { FAKE_SESSION_STORE: store, FAKE_BAD_PROJECT: bad, FAKE_HISTORY_COUNT: "2" } });
+		hubs.push(hub);
+		const handle = await hub.create({ cwd: dir });
+		const before = await handle.snapshot();
+		await expect(handle.command(move(before.summary, bad))).rejects.toThrow(/Moved to .*could not restart/);
+		expect(handle.summary()).toMatchObject({ cwd: bad, status: "error" });
+		await handle.command(move(handle.summary(), dir));
+		expect(handle.summary().cwd).toBe(dir);
+		await handle.command({ type: "wake" });
+		expect(handle.currentSnapshot().messages.map(row => row.message)).toEqual(before.messages.map(row => row.message));
+	});
+
+	test("an interrupted move recovers the committed native directory when loading workspace state", async () => {
+		const dir = tempDir("omp-ws-reconcile-");
+		const target = tempDir("omp-ws-target-");
+		const id = crypto.randomUUID();
+		await Bun.write(join(dir, "state.json"), JSON.stringify({ version: 1, sessions: [{ id, cwd: dir, movingTo: target, suspended: true }] }));
+		await Bun.write(join(dir, "no-omp-store", "project", `saved_${id}.jsonl`), JSON.stringify({ type: "session", id, cwd: target }));
+		const hub = await makeHub(dir);
+		expect(hub.get(id)?.summary()).toMatchObject({ cwd: target, status: "suspended" });
+	});
+
+	test("move refuses a saved conversation in use elsewhere without changing its project", async () => {
+		const stateDir = tempDir("omp-ws-move-");
+		const cwd = tempDir("omp-ws-src-");
+		const store = join(stateDir, "native");
+		const hub = await Hub.load({ stateDir, sessionStoreRoot: store, ompPath: FAKE_OMP, childEnv: { FAKE_SESSION_STORE: store, FAKE_LEASE_HELD: "1" } });
+		hubs.push(hub);
+		const session = await hub.create({ cwd });
+		await session.snapshot();
+		await session.command({ type: "suspend" });
+		await expect(session.command(move(session.summary(), stateDir))).rejects.toMatchObject({ code: "session_busy" });
+		expect(session.summary()).toMatchObject({ cwd, status: "suspended" });
 	});
 
 	test("a pasted session id adopts its recorded project instead of the dialog's default directory", async () => {

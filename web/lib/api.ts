@@ -57,6 +57,7 @@ export const api = {
 	fsSearch: (cwd: string, q: string, limit = 25, signal?: AbortSignal) =>
 		request<FileSearchResponse>("GET", `/api/fs/search?cwd=${encodeURIComponent(cwd)}&q=${encodeURIComponent(q)}&limit=${limit}`, undefined, signal),
 	fsRead: (path: string) => request<FileContent>("GET", `/api/fs/read?path=${encodeURIComponent(path)}`),
+	fsMkdir: (parent: string, name: string) => request<{ path: string }>("POST", "/api/fs/mkdir", { parent, name }),
 	uploadFile: async (sessionId: string, file: File): Promise<UploadedFileInfo> => {
 		const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/uploads`, {
 			method: "POST",

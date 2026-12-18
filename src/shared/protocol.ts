@@ -321,6 +321,8 @@ export type ClientCommand =
 	| { type: "reload_history" }
 	/** Gracefully stop the session's omp process (if running) and respawn it in place. */
 	| { type: "restart"; expectedSessionId?: string; expectedHistoryToken?: string }
+	/** Move the native conversation to another project, not the project's files. */
+	| { type: "move"; cwd: string; expectedCwd: string; expectedSessionId: string; expectedHistoryToken: string }
 	/** Stop the session's omp process to free memory/GPU while keeping the session parked in the sidebar. */
 	| { type: "suspend"; expectedSessionId?: string; expectedHistoryToken?: string }
 	/** Wake a suspended/dormant/exited session by spawning its omp process. */

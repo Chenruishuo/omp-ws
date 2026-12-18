@@ -11,6 +11,7 @@ import { CanvasManager } from "./canvas.ts";
 import type { LogFn } from "./rpc-client.ts";
 import { WorkspaceSession, type SessionRecord } from "./session.ts";
 import { OmpSessionStore } from "./omp-sessions.ts";
+import { expandHome } from "./paths.ts";
 
 const PERSIST_DEBOUNCE_MS = 500;
 const SESSIONS_CHANGED_DEBOUNCE_MS = 100;
@@ -29,12 +30,6 @@ export interface HubOptions {
 	/** Extra environment for every omp child, e.g. how tools reach this server (`OMP_WS_URL`). */
 	childEnv?: Record<string, string>;
 	log?: LogFn;
-}
-
-export function expandHome(path: string): string {
-	if (path === "~") return homedir();
-	if (path.startsWith("~/")) return join(homedir(), path.slice(2));
-	return path;
 }
 
 function canvasTokenNew(): string {
@@ -62,6 +57,8 @@ function parseSessionRecord(value: unknown): SessionRecord | null {
 	if (typeof value.thinkingLevel === "string") record.thinkingLevel = value.thinkingLevel;
 	if (typeof value.name === "string") record.name = value.name;
 	if (value.launchPending === true) record.launchPending = true;
+	if (value.unwritten === true) record.unwritten = true;
+	if (typeof value.movingTo === "string") record.movingTo = value.movingTo;
 	if (value.suspended === true) record.suspended = true;
 	if (value.folded === true) record.folded = true;
 	if (value.identityUnconfirmed === true) record.identityUnconfirmed = true;
@@ -107,7 +104,7 @@ export class Hub implements SessionHub {
 		this.ompPath = options.ompPath ?? "omp";
 		this.publicBaseUrl = options.publicUrl;
 		this.configPath = options.configPath ?? join(homedir(), ".omp", "agent", "config.yml");
-		this.sessionStore = new OmpSessionStore(options.sessionStoreRoot, this.ompPath);
+		this.sessionStore = new OmpSessionStore(options.sessionStoreRoot, this.ompPath, options.childEnv);
 		this.log = options.log ?? (() => {});
 		this.childEnv = options.childEnv;
 		this.canvas = new CanvasManager(this.stateDir);
@@ -128,6 +125,12 @@ export class Hub implements SessionHub {
 			for (const raw of data.sessions) {
 				const record = parseSessionRecord(raw);
 				if (!record || hub.sessions.has(record.id)) throw new Error("Invalid or duplicate session in state.json");
+				if (record.movingTo) {
+					// Crash between the native transfer and the registry commit: trust the on-disk header.
+					const saved = (await hub.sessionStore.sessions()).find(s => s.id === record.ompSessionId);
+					if (saved?.cwd === record.movingTo) record.cwd = saved.cwd;
+					delete record.movingTo;
+				}
 				hub.sessions.set(record.id, hub.buildSession(record, record.launchPending === true));
 			}
 		}
@@ -203,6 +206,7 @@ export class Hub implements SessionHub {
 			lastActivityAt: now,
 			canvasToken: canvasTokenNew(),
 			launchPending: true,
+			...(!request.resumeSessionId ? { unwritten: true as const } : {}),
 			...(ephemeral ? { ephemeral: true as const } : {}),
 		};
 		if (request.preset !== undefined) record.preset = request.preset;
@@ -218,6 +222,7 @@ export class Hub implements SessionHub {
 	async close(id: string): Promise<void> {
 		const session = this.sessions.get(id);
 		if (!session) return;
+		if (session.record.movingTo) throw new WorkspaceError("Wait for the directory move to finish before removing this session.", "session_busy");
 		this.sessions.delete(id);
 		this.notifyChanged();
 		await session.close();
@@ -336,10 +341,11 @@ export class Hub implements SessionHub {
 	private buildSession(record: SessionRecord, fresh: boolean): WorkspaceSession {
 		return new WorkspaceSession(record, fresh, {
 			ompPath: this.ompPath,
+			store: this.sessionStore,
 			canvas: this.canvas,
 			resolveWorkspaceCommand: name => this.resolveCommand(name),
 			notifyChanged: () => { this.dirtySummaries.add(record.id); this.notifyChanged(); },
-			flushPersist: () => this.flushPersist(),
+			flushPersist: strict => this.flushPersist(strict),
 			log: this.log,
 			...(this.childEnv ? { env: this.childEnv } : {}),
 		});
@@ -373,16 +379,16 @@ export class Hub implements SessionHub {
 		this.persistTimer.unref?.();
 	}
 
-	private flushPersist(): Promise<void> {
+	private flushPersist(strict = false): Promise<void> {
 		if (this.persistTimer !== undefined) {
 			clearTimeout(this.persistTimer);
 			this.persistTimer = undefined;
 		}
-		const run = this.persistChain.then(() => this.persistNow());
-		this.persistChain = run;
+		const run = this.persistChain.then(() => this.persistNow(strict));
+		this.persistChain = run.catch(() => {}); // A failed explicit flush must not block later writes.
 		return run;
 	}
-	private async persistNow(): Promise<void> {
+	private async persistNow(strict = false): Promise<void> {
 		const payload = {
 			version: 1,
 			sessions: [...this.sessions.values()].filter(session => !session.record.ephemeral).map(session => session.record),
@@ -394,6 +400,7 @@ export class Hub implements SessionHub {
 			await rename(tmp, path);
 		} catch (err) {
 			this.log("error", `Failed to write state.json: ${err instanceof Error ? err.message : String(err)}`);
+			if (strict) throw err;
 		}
 	}
 }

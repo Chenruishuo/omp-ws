@@ -148,12 +148,14 @@ describe("buildTranscript", () => {
 				dm(2, { role: "custom", customType: "async-result", display: true, content: "Background job finished" }),
 				dm(3, { role: "custom", customType: "irc:incoming", display: true, content: "hello from subagent" }),
 				dm(4, { role: "custom", customType: "custom-plugin:notice", display: true, content: "plugin info" }),
+				dm(5, { role: "custom", customType: "session-transfer", details: { kind: "arrived", fromCwd: "/old", cwd: "/new" }, content: "All project files moved" }),
 			],
 		});
 		expect(items).toEqual([
 			{ kind: "divider", key: "m2", role: "background result", text: "Background job finished" },
 			{ kind: "divider", key: "m3", role: "subagent message", text: "hello from subagent" },
 			{ kind: "divider", key: "m4", role: "custom plugin notice", text: "plugin info" },
+			{ kind: "divider", key: "m5", role: "session transfer", text: "/old → /new" },
 		]);
 	});
 

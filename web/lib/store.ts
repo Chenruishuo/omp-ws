@@ -37,7 +37,8 @@ type Modal =
 	| { kind: "skills"; query: string }
 	| { kind: "agents"; selected?: string }
 	| { kind: "btw"; selected?: string }
-	| { kind: "new-session"; resumeOnly?: boolean };
+	| { kind: "new-session"; resumeOnly?: boolean }
+	| { kind: "move-session"; summary: SessionSummary };
 
 interface ComposerDraft {
 	text: string;
@@ -54,6 +55,7 @@ export type ViewerTarget =
 	| { type: "diff"; rev: string; path?: string };
 
 export interface BoardState {
+	cwd?: string;
 	tab: BoardTab;
 	filesPath: string | null;
 	showHidden: boolean;
@@ -339,7 +341,7 @@ export class App {
 		const { promise, resolve, reject } = Promise.withResolvers<unknown>();
 		this.ws.send(frame);
 		// Native session_before_tree and session_start hooks can legitimately wait for a human indefinitely.
-		const timer = cmd.type === "resend_message" || cmd.type === "restart" || cmd.type === "suspend" || cmd.type === "wake" ? undefined : window.setTimeout(() => {
+		const timer = cmd.type === "resend_message" || cmd.type === "restart" || cmd.type === "move" || cmd.type === "suspend" || cmd.type === "wake" ? undefined : window.setTimeout(() => {
 			delete this.pending[reqId];
 			reject(new Error(`command ${cmd.type} timed out`));
 		}, 600_000);
@@ -849,11 +851,19 @@ export class App {
 		this.touch();
 	}
 
-	board(sessionId: string): BoardState {
+	board(sessionId: string, cwd?: string): BoardState {
 		let board = this.boards[sessionId];
 		if (!board) {
 			board = { tab: "files", filesPath: null, showHidden: false, viewer: null, canvasBadge: false, sawCanvas: false };
 			this.boards[sessionId] = board;
+		}
+		if (cwd !== undefined && board.cwd !== cwd) {
+			if (board.cwd !== undefined) {
+				board.filesPath = null;
+				board.viewer = null;
+				if (board.tab === "viewer") board.tab = "files";
+			}
+			board.cwd = cwd;
 		}
 		return board;
 	}

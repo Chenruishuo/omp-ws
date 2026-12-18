@@ -4,7 +4,8 @@
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { Auth } from "./auth.ts";
-import { expandHome, Hub } from "./hub.ts";
+import { Hub } from "./hub.ts";
+import { expandHome } from "./paths.ts";
 import { startHttpServer } from "./http.ts";
 import type { LogFn } from "./rpc-client.ts";
 import { startFeishuBridge } from "../feishu/index.ts";

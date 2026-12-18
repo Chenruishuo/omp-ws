@@ -154,6 +154,7 @@ export function App() {
 				)}
 			</div>
 			{state.modal?.kind === "new-session" && <NewSessionDialog resumeOnly={!!state.modal.resumeOnly} />}
+			{state.modal?.kind === "move-session" && <NewSessionDialog resumeOnly={false} move={state.modal.summary} />}
 			{state.conn !== "open" && (
 				<div class="reconnect-banner">
 					<span class="spinner" /> reconnecting…

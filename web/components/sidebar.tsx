@@ -107,6 +107,22 @@ function SessionRow({ summary, active }: { summary: SessionSummary; active: bool
 								: <><path d="M4 2.5l4 4 4-4" /><path d="M4 13.5l4-4 4 4" /></>}
 						</svg>
 					</button>
+					{!ephemeral && (
+						<button
+							type="button"
+							class="session-move"
+							disabled={busy}
+							title={busy ? "Stop the session before moving it (running)" : "Move session to another working directory"}
+							aria-label="Move session to another directory"
+							onClick={() => app.setModal({ kind: "move-session", summary })}
+						>
+							<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+								<path d="M2.2 4.4a1.2 1.2 0 0 1 1.2-1.2h3l1.4 1.6h4.8a1.2 1.2 0 0 1 1.2 1.2v5.6a1.2 1.2 0 0 1-1.2 1.2H3.4a1.2 1.2 0 0 1-1.2-1.2z" />
+								<path d="M8 7.2v3.4" />
+								<path d="M6.5 9l1.5 1.6L9.5 9" />
+							</svg>
+						</button>
+					)}
 					{canSleep && (
 						<button
 							type="button"

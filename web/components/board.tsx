@@ -53,7 +53,7 @@ function CanvasPane({ canvas }: { canvas: CanvasInfo | null | undefined }) {
 /** Needs only the session's identity and cwd, so it renders before the session's snapshot arrives. */
 export function Board({ sessionId, cwd, canvas }: { sessionId: string; cwd: string; canvas: CanvasInfo | null | undefined }) {
 	useApp();
-	const board = app.board(sessionId);
+	const board = app.board(sessionId, cwd);
 	return (
 		<div class="board">
 			<div class="board-tabs">
@@ -67,7 +67,7 @@ export function Board({ sessionId, cwd, canvas }: { sessionId: string; cwd: stri
 			<div class="board-body">
 				{board.tab === "canvas" && <CanvasPane canvas={canvas} />}
 				{board.tab === "files" && <FilesPane board={board} cwd={cwd} />}
-				{board.tab === "git" && <GitPane cwd={cwd} />}
+				{board.tab === "git" && <GitPane key={cwd} cwd={cwd} />}
 				{board.tab === "viewer" && <Viewer target={board.viewer} cwd={cwd} />}
 			</div>
 		</div>

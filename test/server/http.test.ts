@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Auth } from "../../src/server/auth.ts";
@@ -277,6 +277,54 @@ describe("http server", () => {
 		expect(download.headers.get("Content-Security-Policy")).toContain("sandbox");
 		expect(download.headers.get("Cache-Control")).toContain("no-store");
 		expect(await download.text()).toBe("<b>hello</b>");
+	});
+
+	test("POST /api/fs/mkdir creates one child folder and rejects invalid or colliding names", async () => {
+		const s = await makeStack();
+		const dir = tempDir("omp-ws-mkdir-");
+		await Bun.write(join(dir, "keep.txt"), "original");
+		const mkdirReq = (parent: unknown, name: unknown) =>
+			fetch(`${s.base}/api/fs/mkdir`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ parent, name }),
+			});
+
+		const ok = await mkdirReq(dir, "新建 文件夹");
+		expect(ok.status).toBe(201);
+		expect(await ok.json()).toEqual({ path: join(dir, "新建 文件夹") });
+		expect(existsSync(join(dir, "新建 文件夹"))).toBe(true);
+
+		// Duplicate folder and existing file both fail without clobbering.
+		const dup = await mkdirReq(dir, "新建 文件夹");
+		expect(dup.status).toBe(409);
+		expect(typeof (await dup.json() as { error?: unknown }).error).toBe("string");
+		expect((await mkdirReq(dir, "keep.txt")).status).toBe(409);
+		expect(await Bun.file(join(dir, "keep.txt")).text()).toBe("original");
+
+		// Invalid names: empty, traversal, separators, NUL.
+		for (const bad of ["", "  ", ".", "..", "a/b", "a\0b"]) {
+			const res = await mkdirReq(dir, bad);
+			expect(res.status).toBe(400);
+			expect(typeof (await res.json() as { error?: unknown }).error).toBe("string");
+		}
+		expect((await mkdirReq(dir, ["not-a-string"])).status).toBe(400);
+		expect((await mkdirReq(dir, 42)).status).toBe(400);
+
+		// Missing parent, nested missing parent (non-recursive), and a file parent.
+		expect((await mkdirReq(join(dir, "missing"), "child")).status).toBe(404);
+		expect((await mkdirReq(dir, "outer")).status).toBe(201);
+		expect((await mkdirReq(join(dir, "outer"), "inner")).status).toBe(201);
+		expect(existsSync(join(dir, "outer", "inner"))).toBe(true);
+		symlinkSync(join(dir, "outer", "inner"), join(dir, "link"));
+		const linked = await mkdirReq(`${dir}/link/..`, "sibling");
+		expect(await linked.json()).toEqual({ path: join(dir, "outer", "sibling") });
+		expect(existsSync(join(dir, "outer", "sibling"))).toBe(true);
+		expect((await mkdirReq(dir, "deep/child")).status).toBe(400);
+		expect((await mkdirReq(join(dir, "keep.txt"), "child")).status).toBe(400);
+		expect((await mkdirReq("relative/path", "child")).status).toBe(400);
+		expect((await mkdirReq(undefined, "child")).status).toBe(400);
+		expect((await mkdirReq(dir, undefined)).status).toBe(400);
 	});
 
 	test("files are classified for preview; unsupported, damaged and missing documents are refused", async () => {

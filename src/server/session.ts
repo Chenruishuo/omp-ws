@@ -2,6 +2,8 @@
 // Implements SessionHandle per docs/ARCHITECTURE.md (process model, display
 // transcript, status derivation, prompt routing).
 import { basename } from "node:path";
+import type { OmpSessionStore } from "./omp-sessions.ts";
+import { moveDestination } from "./paths.ts";
 import { applyAssistantDelta, isRecord, messageText, slimFrame, slimMessage, type JsonRecord } from "../shared/messages.ts";
 import type {
 	AgentMessage,
@@ -38,6 +40,7 @@ export const WORKSPACE_SYSTEM_PROMPT = [
 	"`[changes](diff:HEAD:path/to/file)` or `[commit](diff:<sha>)`. Embed local images",
 	"with `![alt](/abs/path.png)`. Use the `canvas_show` tool for rich HTML output",
 	"(dashboards, charts, reports).",
+	"Workspace moves change the session directory only. Despite any session-transfer notice, do not assume project files moved; verify paths before using them.",
 ].join("\n");
 
 /** Persisted session entry (state.json `sessions[]`). */
@@ -55,6 +58,10 @@ export interface SessionRecord {
 	model?: string;
 	thinkingLevel?: string;
 	name?: string;
+	/** A new workspace ID that has never held a saved conversation. */
+	unwritten?: true;
+	/** Durably recorded before transferring a saved session, cleared when the new cwd is committed. */
+	movingTo?: string;
 	/** Preserve requested launch overrides across restarts until the first successful spawn. */
 	launchPending?: true;
 	/** Explicitly closed by the user; stays parked without spawning omp until woken or messaged. */
@@ -73,12 +80,13 @@ export interface SessionRecord {
 /** Hub-side services a session needs. */
 export interface SessionHostHooks {
 	ompPath: string;
+	store: OmpSessionStore;
 	canvas: CanvasManager;
 	resolveWorkspaceCommand: (name: string) => WorkspaceCommandHandler | undefined;
 	/** Record and/or summary changed: hub persists state.json and broadcasts. */
 	notifyChanged: () => void;
 	/** Optional atomic state.json flush for durability-sensitive state transitions (e.g. suspend). */
-	flushPersist?: () => Promise<void>;
+	flushPersist?: (strict?: boolean) => Promise<void>;
 	/** Extra environment for the omp child (merged over process.env; test seam). */
 	env?: Record<string, string>;
 	log: LogFn;
@@ -123,7 +131,7 @@ type EditCommand = Extract<ClientCommand, { type: "edit_message" | "resend_messa
 const COMMANDS = {
 	prompt: true, abort: true, abort_and_restore_queue: true, remove_queued: true, promote_queued: true,
 	ui_response: true, set_model: true, set_thinking: true, model_picker: true, compact: true,
-	edit_message: true, resend_message: true, reload_history: true, restart: true, suspend: true, wake: true, rename: true, fold: true, older_messages: true, tool_detail: true,
+	edit_message: true, resend_message: true, reload_history: true, restart: true, move: true, suspend: true, wake: true, rename: true, fold: true, older_messages: true, tool_detail: true,
 	steer_subagent: true, cancel_subagent: true, subagent_messages: true, btw: true, btw_cancel: true, btw_hide: true,
 } satisfies Record<ClientCommand["type"], true>;
 
@@ -275,6 +283,11 @@ export class WorkspaceSession implements SessionHandle {
 			}
 			if ((cmd.type === "edit_message" || cmd.type === "resend_message") &&
 				(cmd.sourceSessionId !== this.record.ompSessionId || cmd.sourceHistoryToken !== this.historyToken || this.record.historyPending)) throw staleSelection();
+			if (cmd.type === "move") {
+				if (this.record.ephemeral) throw new WorkspaceError("Temporary sessions cannot be moved.", "unsupported_command");
+				if (typeof cmd.cwd !== "string" || cmd.expectedCwd !== this.record.cwd) throw new WorkspaceError("Review the current directory before moving.", "stale_session");
+				return await this.restart({ expectedSessionId: cmd.expectedSessionId, expectedHistoryToken: cmd.expectedHistoryToken, requireGuard: true }, cmd.cwd);
+			}
 			if (cmd.type === "restart") {
 				const guarded = cmd.expectedSessionId !== undefined || cmd.expectedHistoryToken !== undefined;
 				return await this.restart(guarded ? { expectedSessionId: cmd.expectedSessionId, expectedHistoryToken: cmd.expectedHistoryToken, requireGuard: false } : undefined);
@@ -388,6 +401,8 @@ export class WorkspaceSession implements SessionHandle {
 		this.client = null;
 		if (client) void this.closeClient(client);
 		while (this.closingClient) await this.closingClient;
+		// A transfer already handed to omp must commit its destination before the hub flushes on shutdown.
+		if (this.restartGate) await this.restartGate;
 	}
 
 	private closeClient(client: OmpRpcClient): Promise<RpcExitInfo | null> {
@@ -634,6 +649,7 @@ export class WorkspaceSession implements SessionHandle {
 		this.shownEpoch = readEpoch;
 		this.lastEditLeaf = undefined;
 		this.transcript = rows;
+		if (rows.length) delete this.record.unwritten;
 		this.historySynced = synced;
 		for (const entry of this.transcript) {
 			const m = entry.message;
@@ -866,6 +882,7 @@ export class WorkspaceSession implements SessionHandle {
 		const slim = display.message;
 		if (messageId !== undefined) display.messageId = messageId;
 		this.transcript.push(display);
+		delete this.record.unwritten;
 		this.record.lastActivityAt = Date.now();
 		if (slim.role === "assistant") this.record.lastAssistantAt = Date.now();
 		if (this.firstUserText === undefined && slim.role === "user" && (slim.attribution === undefined || slim.attribution === "user")) {
@@ -963,6 +980,7 @@ export class WorkspaceSession implements SessionHandle {
 		if (sessionId !== undefined && this.nativeIdentityChanged(sessionId, slim.sessionFile)) {
 			this.smallNativeHistory = false;
 			this.record.ompSessionId = sessionId;
+			delete this.record.unwritten;
 			this.invalidateHistory();
 			if (opts.allowReload) {
 				void this.reloadHistory();
@@ -1313,11 +1331,19 @@ export class WorkspaceSession implements SessionHandle {
 			this.changingHistory = false;
 		}
 	}
-	private async restart(guard?: { expectedSessionId?: string; expectedHistoryToken?: string; requireGuard: boolean }): Promise<{ sessionId: string }> {
+	private async restart(guard?: { expectedSessionId?: string; expectedHistoryToken?: string; requireGuard: boolean }, moveTo?: string): Promise<{ sessionId: string }> {
 		if (this.closed) throw new WorkspaceError("Session is closed", "session_closed");
 		if (this.record.ephemeral) throw new WorkspaceError("Ephemeral sessions cannot be restarted in place — open a new temp chat instead.", "unsupported_command");
 		if (this.record.identityUnconfirmed) throw new WorkspaceError("Native identity was lost after branching. Resume the saved branch separately.", "stale_session");
-		if (guard) this.assertPromptSession({ type: "prompt", text: "/restart", expectedSessionId: guard.expectedSessionId, expectedHistoryToken: guard.expectedHistoryToken }, guard.requireGuard);
+		const checkGuard = () => {
+			if (!guard) return;
+			// Moving a parked, identified conversation back out of a broken project must not
+			// require successfully starting it there. No input is admitted by this exception.
+			if (moveTo !== undefined && !this.client && this.record.historyPending &&
+				guard.expectedSessionId === this.record.ompSessionId && guard.expectedHistoryToken === this.historyToken) return;
+			this.assertPromptSession({ type: "prompt", text: "/restart", expectedSessionId: guard.expectedSessionId, expectedHistoryToken: guard.expectedHistoryToken }, guard.requireGuard);
+		};
+		checkGuard();
 		if (this.changingHistory || this.startPromise || this.restartGate || this.phase === "starting") {
 			throw new WorkspaceError("Session is already restarting or busy.", "session_busy");
 		}
@@ -1334,7 +1360,9 @@ export class WorkspaceSession implements SessionHandle {
 		try {
 			while (this.localHistoryCheck) await this.localHistoryCheck;
 			if (this.closed) throw new WorkspaceError("Session is closed", "session_closed");
-			if (guard) this.assertPromptSession({ type: "prompt", text: "/restart", expectedSessionId: guard.expectedSessionId, expectedHistoryToken: guard.expectedHistoryToken }, guard.requireGuard);
+			const target = moveTo === undefined ? undefined : await moveDestination(moveTo, this.record.cwd);
+			if (this.closed) throw new WorkspaceError("Session is closed", "session_closed");
+			checkGuard();
 			const preflightClient = this.client && !this.client.exited ? this.client : null;
 			if (preflightClient) {
 				this.assertRestartIdle();
@@ -1363,6 +1391,11 @@ export class WorkspaceSession implements SessionHandle {
 			if (oldClient) this.client = null;
 			clearTimeout(this.stateTimer);
 			this.stateTimer = undefined;
+			if (target && !oldClient) {
+				// No process to restart: do not wake dormant or suspended conversations.
+				await this.moveHistory(target);
+				return { sessionId: this.record.ompSessionId };
+			}
 			this.phase = "starting";
 			this.lastError = undefined;
 			this.resetRuntimeState();
@@ -1385,7 +1418,7 @@ export class WorkspaceSession implements SessionHandle {
 						offFrame();
 					}
 					if (this.closed) throw new WorkspaceError("Session is closed", "session_closed");
-					if (exitInfo?.forced || (exitInfo !== null && exitInfo.code !== 0)) {
+					if (exitInfo?.forced || (exitInfo !== null && exitInfo.code !== 0) || (target && shutdownErrors.length)) {
 						const reason = shutdownErrors.length > 0
 							? shutdownErrors.join("; ")
 							: exitInfo?.forced
@@ -1404,20 +1437,64 @@ export class WorkspaceSession implements SessionHandle {
 					}
 				}
 				if (this.closed) throw new WorkspaceError("Session is closed", "session_closed");
+				if (target) {
+					try {
+						await this.moveHistory(target);
+					} catch (err) {
+						this.phase = "error";
+						this.lastError = errorMessage(err);
+						this.hooks.notifyChanged();
+						throw err;
+					}
+					clearGate();
+					this.invalidateHistory();
+				}
 				await this.spawn();
 			})().finally(() => {
 				if (this.startPromise === restartRun) this.startPromise = null;
 			});
 			this.startPromise = restartRun;
-			clearGate();
-			this.invalidateHistory();
-			await restartRun;
+			if (!target) {
+				clearGate();
+				this.invalidateHistory();
+			}
+			try {
+				await restartRun;
+			} catch (err) {
+				if (target && this.record.cwd === target && !this.closed && err instanceof WorkspaceError && err.code === "spawn_failed") {
+					throw new WorkspaceError(`Moved to ${target}, but could not restart. ${errorMessage(err)}`, "spawn_failed");
+				}
+				throw err;
+			}
 			if (this.closed) throw new WorkspaceError("Session is closed", "session_closed");
 			this.emitEvent({ kind: "notice", level: "info", message: "Session restarted." });
 			return { sessionId: this.record.ompSessionId };
 		} finally {
 			clearGate();
 			this.changingHistory = false;
+		}
+	}
+
+	private async moveHistory(target: string): Promise<void> {
+		const { ompSessionId, cwd, unwritten } = this.record;
+		this.record.movingTo = target;
+		try {
+			await this.hooks.flushPersist?.(true);
+			if (this.closed) throw new WorkspaceError("Session is closed", "session_closed");
+			const transferred = await this.hooks.store.move(ompSessionId, cwd, target, this.state?.sessionFile, unwritten === true);
+			if (transferred) delete this.record.unwritten;
+			this.record.cwd = target;
+		} finally {
+			delete this.record.movingTo;
+			this.hooks.notifyChanged();
+		}
+		this.historyToken = crypto.randomUUID();
+		this.openedEdits.clear();
+		if (this.state) delete this.state.sessionFile;
+		try {
+			await this.hooks.flushPersist?.(true);
+		} catch (err) {
+			throw new WorkspaceError(`Moved to ${target}, but workspace state could not be saved: ${errorMessage(err)}`, "persist_failed");
 		}
 	}
 
@@ -1581,7 +1658,7 @@ export class WorkspaceSession implements SessionHandle {
 		}
 	}
 
-	private async runCommand(cmd: Exclude<ClientCommand, EditCommand | { type: "restart" | "suspend" | "wake" }>, origin?: CommandOrigin): Promise<unknown> {
+	private async runCommand(cmd: Exclude<ClientCommand, EditCommand | { type: "restart" | "move" | "suspend" | "wake" }>, origin?: CommandOrigin): Promise<unknown> {
 		const client = this.requireClient();
 		switch (cmd.type) {
 			case "reload_history": {

@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CanvasManager } from "../../src/server/canvas.ts";
+import { OmpSessionStore } from "../../src/server/omp-sessions.ts";
 import { WorkspaceError, type WorkspaceCommandHandler } from "../../src/server/hub-types.ts";
 import { WorkspaceSession, type SessionRecord } from "../../src/server/session.ts";
 import { isRecord } from "../../src/shared/messages.ts";
@@ -41,6 +42,7 @@ function makeHarness(opts: {
 	const waiters: { predicate: (event: SessionEvent) => boolean; resolve: (event: SessionEvent) => void }[] = [];
 	const session = new WorkspaceSession(record, opts.fresh ?? true, {
 		ompPath: FAKE_OMP,
+		store: new OmpSessionStore(join(stateDir, "sessions"), FAKE_OMP, opts.env),
 		canvas,
 		resolveWorkspaceCommand: name => opts.commands?.[name],
 		notifyChanged: () => {},

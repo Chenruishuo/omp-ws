@@ -41,6 +41,7 @@ The wire contract is code: `src/shared/protocol.ts` (browser/server/Feishu types
   `omp --mode rpc-ui --session-id <id> --cwd <cwd> [--preset P] [--model M] [--thinking L] --append-system-prompt <workspace prompt>`.
   Resuming an existing omp session passes `--session-id <resumeSessionId>` (open-or-create). The workspace `id` is a stable URL and need not equal the native session ID. Launch overrides apply on first start, not on subsequent respawns.
   If an explicitly resumed conversation still has an accessible recorded directory, that is the workspace cwd; otherwise the launch cwd is used.
+- `move` checks the current native ID, history token and original directory. A saved conversation moves using `omp session pack` and `omp session unpack --cwd` because the recorded cwd takes precedence over the launch directory. The workspace ID, native ID and Feishu link stay the same. A failed unpack reports the location of the recovery archive.
 - Startup sequence after `ready`: `negotiate_protocol {2}` →
   `set_event_filter {events:null, messageUpdates:"delta"}` → `set_ask_dialog {enabled:true}` →
   `set_subagent_subscription {level:"progress"}` → `set_host_tools [canvas_show]` →
@@ -127,6 +128,7 @@ Appended with `--append-system-prompt` (keep it short; user config stays primary
 > `[changes](diff:HEAD:path/to/file)` or `[commit](diff:<sha>)`. Embed local images
 > with `![alt](/abs/path.png)`. Use the `canvas_show` tool for rich HTML output
 > (dashboards, charts, reports).
+> Workspace moves change the session directory only. Despite any session-transfer notice, do not assume project files moved; verify paths before using them.
 
 ## REST routes
 
@@ -146,6 +148,7 @@ REST request bodies are limited to 64 KiB. State-changing routes require
 | `GET /api/presets` | – | `PresetsResponse` (from `~/.omp/agent/config.yml`; `recentCwds` from the workspace and terminal session store) |
 | `GET /api/omp-sessions` | – | Unregistered conversations, newest first; `held` is true for a held lease and null when ownership is unknown. |
 | `GET /api/fs/list?path=` | dir path (`~` expanded) | `DirListing` (sorted: dirs first, then name) |
+| `POST /api/fs/mkdir` | `{ parent, name }` | 201 `{ path }` for one new child of an existing directory, 409 if already present |
 | `GET /api/fs/read?path=` | file path | `FileContent` (text ≤ 2 MiB inline, else `truncated`; images → `kind:"image"`) |
 | `GET /api/fs/raw?path=` | file path | Original bytes with `nosniff` and sandbox CSP; HTML/SVG are text unless `render=1`. `download=1` takes precedence and sends an attachment with the original filename. |
 | `GET /api/git/status?cwd=` | – | `GitStatus` (404 outside a repo) |

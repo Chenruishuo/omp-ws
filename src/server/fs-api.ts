@@ -1,7 +1,7 @@
 // `/api/fs/*`, `/api/git/*`, and session upload handlers. No shell: git runs via Bun.spawn argv.
 import { randomBytes } from "node:crypto";
 import { constants, type Stats } from "node:fs";
-import { chmod, mkdir, open, readdir, stat } from "node:fs/promises";
+import { chmod, mkdir, open, readdir, realpath, stat } from "node:fs/promises";
 import { basename, dirname, extname, join } from "node:path";
 import {
 	MAX_UPLOAD_BYTES,
@@ -16,7 +16,7 @@ import {
 	type UploadedFileInfo,
 } from "../shared/protocol.ts";
 import { CANVAS_CSP } from "./canvas.ts";
-import { expandHome } from "./hub.ts";
+import { expandHome } from "./paths.ts";
 import { type DocumentPreviews, hasOfficeSignature, MAX_PREVIEW_INPUT_BYTES, OFFICE_EXTENSIONS, PreviewError } from "./preview.ts";
 const MAX_TEXT_BYTES = 2 * 1024 * 1024;
 const MAX_DIFF_BYTES = 4 * 1024 * 1024;
@@ -127,6 +127,32 @@ export async function handleFsList(rawPath: string | null): Promise<Response> {
 	});
 	const listing: DirListing = { path, entries };
 	return json(listing);
+}
+
+/** Create a single child directory under an existing parent (no recursive mkdir, no clobbering). */
+export async function handleFsMkdir(parentRaw: unknown, nameRaw: unknown): Promise<Response> {
+	if (typeof parentRaw !== "string") return errorResponse("Missing parent path", 400);
+	const parent = resolveAbsolute(parentRaw);
+	if (parent instanceof Response) return parent;
+	if (typeof nameRaw !== "string" || !nameRaw.trim()) return errorResponse("Missing folder name", 400);
+	if (nameRaw === "." || nameRaw === ".." || nameRaw.includes("/") || nameRaw.includes("\0")) {
+		return errorResponse("Folder name must be a single path segment", 400);
+	}
+	try {
+		// Resolve symlinks before '..', just as readdir does in the browser.
+		const base = await realpath(parent);
+		if (!(await stat(base)).isDirectory()) return errorResponse(`Parent is not a directory: ${parent}`, 400);
+		const target = join(base, nameRaw);
+		await mkdir(target);
+		return json({ path: target }, 201);
+	} catch (err) {
+		const code = (err as NodeJS.ErrnoException | undefined)?.code;
+		if (code === "EEXIST") return errorResponse(`Already exists: ${nameRaw}`, 409);
+		if (code === "ENOENT" || code === "ENOTDIR") return errorResponse(`Parent folder not found: ${parent}`, 404);
+		if (code === "EACCES" || code === "EPERM") return errorResponse(`Permission denied: ${parent}`, 403);
+		if (code === "ENAMETOOLONG") return errorResponse("Folder name too long", 400);
+		return errorResponse(err instanceof Error ? err.message : String(err), 500);
+	}
 }
 
 /** Fast directory-only suggestions for the new-session path picker (avoids stat() on regular files). */

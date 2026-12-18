@@ -5,7 +5,7 @@ import { isRecord } from "../shared/messages.ts";
 import { MAX_UPLOAD_BYTES, MAX_WS_COMMAND_BYTES, WS_PATH, type ClientFrame, type CreateSessionRequest, type DisplayMessage, type ServerFrame } from "../shared/protocol.ts";
 import { WorkspaceError } from "./hub-types.ts";
 import type { Auth } from "./auth.ts";
-import { handleFsDirs, handleFsList, handleFsPreview, handleFsRaw, handleFsRead, handleFsSearch, handleGitDiff, handleGitStatus, handleSessionUpload } from "./fs-api.ts";
+import { handleFsDirs, handleFsList, handleFsMkdir, handleFsPreview, handleFsRaw, handleFsRead, handleFsSearch, handleGitDiff, handleGitStatus, handleSessionUpload } from "./fs-api.ts";
 import { DocumentPreviews } from "./preview.ts";
 import type { Hub } from "./hub.ts";
 import { wireEvent, wireRows, wireSnapshot } from "./wire.ts";
@@ -276,6 +276,12 @@ export function startHttpServer(options: HttpServerOptions): HttpServer {
 			return json({ ok: true }, 200, { "Set-Cookie": auth.clearCookieHeader() });
 		}
 		if (method === "GET" && pathname === "/api/sessions") return json(hub.list());
+		if (method === "POST" && pathname === "/api/fs/mkdir") {
+			const body = await readJsonBody();
+			if (body instanceof Response) return body;
+			if (!isRecord(body)) return errorJson("Body must be { parent, name }", 400);
+			return await handleFsMkdir(body.parent, body.name);
+		}
 		if (method === "POST" && pathname === "/api/sessions") {
 			const body = await readJsonBody();
 			if (body instanceof Response) return body;

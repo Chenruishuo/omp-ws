@@ -162,6 +162,12 @@ export function prepareTranscript(messages: DisplayMessage[]) {
 			continue;
 		}
 		if (message.role === "custom" && message.display === false) continue;
+		// Native unpack assumes a cross-machine project copy. Local moves never copy project files.
+		if (message.role === "custom" && message.customType === "session-transfer" && isRecord(message.details) &&
+			message.details.kind === "arrived" && typeof message.details.fromCwd === "string" && typeof message.details.cwd === "string") {
+			items.push({ kind: "divider", key, role: "session transfer", text: `${message.details.fromCwd} → ${message.details.cwd}` });
+			continue;
+		}
 		const text = messageText(message) || summarizeOther(message);
 		items.push({ kind: "divider", key, role: dividerRole(message), text });
 	}

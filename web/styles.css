@@ -291,6 +291,7 @@ a {
 	pointer-events: auto;
 }
 .session-fold,
+.session-move,
 .session-sleep,
 .session-x {
 	color: var(--ink-faint);
@@ -306,10 +307,12 @@ a {
 	font-size: 14px;
 }
 .session-fold:hover,
+.session-move:hover:not(:disabled),
 .session-sleep:hover:not(:disabled) {
 	color: var(--accent);
 	background: var(--bg-raised);
 }
+.session-move:disabled,
 .session-sleep:disabled {
 	opacity: 0.35;
 	cursor: not-allowed;
@@ -1571,6 +1574,7 @@ a {
 	scrollbar-gutter: stable;
 }
 .new-session-dialog .dialog-actions {
+	align-items: center;
 	border-top: 1px solid var(--line-soft);
 	margin-top: 6px;
 	padding-top: 10px;
@@ -2632,6 +2636,77 @@ button.file-row {
 	border-top: 1px solid var(--line-soft);
 	background: var(--bg-raised);
 	text-align: center;
+}
+.cwd-new {
+	padding: 6px 8px;
+	border-bottom: 1px solid var(--line-soft);
+	background: var(--bg-inset);
+}
+.cwd-new-row {
+	display: flex;
+	align-items: center;
+	gap: 4px;
+}
+.cwd-new-input {
+	flex: 1;
+	min-width: 0;
+	font-size: 12px;
+	padding: 4px 6px;
+	border-radius: 5px;
+	border: 1px solid var(--line);
+	background: var(--bg-input, var(--bg-inset));
+	color: var(--ink);
+}
+.cwd-new-input:focus {
+	outline: none;
+	border-color: var(--accent);
+}
+.cwd-new-error {
+	margin-top: 4px;
+	font-size: 11px;
+	color: var(--err);
+}
+.move-summary {
+	display: flex;
+	flex-direction: column;
+	gap: 5px;
+	padding: 9px 10px;
+	margin-bottom: 8px;
+	border: 1px solid var(--line);
+	border-radius: 8px;
+	background: var(--bg-inset);
+}
+.move-row {
+	display: flex;
+	align-items: baseline;
+	gap: 8px;
+	font-size: 12px;
+}
+.move-label {
+	flex: none;
+	width: 54px;
+	font-size: 10.5px;
+	text-transform: uppercase;
+	letter-spacing: 0.06em;
+	color: var(--ink-faint);
+}
+.move-value {
+	min-width: 0;
+	color: var(--ink);
+}
+.move-path {
+	font-family: var(--mono, ui-monospace, monospace);
+	font-size: 11.5px;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.move-note {
+	font-size: 11px;
+	line-height: 1.45;
+	color: var(--ink-dim);
+	padding-top: 3px;
+	border-top: 1px solid var(--line-soft);
 }
 /* btw side-question drawer */
 .btw-drawer {
